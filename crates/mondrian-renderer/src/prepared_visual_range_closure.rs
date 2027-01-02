@@ -6,15 +6,17 @@
 //! recursion, cycle/depth, Transition, retime, temporal-extent, and media
 //! reachability implementation.
 
+use crate::prepared_visual_program::PreparedAuxiliaryRangeDependency;
 use crate::{
     prepared_visual_frame_closure::prepare_visual_frame_closure_from_programs, BasicTitleFontQuery,
-    PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure, PreparedVisualFrameClosureError,
-    PreparedVisualFrameEvaluation, PreparedVisualNestedRange, PreparedVisualProgram,
-    PreparedVisualProgramBinding,
+    PreparedClipEffectInputSample, PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure,
+    PreparedVisualFrameClosureError, PreparedVisualFrameEvaluation, PreparedVisualFrameInvocation,
+    PreparedVisualNestedRange, PreparedVisualProgram, PreparedVisualProgramBinding,
 };
 use mondrian_core::{
-    AssetId, FramePosition, Resolution, SequenceId, SequenceRevision, TimelineTime,
-    VideoTransitionId,
+    AssetId, AudioSourceComponentId, ClipId, FramePosition, Resolution, SequenceId,
+    SequenceRevision, SourceSampleTarget, TimelineTime, TimelineTimeRange, VideoTransitionId,
+    VisualSourceBoundary, VisualSourceReference, VisualSourceRetime, VisualSourceTimeError,
 };
 use mondrian_timeline::{
     sequence::{ProgramColorContext, MAX_NESTED_SEQUENCE_RENDER_DEPTH},
@@ -33,6 +35,7 @@ pub struct PreparedVisualRangeClosure {
     sequence_ids: BTreeSet<SequenceId>,
     programs: BTreeMap<SequenceId, Arc<PreparedVisualProgram>>,
     media_asset_ids: BTreeSet<AssetId>,
+    sound_timecode_components: BTreeSet<(AssetId, AudioSourceComponentId)>,
     transition_ids: BTreeMap<SequenceId, BTreeSet<VideoTransitionId>>,
     basic_title_font_queries: BTreeSet<BasicTitleFontQuery>,
 }
@@ -46,12 +49,42 @@ impl PreparedVisualRangeClosure {
         resolution: Resolution,
         color: ProgramColorContext,
         child_canvas_policy: PreparedVisualChildCanvasPolicy,
-        evaluate: impl FnMut(
+        mut evaluate: impl FnMut(
             &Arc<PreparedVisualProgram>,
             FramePosition,
             Resolution,
             &ProgramColorContext,
             f32,
+        ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+    ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+        self.prepare_frame_for_targets(
+            position,
+            resolution,
+            color,
+            child_canvas_policy,
+            |program, invocation| {
+                evaluate(
+                    program,
+                    invocation.position,
+                    invocation.resolution,
+                    invocation.color_context,
+                    invocation.preview_resolution_scale,
+                )
+            },
+        )
+    }
+
+    /// Prepare a range sample while retaining the precise target of every
+    /// invocation, including standalone Clips and historical Effect inputs.
+    pub fn prepare_frame_for_targets<T>(
+        &self,
+        position: FramePosition,
+        resolution: Resolution,
+        color: ProgramColorContext,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy,
+        evaluate: impl FnMut(
+            &Arc<PreparedVisualProgram>,
+            PreparedVisualFrameInvocation<'_>,
         ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
     ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
         let time = TimelineTime::from_frame_position(position).map_err(|error| {
@@ -74,6 +107,32 @@ impl PreparedVisualRangeClosure {
             resolution,
             color,
             child_canvas_policy,
+            None,
+            |id| Ok(self.program(id).cloned()),
+            evaluate,
+        )
+    }
+
+    /// Materialize an admitted reference prefix against this range's pinned
+    /// Programs. The Clip proof supplies its own owner, grid and sample time.
+    pub fn prepare_clip_effect_input<T>(
+        &self,
+        input: &PreparedClipEffectInputSample,
+        resolution: Resolution,
+        color: ProgramColorContext,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy,
+        evaluate: impl FnMut(
+            &Arc<PreparedVisualProgram>,
+            PreparedVisualFrameInvocation<'_>,
+        ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+    ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+        prepare_visual_frame_closure_from_programs(
+            input.sample().placement().sequence_id,
+            FramePosition::new(0, input.execution_grid()),
+            resolution,
+            color,
+            child_canvas_policy,
+            Some(input),
             |id| Ok(self.program(id).cloned()),
             evaluate,
         )
@@ -175,6 +234,11 @@ impl PreparedVisualRangeClosure {
         &self.media_asset_ids
     }
 
+    /// Asset and audio component pairs required to resolve sound timecode in this range.
+    pub fn sound_timecode_components(&self) -> &BTreeSet<(AssetId, AudioSourceComponentId)> {
+        &self.sound_timecode_components
+    }
+
     /// Selected Transition identities grouped by their owning Sequence.
     pub fn transition_ids(&self) -> &BTreeMap<SequenceId, BTreeSet<VideoTransitionId>> {
         &self.transition_ids
@@ -194,6 +258,32 @@ impl PreparedVisualRangeClosure {
 /// Failure to prepare one recursive visual range dependency closure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PreparedVisualRangeClosureError {
+    /// The source must be frozen in the selected Sequence's export range.
+    #[error(
+        "auxiliary Clip {clip_id} in Sequence {sequence_id} samples {source_first}..={source_last} outside the export range {first}..={last}"
+    )]
+    AuxiliaryClipOutsideRange {
+        /// Owning Sequence.
+        sequence_id: SequenceId,
+        /// Authored standalone source.
+        clip_id: ClipId,
+        /// Earliest selected export instant.
+        first: TimelineTime,
+        /// Latest selected export instant.
+        last: TimelineTime,
+        /// Earliest demanded source instant in the same Sequence.
+        source_first: TimelineTime,
+        /// Latest demanded source instant in the same Sequence.
+        source_last: TimelineTime,
+    },
+    /// No Sequence snapshot exists for the frozen auxiliary address.
+    #[error("Sequence {parent_sequence_id} visual range references missing auxiliary Sequence {sequence_id}")]
+    MissingAuxiliarySequence {
+        /// Owner of the auxiliary address.
+        parent_sequence_id: SequenceId,
+        /// Referenced Sequence.
+        sequence_id: SequenceId,
+    },
     /// Candidate input contains the same Sequence identity more than once.
     #[error("visual range candidates contain duplicate Sequence {sequence_id}")]
     DuplicateSequenceIdentity {
@@ -339,7 +429,37 @@ pub fn prepare_bound_visual_range_closure(
     prepare_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
 ) -> Result<PreparedVisualRangeClosure, PreparedVisualRangeClosureError> {
     let mut programs = PinnedProgramResolver::new(prepare_program);
-    prepare_visual_range_closure_with_resolver(root_sequence, sequences, root_range, &mut programs)
+    prepare_visual_range_closure_with_resolver(
+        root_sequence,
+        sequences,
+        root_range,
+        &mut programs,
+        RangeScope::Sequence,
+    )
+}
+
+enum RangeScope<'a> {
+    Sequence,
+    Lookahead,
+    StageInput(&'a PreparedClipEffectInputSample),
+}
+
+/// Pin the root author program and the independent pictures feeding this
+/// prefix. Never use a visible composite's media inventory for a stage read.
+pub(crate) fn prepare_stage_input_range(
+    root: &Sequence,
+    sequences: &[Sequence],
+    time: TimelineTime,
+    input: &PreparedClipEffectInputSample,
+    prepare: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+) -> Result<PreparedVisualRangeClosure, PreparedVisualRangeClosureError> {
+    prepare_visual_range_closure_with_resolver(
+        root,
+        sequences,
+        PreparedVisualNestedRange::Bounded { first: time, last: time },
+        &mut PinnedProgramResolver::new(prepare),
+        RangeScope::StageInput(input),
+    )
 }
 
 /// Find the earliest root frame after `after_frame` and no later than
@@ -489,6 +609,7 @@ where
         sequences,
         PreparedVisualNestedRange::Bounded { first: first_time, last: last_time },
         programs,
+        RangeScope::Lookahead,
     )?;
     Ok(closure.has_media_dependencies())
 }
@@ -510,6 +631,7 @@ where
         sequences,
         PreparedVisualNestedRange::Bounded { first: first_time, last: last_time },
         programs,
+        RangeScope::Lookahead,
     )?;
     Ok(closure
         .media_asset_ids()
@@ -538,6 +660,7 @@ fn prepare_visual_range_closure_with_resolver<Prepare>(
     sequences: &[Sequence],
     root_range: PreparedVisualNestedRange,
     programs: &mut PinnedProgramResolver<Prepare>,
+    scope: RangeScope<'_>,
 ) -> Result<PreparedVisualRangeClosure, PreparedVisualRangeClosureError>
 where
     Prepare: FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
@@ -550,10 +673,17 @@ where
         active_path: Vec::new(),
         selected_sequence_ids: BTreeSet::new(),
         media_asset_ids: BTreeSet::new(),
+        sound_timecode_components: BTreeSet::new(),
         transition_ids: BTreeMap::new(),
         basic_title_font_queries: BTreeSet::new(),
+        strict_auxiliary: !matches!(scope, RangeScope::Lookahead),
     };
-    builder.visit(root_sequence, root_range, 0)?;
+    match scope {
+        RangeScope::StageInput(input) => builder.visit_stage_input(root_sequence, input)?,
+        RangeScope::Sequence | RangeScope::Lookahead => {
+            builder.visit(root_sequence, root_range, 0)?
+        }
+    }
     let effect_registry_revision =
         builder.programs.effect_registry_revision().ok_or_else(|| {
             PreparedVisualRangeClosureError::Program {
@@ -580,6 +710,7 @@ where
         sequence_ids: selected_sequence_ids,
         programs: selected_programs,
         media_asset_ids: builder.media_asset_ids,
+        sound_timecode_components: builder.sound_timecode_components,
         transition_ids: builder.transition_ids,
         basic_title_font_queries: builder.basic_title_font_queries,
     })
@@ -696,8 +827,10 @@ struct PreparedVisualRangeClosureBuilder<'a, 'programs, Prepare> {
     active_path: Vec<SequenceId>,
     selected_sequence_ids: BTreeSet<SequenceId>,
     media_asset_ids: BTreeSet<AssetId>,
+    sound_timecode_components: BTreeSet<(AssetId, AudioSourceComponentId)>,
     transition_ids: BTreeMap<SequenceId, BTreeSet<VideoTransitionId>>,
     basic_title_font_queries: BTreeSet<BasicTitleFontQuery>,
+    strict_auxiliary: bool,
 }
 
 impl<Prepare> PreparedVisualRangeClosureBuilder<'_, '_, Prepare>
@@ -736,6 +869,7 @@ where
                     }
                 })?;
             self.media_asset_ids.extend(reachability.media_asset_ids);
+            self.sound_timecode_components.extend(reachability.sound_timecode_components);
             if !reachability.transition_ids.is_empty() {
                 self.transition_ids
                     .entry(sequence.id)
@@ -752,11 +886,248 @@ where
                 )?;
                 self.visit(child, demand.range, depth.saturating_add(1))?;
             }
+            if self.strict_auxiliary {
+                let dependencies =
+                    program.auxiliary_range_dependencies(first, last).map_err(|error| {
+                        PreparedVisualRangeClosureError::Dependency {
+                            sequence_id: sequence.id,
+                            reason: error.to_string(),
+                        }
+                    })?;
+                for dependency in dependencies {
+                    self.visit_auxiliary(sequence, &program, dependency, (first, last), depth)?;
+                }
+            }
             Ok(())
         })();
         self.active_path.pop();
         result
     }
+
+    /// A stage may request arbitrary shutter times. Pin complete child
+    /// programs, but only for pictures actually referenced before this stage.
+    /// A Clip reference includes the source Clip's complete effects. It must
+    /// move strictly earlier in the same prepared schedule.
+    fn visit_stage_input(
+        &mut self,
+        sequence: &Sequence,
+        input: &PreparedClipEffectInputSample,
+    ) -> Result<(), PreparedVisualRangeClosureError> {
+        use mondrian_core::timeline_data::ClipContent;
+        let invalid = |reason| PreparedVisualRangeClosureError::Dependency {
+            sequence_id: sequence.id,
+            reason,
+        };
+        self.active_path.push(sequence.id);
+        self.selected_sequence_ids.insert(sequence.id);
+        let program = self.programs.resolve(sequence)?;
+        let schedule = program.schedule();
+        let root = input.sample().placement();
+        let mut pending = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        let mut nested = BTreeSet::new();
+        let mut pictures = crate::PreparedVisualRangeReachability::default();
+        while let Some(placement) = pending.pop() {
+            if !seen.insert(placement.clip_id) {
+                continue;
+            }
+            let content = schedule.clip_content(placement).map_err(|e| invalid(e.to_string()))?;
+            crate::prepared_visual_program::record_range_source(content, &mut pictures)
+                .map_err(|e| invalid(e.to_string()))?;
+            match content {
+                ClipContent::NestedSequence { sequence_id, .. } => {
+                    nested.insert(*sequence_id);
+                }
+                ClipContent::BasicTitle { title } => {
+                    for line in title
+                        .metadata_lines()
+                        .map_err(|e| invalid(e.to_string()))?
+                        .into_iter()
+                        .flatten()
+                    {
+                        if line.enabled
+                            && line.field == mondrian_core::TitleMetadataField::SoundTimecode
+                        {
+                            self.sound_timecode_components
+                                .extend(schedule.sound_timecode_dependencies(line.track_id, None));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut references = Vec::new();
+            if placement == root {
+                input
+                    .visit_stack_input_sources(|source| references.push(source))
+                    .map_err(|e| invalid(e.to_string()))?;
+            } else {
+                program
+                    .clip_effect_program(placement)
+                    .map_err(|e| invalid(e.to_string()))?
+                    .visit_authored_visual_sources(|source| references.push(source))
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            for source in references {
+                match source {
+                    VisualSourceReference::Asset { asset_id, .. } => {
+                        self.media_asset_ids.insert(asset_id);
+                    }
+                    VisualSourceReference::Clip { clip_id, .. } => {
+                        let proof = schedule
+                            .admit_auxiliary_clip(placement, clip_id)
+                            .map_err(|e| invalid(e.to_string()))?;
+                        pending.push(proof.placement());
+                    }
+                    VisualSourceReference::Sequence { sequence_id, .. } => {
+                        nested.insert(sequence_id);
+                    }
+                    VisualSourceReference::Unbound => {}
+                }
+            }
+        }
+        self.media_asset_ids.extend(pictures.media_asset_ids);
+        self.basic_title_font_queries.extend(pictures.basic_title_font_queries);
+        for sequence_id in nested {
+            let child = self.sequence_index.get(&sequence_id).copied().ok_or(
+                PreparedVisualRangeClosureError::MissingAuxiliarySequence {
+                    parent_sequence_id: sequence.id,
+                    sequence_id,
+                },
+            )?;
+            self.visit(child, PreparedVisualNestedRange::WholeSequence, 1)?;
+        }
+        self.active_path.pop();
+        Ok(())
+    }
+
+    fn visit_auxiliary(
+        &mut self,
+        sequence: &Sequence,
+        program: &PreparedVisualProgram,
+        dependency: PreparedAuxiliaryRangeDependency,
+        authorized: (TimelineTime, TimelineTime),
+        depth: usize,
+    ) -> Result<(), PreparedVisualRangeClosureError> {
+        let invalid = |reason| PreparedVisualRangeClosureError::Dependency {
+            sequence_id: sequence.id,
+            reason,
+        };
+        let consumer = (dependency.first, dependency.last);
+        match dependency.reference {
+            VisualSourceReference::Asset { asset_id, .. } => {
+                self.media_asset_ids.insert(asset_id);
+            }
+            VisualSourceReference::Clip { clip_id, retime } => {
+                let schedule = program.schedule();
+                use mondrian_timeline::visual_schedule::AuxiliaryClipAdmissionError as ClipError;
+                let proof = match dependency.placement {
+                    Some(placement) => schedule.admit_auxiliary_clip(placement, clip_id),
+                    None => schedule.admit_auxiliary_clip_for_grade(clip_id),
+                };
+                let proof = match proof {
+                    Ok(proof) => proof,
+                    // Preview projects these three recorder-proven absences at
+                    // the consumer. Strict programs still reject every failure.
+                    Err(
+                        ClipError::Unavailable { .. }
+                        | ClipError::NotEarlier { .. }
+                        | ClipError::NotIndependent { .. },
+                    ) if program.auxiliary_preview_enabled() => return Ok(()),
+                    Err(error) => return Err(invalid(error.to_string())),
+                };
+                if let Some((first, last)) =
+                    project_auxiliary_window(retime, consumer, proof.available())
+                        .map_err(|error| invalid(error.to_string()))?
+                {
+                    let rate = sequence.settings.frame_rate;
+                    let source_first = proof
+                        .sample_time(first, rate)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    let source_last = proof
+                        .sample_time(last, rate)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    if source_first < authorized.0 || source_last > authorized.1 {
+                        return Err(PreparedVisualRangeClosureError::AuxiliaryClipOutsideRange {
+                            sequence_id: sequence.id,
+                            clip_id,
+                            first: authorized.0,
+                            last: authorized.1,
+                            source_first,
+                            source_last,
+                        });
+                    }
+                }
+            }
+            VisualSourceReference::Sequence { sequence_id, retime } => {
+                let Some(child) = self.sequence_index.get(&sequence_id).copied() else {
+                    if program.auxiliary_preview_enabled() {
+                        return Ok(());
+                    }
+                    return Err(PreparedVisualRangeClosureError::MissingAuxiliarySequence {
+                        parent_sequence_id: sequence.id,
+                        sequence_id,
+                    });
+                };
+                let duration =
+                    child.total_duration().map_err(|error| invalid(error.to_string()))?;
+                let available = TimelineTimeRange::new(TimelineTime::ZERO, duration)
+                    .map_err(|error| invalid(error.to_string()))?;
+                if let Some((first, last)) = project_auxiliary_window(retime, consumer, available)
+                    .map_err(|error| invalid(error.to_string()))?
+                {
+                    let bounds = |target: SourceSampleTarget| {
+                        let position =
+                            crate::prepared_visual_frame_closure::auxiliary_sequence_position(
+                                target, child,
+                            )
+                            .map_err(invalid)?;
+                        TimelineTime::from_frame_position(position)
+                            .map_err(|error| invalid(error.to_string()))
+                    };
+                    self.visit(
+                        child,
+                        PreparedVisualNestedRange::Bounded {
+                            first: bounds(first)?,
+                            last: bounds(last)?,
+                        },
+                        depth.saturating_add(1),
+                    )?;
+                } else {
+                    // Transparent still needs an immutable source identity and
+                    // its execution-grid contract, though no child pixels run.
+                    self.programs.resolve(child)?;
+                    self.selected_sequence_ids.insert(sequence_id);
+                }
+            }
+            VisualSourceReference::Unbound => {}
+        }
+        Ok(())
+    }
+}
+
+fn project_auxiliary_window(
+    retime: VisualSourceRetime,
+    (first, last): (TimelineTime, TimelineTime),
+    available: TimelineTimeRange,
+) -> Result<Option<(SourceSampleTarget, SourceSampleTarget)>, VisualSourceTimeError> {
+    let first = retime.sample(first, available)?;
+    let last = retime.sample(last, available)?;
+    if retime.mode != VisualSourceBoundary::Transparent {
+        return Ok(first.source_sample.zip(last.source_sample));
+    }
+    // Both endpoints can be transparent even though a contiguous interval
+    // between them intersects the source.
+    let first_time = first.requested_time.max(available.start);
+    let end = available.end()?;
+    if first_time >= end || last.requested_time < first_time {
+        return Ok(None);
+    }
+    let last = if last.requested_time < end {
+        SourceSampleTarget::covering(last.requested_time)
+    } else {
+        SourceSampleTarget::strict_predecessor(end)
+    };
+    Ok(Some((SourceSampleTarget::covering(first_time), last)))
 }
 
 fn visual_range_bounds(
@@ -886,6 +1257,133 @@ mod tests {
         assert!(range.occupied_frame_windows(FramePosition::new(50_001, rate)).is_err());
     }
 
+    fn prepare_export_frame(
+        closure: &PreparedVisualRangeClosure,
+        root: &Sequence,
+        selected: FramePosition,
+    ) -> PreparedVisualFrameClosure<()> {
+        let mut scratch = crate::TimelineCompositeScratch::default();
+        let resolution = root.settings.resolution;
+        let color = root
+            .settings
+            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+            .unwrap();
+        closure
+            .prepare_frame(
+                selected,
+                resolution,
+                color,
+                PreparedVisualChildCanvasPolicy::Authored,
+                |program, position, resolution, _, _| {
+                    assert!(Arc::ptr_eq(
+                        program,
+                        closure.program(program.sequence_id()).unwrap()
+                    ));
+                    let extent = mondrian_effects::EffectFrameExtent::new(
+                        resolution.width,
+                        resolution.height,
+                    );
+                    scratch
+                        .prepare_timeline_frame_execution(
+                            program,
+                            crate::TimelineFrameExecutionRequest::new(
+                                crate::TimelineEvaluationRequest::export(position),
+                                1,
+                                mondrian_effects::EffectExecutionContinuity::Discontinuous,
+                                extent,
+                                extent.full_frame_roi(),
+                                mondrian_core::ExecutionCancellationToken::new(),
+                            ),
+                        )
+                        .map(|frame| PreparedVisualFrameEvaluation::new(frame, ()))
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn timewarp_range_closure_keeps_exact_upstream_and_downstream_assets_for_export() {
+        use mondrian_core::{PropertyValue, VisualSourceReference};
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+        let mut child = Sequence::new("Maps");
+        let base = child.time_base();
+        let assets = [AssetId::new(), AssetId::new(), AssetId::new()];
+        for (frame, id) in [3, 4, 20].into_iter().zip(assets) {
+            child.video_tracks[0]
+                .add_clip(Clip::new(id, tt(frame, base), tt(1, base)).unwrap())
+                .unwrap();
+        }
+        let mut root = Sequence::new("Selected export");
+        let main = AssetId::new();
+        let mut clip = Clip::new(main, tt(0, base), tt(24, base)).unwrap();
+        let mut overlay = Sequence::new("Post-warp map");
+        let current = AssetId::new();
+        overlay.video_tracks[0]
+            .add_clip(Clip::new(current, tt(20, base), tt(1, base)).unwrap())
+            .unwrap();
+        let add_matte = |clip: &mut Clip, sequence_id| {
+            let mut matte = EffectNode::with_defaults(EffectType::SetMatte);
+            matte
+                .set_static_value_by_parameter(
+                    &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                    PropertyValue::VisualSource(VisualSourceReference::Sequence {
+                        sequence_id,
+                        retime: Default::default(),
+                    }),
+                )
+                .unwrap();
+            clip.add_effect_node(matte);
+        };
+        add_matte(&mut clip, child.id);
+        let mut warp = EffectNode::with_defaults(EffectType::Timewarp);
+        for (key, value) in [
+            ("method", PropertyValue::Enum("pixel_motion".into())),
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("source_frame", PropertyValue::Float(3.5)),
+        ] {
+            warp.set_static_value_by_parameter(
+                &EffectType::Timewarp.parameter_id(key).unwrap(),
+                value,
+            )
+            .unwrap();
+        }
+        clip.add_effect_node(warp);
+        add_matte(&mut clip, overlay.id);
+        root.video_tracks[0].add_clip(clip).unwrap();
+        let selected = tt(20, base);
+        let (upstream, downstream) = (child.id, overlay.id);
+        let closure = stable_range_closure(
+            &root,
+            &[child, overlay],
+            PreparedVisualNestedRange::Bounded { first: selected, last: selected },
+        );
+        assert_eq!(
+            closure.media_asset_ids(),
+            &BTreeSet::from([main, assets[0], assets[1], current])
+        );
+
+        // This is the Export frame plan before the decoder provides a
+        // raster. Neither source nor pre-warp map may request frame 20.
+        let frame = prepare_export_frame(&closure, &root, FramePosition::new(20, base));
+        let owner = frame.node(frame.root()).unwrap();
+        let [media] = owner.evaluation().temporal_media_inputs() else {
+            panic!("expected exactly one temporal media producer");
+        };
+        let mut source_times = media.source_samples().map(|(time, _)| time).collect::<Vec<_>>();
+        source_times.sort();
+        assert_eq!(source_times, [tt(3, base), tt(4, base)]);
+        assert_eq!(owner.auxiliary_visual_sources().len(), 3);
+        let mut children = frame
+            .nodes()
+            .iter()
+            .filter(|node| node.sequence_id() != root.id)
+            .map(|node| (node.sequence_id(), node.frame()))
+            .collect::<Vec<_>>();
+        children.sort_by_key(|(_, frame)| *frame);
+        assert_eq!(children, [(upstream, 3), (upstream, 4), (downstream, 20)]);
+    }
+
     #[test]
     fn range_closure_collects_only_selected_nested_media_and_programs() {
         let mut child = Sequence::new("child");
@@ -951,44 +1449,7 @@ mod tests {
             }])
         );
 
-        let mut scratch = crate::TimelineCompositeScratch::default();
-        let resolution = root.settings.resolution;
-        let color = root
-            .settings
-            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
-            .unwrap();
-        let prepared = closure
-            .prepare_frame(
-                FramePosition::new(6, rate),
-                resolution,
-                color,
-                PreparedVisualChildCanvasPolicy::Authored,
-                |program, position, resolution, _, _| {
-                    assert!(Arc::ptr_eq(
-                        program,
-                        closure.program(program.sequence_id()).unwrap()
-                    ));
-                    let extent = mondrian_effects::EffectFrameExtent::new(
-                        resolution.width,
-                        resolution.height,
-                    );
-                    scratch
-                        .prepare_timeline_frame_execution(
-                            program,
-                            crate::TimelineFrameExecutionRequest::new(
-                                crate::TimelineEvaluationRequest::export(position),
-                                1,
-                                mondrian_effects::EffectExecutionContinuity::Discontinuous,
-                                extent,
-                                extent.full_frame_roi(),
-                                mondrian_core::ExecutionCancellationToken::new(),
-                            ),
-                        )
-                        .map(|frame| PreparedVisualFrameEvaluation::new(frame, ()))
-                        .map_err(|error| error.to_string())
-                },
-            )
-            .unwrap();
+        let prepared = prepare_export_frame(&closure, &root, FramePosition::new(6, rate));
         let [root_node, child_node] = prepared.nodes() else {
             panic!("expected the root and its selected child");
         };
@@ -1005,7 +1466,7 @@ mod tests {
         let error = closure
             .prepare_frame::<()>(
                 FramePosition::new(40, rate),
-                resolution,
+                root.settings.resolution,
                 root_node.color_context().clone(),
                 PreparedVisualChildCanvasPolicy::Authored,
                 |_, _, _, _, _| panic!("outside-range sample entered the evaluator"),

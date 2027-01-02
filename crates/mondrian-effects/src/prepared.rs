@@ -17,8 +17,8 @@ use crate::{
     EffectStateModel, EffectTemporalInputExtent, LutPreparationCache,
 };
 use mondrian_core::{
-    effect_data::EffectNode, EffectId, GradeGraph, GradeGraphNodeId, GradeGraphNodeKind,
-    TimelineTime, WorkingColorSpace,
+    automation::PropertyValue, effect_data::EffectNode, EffectId, GradeGraph, GradeGraphNodeId,
+    GradeGraphNodeKind, TimelineTime, WorkingColorSpace,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,9 +30,42 @@ use std::{
 
 const MAX_DEFINITION_BIND_RETRIES: usize = 32;
 
+#[derive(Clone, Default)]
+struct AuxiliaryEvaluation {
+    preview: bool,
+    unavailable: Arc<[mondrian_core::VisualSourceReference]>,
+}
+
+/// Canonical instant used for the prepared zero-time proof.
+///
+/// A frame-context effect may require its authored time to lie inside the
+/// clip's half-open owner range. The first valid instant is then the owner
+/// start rather than `TimelineTime::ZERO`; frame-less programs keep zero.
+fn zero_evaluation_time(frame_context: Option<EffectFrameContext>) -> TimelineTime {
+    frame_context.map_or(TimelineTime::ZERO, |context| {
+        context.available_range().start
+    })
+}
+
 #[cfg(test)]
 #[path = "prepared_input_tests.rs"]
 mod input_tests;
+
+#[cfg(test)]
+#[path = "prepared_fill_tests.rs"]
+mod fill_tests;
+
+#[cfg(test)]
+#[path = "prepared_mask_path_stroke_tests.rs"]
+mod mask_path_stroke_tests;
+
+#[cfg(test)]
+#[path = "prepared_auxiliary_tests.rs"]
+mod auxiliary_tests;
+
+#[cfg(test)]
+#[path = "prepared_auxiliary_preview_tests.rs"]
+mod auxiliary_preview_tests;
 
 #[derive(Clone)]
 struct PreparedEffectInstance {
@@ -49,11 +82,13 @@ pub struct PreparedEffectStack {
     image_inputs: Option<Arc<[PreparedEffectImageInputs]>>,
     working_color_space: WorkingColorSpace,
     frame_context: Option<EffectFrameContext>,
+    masks: Arc<[MaskComponent]>,
     execution_envelope: EffectExecutionEnvelope,
     dependencies: Arc<[EffectResourceDependency]>,
     definition_registry_revision: u64,
     zero_graph: Arc<EffectRenderGraph>,
     zero_stage_bindings: Arc<[CompiledEffectStageBinding]>,
+    auxiliary_preview: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +141,25 @@ impl PreparedEffectStack {
             working_color_space,
             None,
             EffectPreparationContext::new(lut_cache),
+            &[],
+            false,
+        )
+    }
+
+    /// Prepare a stack whose effects may explicitly sample authored clip masks.
+    /// This does not apply the clip's final mask mix to the stack output.
+    pub fn prepare_with_masks(
+        effects: &[EffectNode],
+        masks: &[MaskComponent],
+        working_color_space: WorkingColorSpace,
+    ) -> Result<Self, EffectGraphBuildError> {
+        Self::prepare_with_optional_frame_context(
+            effects,
+            working_color_space,
+            None,
+            EffectPreparationContext::new(&LutPreparationCache::uncached()),
+            masks,
+            false,
         )
     }
 
@@ -114,10 +168,19 @@ impl PreparedEffectStack {
         working_color_space: WorkingColorSpace,
         frame_context: Option<EffectFrameContext>,
         resources: EffectPreparationContext<'_>,
+        masks: &[MaskComponent],
+        auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
         let mut concurrent_change = None;
         for _ in 0..MAX_DEFINITION_BIND_RETRIES {
-            match Self::prepare_once(effects, working_color_space, frame_context, resources) {
+            match Self::prepare_once(
+                effects,
+                working_color_space,
+                frame_context,
+                resources,
+                masks,
+                auxiliary_preview,
+            ) {
                 Err(error @ EffectGraphBuildError::DefinitionRegistryChanged { .. }) => {
                     concurrent_change = Some(error);
                 }
@@ -135,6 +198,8 @@ impl PreparedEffectStack {
         working_color_space: WorkingColorSpace,
         frame_context: Option<EffectFrameContext>,
         resources: EffectPreparationContext<'_>,
+        masks: &[MaskComponent],
+        auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
         let mut input_owners = HashSet::new();
         for input in resources.image_inputs() {
@@ -185,6 +250,7 @@ impl PreparedEffectStack {
                 &definition,
                 frame_context.map(|context| context.project_geometry()),
             )?;
+            let definition = specialize_builtin_definition(effect, definition, frame_context);
             let contract = definition.execution_contract();
             contract.validate().map_err(|error| {
                 EffectGraphBuildError::InvalidExecutionContract {
@@ -197,12 +263,30 @@ impl PreparedEffectStack {
                     effect_id: effect.id,
                 });
             }
+            // In preview a clip remains visible while its analysis is pending.
+            // Keep malformed evidence and all strict preparation failures observable.
+            let evaluator =
+                match definition.prepare_evaluator(effect, working_color_space, resources) {
+                    Err(EffectGraphBuildError::ResourceUnavailable { .. })
+                        if auxiliary_preview
+                            && matches!(
+                                effect.effect_type,
+                                crate::EffectType::Stabilizer
+                                    | crate::EffectType::PointTracker
+                                    | crate::EffectType::AutoReframe
+                                    | crate::EffectType::RollingShutterRepair
+                                    | crate::EffectType::SphericalStabilizer
+                                    | crate::EffectType::CameraTracker
+                            ) =>
+                    {
+                        continue
+                    }
+                    other => other?,
+                };
             execution_contract = execution_contract.compose(contract).map_err(|error| {
                 EffectGraphBuildError::InvalidExecutionContract { reason: error.to_string() }
             })?;
             stage_contracts.push(contract);
-
-            let evaluator = definition.prepare_evaluator(effect, working_color_space, resources)?;
             if !evaluator.dependencies().is_empty()
                 && contract.resource_lifetime < EffectResourceLifetime::PreparedProgram
             {
@@ -226,11 +310,33 @@ impl PreparedEffectStack {
             });
         }
         let instances: Arc<[PreparedEffectInstance]> = instances.into();
+        // Ordinary stacks retain no duplicate mask payload; only effects that
+        // explicitly sample masks need their original, unfiltered author list.
+        let masks = if !masks.is_empty()
+            && instances.iter().any(|instance| {
+                fill_may_use_masks(&instance.effect)
+                    || object_removal_may_use_masks(&instance.effect)
+                    || mask_path_stroke_may_use_all_masks(&instance.effect)
+                    || contour_lights_may_use_masks(&instance.effect)
+                    || instance.effect.properties.iter().any(|(_, property)| {
+                        matches!(
+                            property.static_value(),
+                            PropertyValue::MaskReference(Some(_))
+                        )
+                    })
+            }) {
+            masks
+        } else {
+            &[]
+        };
+        let masks: Arc<[MaskComponent]> = masks.into();
         let zero_evaluation = evaluate_instances(
             &instances,
             working_color_space,
             frame_context,
-            TimelineTime::ZERO,
+            zero_evaluation_time(frame_context),
+            &masks,
+            &AuxiliaryEvaluation { preview: auxiliary_preview, ..Default::default() },
         )?;
         // Preparation proves both acyclicity and the declared topology at one
         // canonical instant. Every later evaluation repeats the per-instance
@@ -267,6 +373,7 @@ impl PreparedEffectStack {
             },
             working_color_space,
             frame_context,
+            masks,
             execution_envelope: EffectExecutionEnvelope::new(
                 execution_contract,
                 Arc::<[EffectExecutionContract]>::from(stage_contracts),
@@ -275,6 +382,7 @@ impl PreparedEffectStack {
             definition_registry_revision,
             zero_graph: Arc::new(zero_evaluation.graph),
             zero_stage_bindings: zero_evaluation.stage_bindings,
+            auxiliary_preview,
         })
     }
 
@@ -283,7 +391,7 @@ impl PreparedEffectStack {
         &self,
         time: TimelineTime,
     ) -> Result<EffectRenderGraph, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.frame_context) {
             return Ok((*self.zero_graph).clone());
         }
         Ok(evaluate_instances(
@@ -291,15 +399,21 @@ impl PreparedEffectStack {
             self.working_color_space,
             self.frame_context,
             time,
+            &self.masks,
+            &AuxiliaryEvaluation {
+                preview: self.auxiliary_preview,
+                ..Default::default()
+            },
         )?
         .graph)
     }
 
-    fn evaluate_with_stage_bindings(
+    fn evaluate_with_stage_bindings_and_sources(
         &self,
         time: TimelineTime,
+        unavailable: &[mondrian_core::VisualSourceReference],
     ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.frame_context) && unavailable.is_empty() {
             return Ok(EvaluatedEffectGraph {
                 graph: (*self.zero_graph).clone(),
                 stage_bindings: Arc::clone(&self.zero_stage_bindings),
@@ -310,6 +424,11 @@ impl PreparedEffectStack {
             self.working_color_space,
             self.frame_context,
             time,
+            &self.masks,
+            &AuxiliaryEvaluation {
+                preview: self.auxiliary_preview,
+                unavailable: unavailable.into(),
+            },
         )
     }
 
@@ -357,10 +476,7 @@ impl PreparedEffectStack {
         let dependencies = self
             .dependencies
             .iter()
-            .map(|dependency| match dependency {
-                EffectResourceDependency::CubeLut { path, .. } => path.as_os_str().len(),
-                EffectResourceDependency::ExtensionManaged { identity } => identity.capacity(),
-            })
+            .map(crate::effect::effect_resource_dependency_retained_bytes)
             .fold(0_usize, usize::saturating_add);
         let binding_nodes = self
             .zero_stage_bindings
@@ -368,6 +484,11 @@ impl PreparedEffectStack {
             .map(CompiledEffectStageBinding::heap_bytes_estimate)
             .fold(0_usize, usize::saturating_add);
         std::mem::size_of::<Self>()
+            .saturating_add(self.masks.iter().fold(0usize, |bytes, mask| {
+                bytes
+                    .saturating_add(std::mem::size_of::<MaskComponent>())
+                    .saturating_add(serde_json::to_vec(mask).map_or(1024, |value| value.len()))
+            }))
             .saturating_add(
                 self.instances
                     .len()
@@ -408,6 +529,45 @@ pub(crate) fn validate_effect_schema_in_project(
     definition: &EffectDefinition,
     project_geometry: Option<crate::EffectProjectGeometry>,
 ) -> Result<(), EffectGraphBuildError> {
+    effect.validate_author_state().map_err(|error| {
+        let reason = if effect.effect_type == crate::EffectType::GaussianBlur {
+            crate::gaussian_blur::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::Crop {
+            crate::crop::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::Vignette {
+            crate::vignette::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::ChromaticAberration {
+            crate::prism_blur::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::GamutCompression {
+            crate::gamut_limiter::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::Grain {
+            crate::film_grain::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::HighlightRecovery {
+            crate::shadow_highlight::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::ColorCompressor {
+            crate::color_compressor::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::GamutMapping {
+            crate::gamut_mapping_effect::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::IntegratedColor {
+            crate::integrated_color::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else {
+            error.to_string()
+        };
+        EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
+        }
+    })?;
+
     let geometry = definition
         .project_geometry_for_instance(&effect.params, project_geometry)
         .map_err(|reason| EffectGraphBuildError::InvalidAuthorState {
@@ -422,61 +582,503 @@ pub(crate) fn validate_effect_schema_in_project(
             reason: error.to_string(),
         }
     })?;
-    validate_parameter_schemas(&effect.properties, &resolved).map_err(|reason| {
-        EffectGraphBuildError::InvalidAuthorState {
-            effect_key: effect.effect_type.key(),
-            effect_id: effect.id,
-            reason,
-        }
-    })
+    let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+        effect_key: effect.effect_type.key(),
+        effect_id: effect.id,
+        reason,
+    };
+    validate_parameter_layout(&effect.properties, &resolved).map_err(invalid)?;
+    validate_control_values(effect).map_err(invalid)
 }
 
-/// One schema admission for Clip and Transition author bags. Parameter and
-/// animation identities, values and interpolation still belong to Core.
+/// Typed readers validate cross-control invariants after the definition has
+/// established identity, shape and animation constraints. Frame-dependent
+/// values are also checked by the graph builder at their actual sample time.
+fn validate_control_values(effect: &EffectNode) -> Result<(), String> {
+    use crate::EffectType;
+    let time = TimelineTime::ZERO;
+    let space = WorkingColorSpace::LinearRec709;
+    match effect.effect_type {
+        EffectType::BasicCorrection => {
+            crate::exposure_grade_from_node(effect, time).map_err(|error| error.to_string())?;
+        }
+        EffectType::WhiteBalance => {
+            crate::effect::white_balance_parameters(effect, space, time)?;
+        }
+        EffectType::ColorWheel => {
+            crate::three_way_color::three_way_color_parameters(effect, time, space)
+                .map_err(|error| error.to_string())?;
+        }
+        EffectType::Qualifier => {
+            crate::qualifier_keyer::qualifier_keyer_parameters(effect, time, space)
+                .map_err(|error| error.to_string())?;
+        }
+        EffectType::LumaKey => {
+            crate::effect::luma_key_parameters(effect, time)?;
+        }
+        EffectType::ChromaKey => {
+            crate::effect::chroma_key_parameters(effect, time)?;
+        }
+        EffectType::CircleEllipse => {
+            let context = crate::EffectEvalContext {
+                time,
+                working_color_space: space,
+                frame_context: None,
+            };
+            crate::effect::circle_ellipse_parameters(effect, &context)?;
+        }
+        EffectType::ChromaticAberration => {
+            crate::prism_blur::prism_blur_grade_from_node(effect, time)
+                .map_err(|error| error.to_string())?;
+        }
+        EffectType::Grain => {
+            crate::film_grain::evaluate_film_grain(effect, time, None)
+                .map_err(|error| error.to_string())?;
+        }
+        EffectType::HighlightRecovery => {
+            crate::shadow_highlight::shadow_highlight_grade_from_node(effect, time, space)
+                .map_err(|error| error.to_string())?;
+        }
+        EffectType::IntegratedColor => {
+            crate::integrated_color::integrated_color_grade_from_node(effect, time, space)
+                .map_err(|error| error.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+type BoundSchemas<'a> =
+    HashMap<&'a mondrian_core::ParameterId, &'a mondrian_core::automation::ParameterSchema>;
+
+fn bound_schemas(
+    properties: &mondrian_core::automation::PropertyBag,
+) -> Result<BoundSchemas<'_>, String> {
+    let mut schemas = HashMap::new();
+    for (_, property) in properties.iter() {
+        let id = property.descriptor.parameter_id();
+        if schemas.insert(id, &property.descriptor.schema).is_some() {
+            return Err(format!(
+                "author bag contains duplicate parameter identities for {id}"
+            ));
+        }
+    }
+    Ok(schemas)
+}
+
+/// Match definition IDs, independent of placement paths and property order.
+/// The success path borrows keys and schemas. Collect sorted diagnostics only
+/// when a malformed snapshot needs a complete account of its differences.
+pub(crate) fn validate_parameter_layout(
+    properties: &mondrian_core::automation::PropertyBag,
+    resolved: &mondrian_core::automation::PropertyBag,
+) -> Result<(), String> {
+    let actual = bound_schemas(properties)?;
+    let expected = bound_schemas(resolved)?;
+    if actual == expected {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut changed = Vec::new();
+    for (id, schema) in &expected {
+        match actual.get(id) {
+            None => missing.push(id.as_str()),
+            Some(other) if other != schema => changed.push(id.as_str()),
+            Some(_) => {}
+        }
+    }
+    if missing.is_empty() && expected.len() == actual.len() {
+        changed.sort_unstable();
+        return Err(format!(
+            "parameter schema `{}` differs from the bound definition",
+            changed[0]
+        ));
+    }
+    let mut unexpected = Vec::new();
+    let mut present = Vec::new();
+    for id in actual.keys() {
+        if expected.contains_key(id) {
+            present.push(id.as_str());
+        } else {
+            unexpected.push(id.as_str());
+        }
+    }
+    missing.sort_unstable();
+    unexpected.sort_unstable();
+    present.sort_unstable();
+    Err(format!(
+        "definition declares {} parameters but the instance carries {}; missing: {missing:?}; unexpected: {unexpected:?}; present: {present:?}",
+        expected.len(), actual.len()
+    ))
+}
+
 pub(crate) fn validate_parameter_schemas(
     properties: &mondrian_core::automation::PropertyBag,
     resolved: &mondrian_core::automation::PropertyBag,
 ) -> Result<(), String> {
     properties.validate().map_err(|error| error.to_string())?;
-    let expected = resolved
-        .iter()
-        .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                &property.descriptor.schema,
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let actual = properties
-        .iter()
-        .map(|(_, property)| {
-            (
-                property.descriptor.parameter_id().clone(),
-                &property.descriptor.schema,
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    if actual.len() != properties.iter().count() {
-        return Err("author bag contains duplicate parameter identities".into());
+    validate_parameter_layout(properties, resolved)
+}
+
+fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
+    if !matches!(
+        effect.effect_type,
+        crate::EffectType::MaskPathStroke | crate::EffectType::Scribble
+    ) {
+        return false;
     }
-    if expected.len() != actual.len() {
-        return Err(format!(
-            "definition declares {} parameters but the instance carries {}",
-            expected.len(),
-            actual.len()
-        ));
+    let all_masks = effect.effect_type.parameter_id("all_masks").expect("builtin All Masks");
+    // A later Hold key can enable All Masks even if its zero-time and static values are false.
+    effect.properties.iter().any(|(_, property)| {
+        property.descriptor.parameter_id() == &all_masks
+            && (matches!(property.static_value(), PropertyValue::Bool(true))
+                || (property.is_enabled() && property.is_animated()))
+    })
+}
+
+/// A dynamic selector needs mask geometry retained, but does not prove
+/// that all evaluations can bypass image analysis.
+fn contour_lights_stroke_selection(
+    effect: &EffectNode,
+) -> Option<crate::ContourLightsStrokeSource> {
+    let stroke = effect.effect_type.parameter_id("stroke").ok()?;
+    let (_, property) =
+        effect.properties.iter().find(|(_, p)| p.descriptor.parameter_id() == &stroke)?;
+    if property.is_animated() {
+        return None;
     }
-    for (parameter_id, expected_schema) in expected {
-        let Some(actual_schema) = actual.get(&parameter_id) else {
-            return Err(format!("missing parameter schema `{parameter_id}`"));
+    match property.static_value() {
+        PropertyValue::Enum(value) => crate::ContourLightsStrokeSource::from_key(value),
+        _ => None,
+    }
+}
+
+fn contour_lights_may_use_masks(effect: &EffectNode) -> bool {
+    effect.effect_type == crate::EffectType::ContourLights
+        && contour_lights_stroke_selection(effect)
+            != Some(crate::ContourLightsStrokeSource::ImageContours)
+}
+
+fn fill_may_use_masks(effect: &EffectNode) -> bool {
+    if effect.effect_type != crate::EffectType::Fill {
+        return false;
+    }
+    let parameters = [
+        effect
+            .effect_type
+            .parameter_id("fill_mask")
+            .expect("builtin Fill mask parameter"),
+        effect
+            .effect_type
+            .parameter_id("all_masks")
+            .expect("builtin Fill all masks parameter"),
+    ];
+    effect.properties.iter().any(|(_, property)| {
+        let id = property.descriptor.parameter_id();
+        let Some(index) = parameters.iter().position(|candidate| candidate == id) else {
+            return false;
         };
-        if *actual_schema != expected_schema {
-            return Err(format!(
-                "parameter schema `{parameter_id}` differs from the bound definition"
-            ));
-        }
+        (property.is_enabled() && property.is_animated())
+            || match property.static_value() {
+                mondrian_core::automation::PropertyValue::Float(value) => {
+                    if index == 0 {
+                        *value != 0.0
+                    } else {
+                        *value >= 0.5
+                    }
+                }
+                _ => true,
+            }
+    })
+}
+
+/// Object Removal consumes every enabled clip-local mask as its removal matte.
+///
+/// Unlike the parameter-selecting effects, there is no static switch that can
+/// prove masks unused: even a mask authored after preparation may matter on a
+/// later frame.
+fn object_removal_may_use_masks(effect: &EffectNode) -> bool {
+    effect.effect_type == crate::EffectType::ObjectRemoval
+}
+
+fn specialize_builtin_definition(
+    effect: &EffectNode,
+    definition: Arc<EffectDefinition>,
+    frame_context: Option<EffectFrameContext>,
+) -> Arc<EffectDefinition> {
+    // A plugin's published envelope is a claim to validate. Inferring it
+    // from that same plugin's ports would mask an optimistic declaration.
+    if matches!(effect.effect_type, crate::EffectType::External(_)) {
+        return definition;
     }
-    Ok(())
+    let contract = definition.execution_contract();
+    let specialized = match effect.effect_type {
+        crate::EffectType::ContourLights
+            if contour_lights_stroke_selection(effect) == Some(crate::ContourLightsStrokeSource::MaskPaths) =>
+        {
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                ..contract
+            }
+        }
+        crate::EffectType::Echo => EffectExecutionContract {
+            temporal_input: echo_author_time_extent(effect),
+            ..contract
+        },
+        crate::EffectType::PosterizeTime => EffectExecutionContract {
+            temporal_input: posterize_time_author_time_extent(effect),
+            ..contract
+        },
+        crate::EffectType::MotionDeblur => EffectExecutionContract {
+            temporal_input: crate::motion_deblur::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::MotionBlur => EffectExecutionContract {
+            temporal_input: crate::motion_blur::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::TimeDisplacement => EffectExecutionContract {
+            temporal_input: time_displacement_author_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::Timewarp => EffectExecutionContract {
+            roi_propagation: if crate::effect::timewarp::requires_full_frame(effect) {
+                crate::EffectRoiPropagation::FullFrame
+            } else {
+                contract.roi_propagation
+            },
+            temporal_input: frame_context.map_or(EffectTemporalInputExtent::UNBOUNDED, |frame| {
+                let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
+                EffectTemporalInputExtent { past: span, future: span }
+            }),
+            ..contract
+        },
+        crate::EffectType::Denoise => EffectExecutionContract {
+            temporal_input: crate::effect::denoise::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::Deflicker => EffectExecutionContract {
+            // The static Definition keeps an unbounded floor, while each
+            // authored instance declares the owner's exact past-only span that
+            // covers its first-frame reference. Without a frame grid there is
+            // no finite span and the builder already fails closed.
+            temporal_input: frame_context.map_or(EffectTemporalInputExtent::UNBOUNDED, |frame| {
+                EffectTemporalInputExtent {
+                    past: crate::EffectTemporalSpan::Finite(frame.available_range().duration),
+                    future: crate::EffectTemporalSpan::None,
+                }
+            }),
+            ..contract
+        },
+        crate::EffectType::SimpleWireRemoval => EffectExecutionContract {
+            // Spatial styles, static rounded-zero Frame Offset and statically
+            // identity geometry stay on the current frame. A temporal Frame
+            // Offset declares a finite symmetric envelope of at most 121 frames
+            // (or the owner duration); without a frame grid the builder already
+            // fails closed and the contract keeps the unbounded floor.
+            temporal_input: crate::simple_wire_removal::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::AutoCorrect => EffectExecutionContract {
+            // Static zero-smoothing grades (including inert scene-only state)
+            // and a statically 100% blend keep the current frame. A
+            // temporal-capable instance declares a finite symmetric envelope of
+            // the whole owner duration; without a frame grid the builder fails
+            // closed and the contract keeps the unbounded floor.
+            temporal_input: crate::auto_correct::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::HighlightRecovery => EffectExecutionContract {
+            // Auto mode can require a symmetric span of the owner duration.
+            temporal_input: crate::shadow_highlight::author_time_extent(effect, frame_context),
+            ..contract
+        },
+        crate::EffectType::Grain => EffectExecutionContract {
+            // Matte and comparison branches can be animated. Only the
+            // retimed matte can require a frame outside the current time.
+            topology: EffectGraphTopology::GeneralDag,
+            temporal_input: crate::film_grain::author_time_extent(effect),
+            ..contract
+        },
+        crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            topology: EffectGraphTopology::GeneralDag,
+            ..contract
+        },
+        crate::EffectType::ObjectRemoval => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            topology: EffectGraphTopology::GeneralDag,
+            ..contract
+        },
+        crate::EffectType::DepthBlur if crate::effect::uses_source_z(effect) => contract,
+        crate::EffectType::ParticleSystem if !effect.properties.iter().any(|(_,p)| {
+            matches!(p.static_value(),PropertyValue::VisualSource(value) if *value != mondrian_core::VisualSourceReference::Unbound)
+        }) => EffectExecutionContract {
+            // Procedural particles need only the primary tile and a linear stack.
+            topology: EffectGraphTopology::LinearChain,
+            roi_propagation:EffectRoiPropagation::PixelLocal,
+            ..contract
+        },
+        crate::EffectType::Stabilizer => {
+            let limit=crate::effect::stabilizer::history_limit(effect);
+            if limit.is_zero() && crate::effect::stabilizer::local_strength(effect)==0. {
+                return definition;
+            }
+            EffectExecutionContract {
+                topology: EffectGraphTopology::GeneralDag,
+                temporal_input: crate::graph::temporal_input_extent_for_sample_offset(limit),
+                ..contract
+            }
+        },
+        crate::EffectType::VideoCollage => {
+            let Ok(sources) = crate::video_collage::video_collage_sources(effect) else {
+                return definition;
+            };
+            let temporal_input = sources
+                .tiles
+                .iter()
+                .filter_map(|tile| {
+                    if tile.reference == mondrian_core::VisualSourceReference::Unbound {
+                        Some(tile.offset)
+                    } else {
+                        Some(tile.effective_reference().ok()?.retime()?.time_offset)
+                    }
+                })
+                .fold(
+                    EffectTemporalInputExtent::CURRENT_FRAME,
+                    |extent, offset| {
+                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                            offset,
+                        ))
+                    },
+                );
+            EffectExecutionContract { temporal_input, ..contract }
+        }
+        _ if contract.topology == EffectGraphTopology::GeneralDag => {
+            // A fixed bank of independent visual sources is sampled in
+            // parallel. Merge offsets, never accumulate one port onto another.
+            let temporal_input = effect
+                .properties
+                .iter()
+                .filter_map(|(_, property)| match property.static_value() {
+                    PropertyValue::VisualSource(reference) => reference.retime(),
+                    _ => None,
+                })
+                .fold(
+                    contract.temporal_input,
+                    |extent, retime| {
+                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                            retime.time_offset,
+                        ))
+                    },
+                );
+            EffectExecutionContract { temporal_input, ..contract }
+        }
+        _ => return definition,
+    };
+    if specialized == contract {
+        return definition;
+    }
+    Arc::new(definition.as_ref().clone().with_execution_contract(specialized))
+}
+
+fn time_displacement_author_extent(
+    effect: &EffectNode,
+    frame: Option<EffectFrameContext>,
+) -> EffectTemporalInputExtent {
+    let parameter =
+        |key| effect.effect_type.parameter_id(key).expect("time displacement parameter");
+    let maximum = parameter("max_displacement_time");
+    let animated = effect.properties.iter().any(|(_, property)| {
+        property.descriptor.parameter_id() == &maximum
+            && property.is_enabled()
+            && property.is_animated()
+    });
+    if !animated && effect.evaluate_f32_parameter(&maximum, TimelineTime::ZERO, 1.) == 0. {
+        return EffectTemporalInputExtent::CURRENT_FRAME;
+    }
+    let Some(frame) = frame else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    let span = crate::EffectTemporalSpan::Finite(frame.available_range().duration);
+    let owner = EffectTemporalInputExtent { past: span, future: span };
+    effect
+        .evaluate_visual_source_parameter(&parameter("map_source"))
+        .and_then(mondrian_core::VisualSourceReference::retime)
+        .map_or(owner, |retime| {
+            owner.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                retime.time_offset,
+            ))
+        })
+}
+
+fn posterize_time_author_time_extent(effect: &EffectNode) -> EffectTemporalInputExtent {
+    let frame_rate = effect
+        .effect_type
+        .parameter_id("frame_rate")
+        .expect("builtin posterize time parameter");
+    let animated = effect.properties.iter().any(|(_, property)| {
+        *property.descriptor.parameter_id() == frame_rate
+            && property.is_enabled()
+            && property.is_animated()
+    });
+    // An animated rate can ask for any held step, and the slowest authored rate
+    // is the largest one, so it is the worst case the contract must cover.
+    let frames_per_second = if animated {
+        crate::POSTERIZE_TIME_MIN_RATE
+    } else {
+        f64::from(effect.evaluate_f32_parameter(
+            &frame_rate,
+            TimelineTime::ZERO,
+            crate::POSTERIZE_TIME_DEFAULT_RATE as f32,
+        ))
+    };
+    let Ok(grade) = crate::PosterizeTimeGrade::new(frames_per_second) else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    let Ok(step) = grade.step() else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    let Ok(lookback) = TimelineTime::new(-step.numerator(), step.denominator()) else {
+        return EffectTemporalInputExtent::UNBOUNDED;
+    };
+    crate::graph::temporal_input_extent_for_sample_offset(lookback)
+}
+
+fn echo_author_time_extent(effect: &EffectNode) -> EffectTemporalInputExtent {
+    let id = |key| effect.effect_type.parameter_id(key).expect("builtin Echo parameter");
+    let time = id("echo_time");
+    let count = id("echo_count");
+    let animated = |parameter| {
+        effect.properties.iter().any(|(_, property)| {
+            property.descriptor.parameter_id() == parameter
+                && property.is_enabled()
+                && property.is_animated()
+        })
+    };
+    let count = if animated(&count) {
+        crate::ECHO_MAX_TAPS
+    } else {
+        effect
+            .evaluate_f32_parameter(&count, TimelineTime::ZERO, crate::ECHO_DEFAULT_COUNT as f32)
+            .round()
+            .max(0.0)
+            .min(crate::ECHO_MAX_TAPS as f32) as u32
+    };
+    let extent = |step: f32| {
+        crate::echo_offset(f64::from(step) * f64::from(count))
+            .map(crate::graph::temporal_input_extent_for_sample_offset)
+            .unwrap_or(EffectTemporalInputExtent::UNBOUNDED)
+    };
+    if animated(&time) {
+        extent(-crate::ECHO_MAX_TIME_SECONDS).merge(extent(crate::ECHO_MAX_TIME_SECONDS))
+    } else {
+        extent(effect.evaluate_f32_parameter(
+            &time,
+            TimelineTime::ZERO,
+            crate::ECHO_DEFAULT_TIME_SECONDS,
+        ))
+    }
 }
 
 fn evaluate_instances(
@@ -484,8 +1086,12 @@ fn evaluate_instances(
     working_color_space: WorkingColorSpace,
     frame_context: Option<EffectFrameContext>,
     time: TimelineTime,
+    masks: &Arc<[MaskComponent]>,
+    auxiliary: &AuxiliaryEvaluation,
 ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
     let mut builder = EffectGraphBuilderState::new();
+    builder.set_auxiliary_preview_sources(auxiliary.preview, Arc::clone(&auxiliary.unavailable));
+    builder.set_auxiliary_masks(Arc::clone(masks), time);
     let mut stage_bindings = Vec::with_capacity(instances.len());
     for (stage_index, instance) in instances.iter().enumerate() {
         stage_bindings.push(
@@ -517,6 +1123,7 @@ fn evaluate_instance_into_builder(
     let effect_key = instance.effect.effect_type.key();
     let input_value = builder.current_output();
     let mut staged = builder.clone();
+    staged.clear_missing_auxiliary_preview_request();
     let checkpoint = staged.checkpoint();
     staged.set_active_domain_contract(instance.definition.color_domain_contract());
     let context = EffectEvalContext { time, working_color_space, frame_context };
@@ -524,6 +1131,19 @@ fn evaluate_instance_into_builder(
         (instance.evaluator.evaluator())(&instance.effect, context, &mut staged)
     })) {
         Ok(Ok(())) => {
+            let auxiliary_sources = staged.auxiliary_sources_since(checkpoint);
+            if auxiliary_sources.iter().any(|source| {
+                source.effect_id() != instance.effect.id
+                    || instance.effect.evaluate_visual_source_parameter(source.parameter_id())
+                        != Some(source.authored_reference())
+            }) {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key,
+                    effect_id: instance.effect.id,
+                    reason: "auxiliary source does not belong to the frozen Effect parameter"
+                        .into(),
+                });
+            }
             let sampled = sample_binary_parameters(instance.binary_parameters.as_deref(), time);
             let binary_parameters = sampled.as_ref().or(instance.binary_parameters.as_ref());
             staged.bind_custom_runtime_owner_since(
@@ -544,24 +1164,85 @@ fn evaluate_instance_into_builder(
                     effect_id: instance.effect.id,
                 });
             }
-            staged
-                .validate_execution_contract_since(
-                    checkpoint,
-                    instance.definition.execution_contract(),
-                )
-                .map_err(
-                    |violation| EffectGraphBuildError::ExecutionContractViolation {
-                        effect_key: effect_key.clone(),
-                        effect_id: instance.effect.id,
-                        violation: Box::new(violation),
-                    },
-                )?;
+            let contract = instance.definition.execution_contract();
+            let binding_contract = if matches!(
+                instance.effect.effect_type,
+                crate::EffectType::Crop
+                    | crate::EffectType::Vignette
+                    | crate::EffectType::ColorWheel
+                    | crate::EffectType::Qualifier
+                    | crate::EffectType::LumaKey
+                    | crate::EffectType::ChromaKey
+                    | crate::EffectType::GamutCompression
+                    | crate::EffectType::Grain
+                    | crate::EffectType::HighlightRecovery
+            ) {
+                staged.dialect_execution_contract_since(checkpoint, contract)
+            } else {
+                staged
+                    .validate_execution_contract_since(checkpoint, contract)
+                    .map(|requirements| {
+                        // The definition covers every legal radius. Only specialize
+                        // after strict validation, preserving all backend guarantees
+                        // and the conservative envelopes of unrelated definitions.
+                        match instance.effect.effect_type {
+                            crate::EffectType::GaussianBlur
+                            | crate::EffectType::BoxBlur
+                            | crate::EffectType::DirectionalBlur => EffectExecutionContract {
+                                roi_propagation: requirements.roi_from_effect_input,
+                                ..contract
+                            },
+                            _ => contract,
+                        }
+                    })
+            }
+            .map_err(|violation| {
+                EffectGraphBuildError::ExecutionContractViolation {
+                    effect_key: effect_key.clone(),
+                    effect_id: instance.effect.id,
+                    violation: Box::new(violation),
+                }
+            })?;
+            // An identity three-way grade emits no op but retains the same
+            // FullFrame contract as a keyed grade.
+            let binding_contract = if instance.effect.effect_type == crate::EffectType::ColorWheel
+                && staged.node_ids_since(checkpoint).is_empty()
+            {
+                EffectExecutionContract {
+                    roi_propagation: EffectRoiPropagation::FullFrame,
+                    ..contract
+                }
+            } else {
+                binding_contract
+            };
             let mut binding = CompiledEffectStageBinding::new(
                 stage_index,
-                instance.definition.execution_contract(),
+                binding_contract,
                 input_value,
                 staged.current_output(),
                 staged.node_ids_since(checkpoint),
+            )
+            .with_auxiliary_sources(auxiliary_sources)
+            .with_input_history(staged.input_history_since(checkpoint))
+            .with_native_mask_pipeline(if !instance.definition.is_registered_builtin() {
+                None
+            } else if fill_may_use_masks(&instance.effect) {
+                Some(crate::graph::NativeMaskPipeline::Fill)
+            } else if object_removal_may_use_masks(&instance.effect) {
+                Some(crate::graph::NativeMaskPipeline::ObjectRemoval)
+            } else {
+                None
+            })
+            // These definitions declare the full animation envelope. Each sampled
+            // graph carries its active time edges or bypasses the stage entirely.
+            .with_explicit_primary_history(
+                instance.definition.is_registered_builtin()
+                    && matches!(
+                        instance.effect.effect_type,
+                        crate::EffectType::Denoise
+                            | crate::EffectType::TimeDisplacement
+                            | crate::EffectType::Stabilizer
+                    ),
             );
             if binding.contract().state_model == EffectStateModel::StatefulSequential {
                 binding.sequential_sample = frame_context.map(|context| Arc::new((context, time)));
@@ -569,7 +1250,46 @@ fn evaluate_instance_into_builder(
             *builder = staged;
             Ok(binding)
         }
-        Ok(Err(error)) => Err(error),
+        Ok(Err(error)) => {
+            if staged.auxiliary_preview_enabled()
+                && let EffectGraphBuildError::MissingAuxiliaryInput {
+                    effect_key,
+                    effect_id,
+                    parameter_id,
+                    slot,
+                } = &error
+                && let Some(request) = staged.missing_auxiliary_preview_request()
+                && *effect_id == instance.effect.id
+                && *effect_key == instance.effect.effect_type.key()
+                && request.effect_id == *effect_id
+                && request.parameter_id == *parameter_id
+                && request.slot == *slot
+                && instance.effect.evaluate_visual_source_parameter(parameter_id)
+                    == Some(request.authored_reference)
+            {
+                let cause = if request.reference == mondrian_core::VisualSourceReference::Unbound {
+                    crate::AuxiliaryPreviewFallbackCause::Unbound
+                } else {
+                    crate::AuxiliaryPreviewFallbackCause::Unavailable
+                };
+                return Ok(CompiledEffectStageBinding::new(
+                    stage_index,
+                    EffectExecutionContract::IDENTITY,
+                    input_value,
+                    input_value,
+                    Arc::<[EffectGraphNodeId]>::from([]),
+                )
+                .with_auxiliary_preview_fallback(Some(
+                    crate::AuxiliaryPreviewFallback::new(
+                        request.effect_id,
+                        request.parameter_id.clone(),
+                        request.reference,
+                        cause,
+                    ),
+                )));
+            }
+            Err(error)
+        }
         Err(_) => {
             crate::extension_contract::record_extension_runtime_failure(
                 instance.definition.key(),
@@ -619,6 +1339,35 @@ impl PreparedGradeGraph {
         working_color_space: WorkingColorSpace,
         lut_cache: &LutPreparationCache,
     ) -> Result<Self, EffectGraphBuildError> {
+        Self::prepare_with_resources(
+            graph,
+            working_color_space,
+            EffectPreparationContext::new(lut_cache),
+            false,
+        )
+    }
+
+    /// Prepare a Preview-only grade whose missing typed source can be an advisory identity.
+    pub fn prepare_for_auxiliary_preview_with_lut_cache(
+        graph: &GradeGraph,
+        working_color_space: WorkingColorSpace,
+        lut_cache: &LutPreparationCache,
+    ) -> Result<Self, EffectGraphBuildError> {
+        Self::prepare_with_resources(
+            graph,
+            working_color_space,
+            EffectPreparationContext::new(lut_cache),
+            true,
+        )
+    }
+
+    /// Prepare a grade using the render owner's immutable project resources.
+    pub fn prepare_with_resources(
+        graph: &GradeGraph,
+        working_color_space: WorkingColorSpace,
+        resources: EffectPreparationContext<'_>,
+        auxiliary_preview: bool,
+    ) -> Result<Self, EffectGraphBuildError> {
         graph.validate_author_state().map_err(|error| {
             EffectGraphBuildError::GradeGraphInvalidAuthorState {
                 output_node_id: graph.output,
@@ -633,8 +1382,14 @@ impl PreparedGradeGraph {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let stack =
-            PreparedEffectStack::prepare_with_lut_cache(&effects, working_color_space, lut_cache)?;
+        let stack = PreparedEffectStack::prepare_with_optional_frame_context(
+            &effects,
+            working_color_space,
+            None,
+            resources,
+            &[],
+            auxiliary_preview,
+        )?;
         let effect_instances = stack
             .instances
             .iter()
@@ -647,6 +1402,7 @@ impl PreparedGradeGraph {
             &effect_instances,
             working_color_space,
             TimelineTime::ZERO,
+            &[],
         )?;
         prepare_effect_graph_topology(&zero_evaluation.graph)
             .ok_or(EffectGraphBuildError::InvalidGraph)?;
@@ -662,11 +1418,12 @@ impl PreparedGradeGraph {
         })
     }
 
-    fn evaluate_with_stage_bindings(
+    fn evaluate_with_stage_bindings_and_sources(
         &self,
         time: TimelineTime,
+        unavailable: &[mondrian_core::VisualSourceReference],
     ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == TimelineTime::ZERO && unavailable.is_empty() {
             return Ok(self.inner.zero_evaluation.clone());
         }
         evaluate_grade_graph(
@@ -675,6 +1432,7 @@ impl PreparedGradeGraph {
             &self.inner.effect_instances,
             self.inner.stack.working_color_space,
             time,
+            unavailable,
         )
     }
 
@@ -725,6 +1483,7 @@ fn evaluate_grade_graph(
     effect_instances: &HashMap<EffectId, usize>,
     working_color_space: WorkingColorSpace,
     time: TimelineTime,
+    unavailable: &[mondrian_core::VisualSourceReference],
 ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
     evaluate_grade_graph_output(
         graph,
@@ -733,6 +1492,7 @@ fn evaluate_grade_graph(
         effect_instances,
         working_color_space,
         time,
+        unavailable,
     )
 }
 
@@ -743,9 +1503,11 @@ fn evaluate_grade_graph_output(
     effect_instances: &HashMap<EffectId, usize>,
     working_color_space: WorkingColorSpace,
     time: TimelineTime,
+    unavailable: &[mondrian_core::VisualSourceReference],
 ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
     let nodes = graph.nodes.iter().map(|node| (node.id, node)).collect::<HashMap<_, _>>();
     let mut builder = EffectGraphBuilderState::new();
+    builder.set_auxiliary_preview_sources(stack.auxiliary_preview, unavailable.into());
     let mut outputs = HashMap::with_capacity(nodes.len());
     let mut bindings = Vec::with_capacity(effect_instances.len());
     let output = evaluate_grade_node(
@@ -916,7 +1678,7 @@ pub struct EffectProgramDependencyIdentity {
     pub resource_fingerprint: [u8; 32],
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PreparedEffectProgramInner {
     stack: PreparedEffectStack,
     masks: Arc<[MaskComponent]>,
@@ -926,6 +1688,8 @@ struct PreparedEffectProgramInner {
     dependency_identity: EffectProgramDependencyIdentity,
     zero_topology: Arc<PreparedEffectGraphTopology>,
     zero_compiled: Arc<CompiledEffectGraph>,
+    auxiliary_unavailable: Arc<[mondrian_core::VisualSourceReference]>,
+    origin_family: Arc<()>,
 }
 
 /// Resource-bound effect and mask program shared by Preview and Export.
@@ -944,6 +1708,52 @@ pub struct PreparedEffectInput {
 }
 
 impl PreparedEffectInput {
+    /// Audit only the author-controlled picture references entering this
+    /// stack stage. The history visitor must stop *before* the consumer:
+    /// neither its own requests nor downstream retimes affect its input.
+    pub fn visit_stack_input_sources(
+        &self,
+        mut visit: impl FnMut(mondrian_core::VisualSourceReference),
+    ) -> Result<(), EffectGraphBuildError> {
+        let EffectStageOrigin::Stack { index } = self.origin else {
+            return Err(EffectGraphBuildError::InvalidGraph);
+        };
+        self.program.visit_visual_source_windows_until(
+            Some(index),
+            None,
+            |reference, _, _, _, _| visit(reference),
+        )
+    }
+
+    /// Tracked foregrounds belonging to this exact Object Removal stage.
+    /// The entering graph has no downstream mask nodes, so hold the author's
+    /// immutable tracks rather than re-evaluating a consumer recursively.
+    pub fn clean_plate_occlusion(&self) -> Option<crate::clean_plate::CleanPlateOcclusion<'_>> {
+        let EffectStageOrigin::Stack { index } = self.origin else {
+            return None;
+        };
+        let instance = self.program.inner.stack.instances.get(index)?;
+        // Program masks are filtered to Clip coverage. The author stack owns
+        // every target, including masks scoped exclusively to this effect.
+        crate::clean_plate::CleanPlateOcclusion::new(
+            &instance.effect,
+            &self.program.inner.stack.masks,
+        )
+    }
+
+    /// Exact Definition position, including any shared grade assignment.
+    pub const fn origin(&self) -> EffectStageOrigin {
+        self.origin
+    }
+
+    /// Match this input's exact frozen author program across Preview source views.
+    pub fn belongs_to_author_program(&self, program: &PreparedEffectProgram) -> bool {
+        Arc::ptr_eq(
+            &self.program.inner.origin_family,
+            &program.inner.origin_family,
+        )
+    }
+
     /// Reevaluate only upstream dependencies at exact Clip author time. The
     /// waiting Definition and downstream builders/processors are never called.
     pub fn evaluate(
@@ -961,7 +1771,370 @@ impl PreparedEffectInput {
     }
 }
 
+// Both motion filters visit adjacent integral shifts of the entering
+// instant, including at a fractional owner phase. Reuse the same boundary
+// admission as the pixel evaluator so neither handle nor trim is crossed.
+fn motion_source_window(
+    effect: &EffectNode,
+    frame: EffectFrameContext,
+    support: EffectTemporalInputExtent,
+    first: TimelineTime,
+    last: TimelineTime,
+) -> Result<(TimelineTime, TimelineTime), EffectGraphBuildError> {
+    use crate::{motion_window::MotionWindow, EffectTemporalSpan};
+    let invalid =
+        |error: mondrian_core::TimelineTimeError| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: error.to_string(),
+        };
+    let count = |span| match span {
+        EffectTemporalSpan::None => Ok(0),
+        EffectTemporalSpan::Finite(delta) => delta
+            .to_frame_position(frame.frame_rate(), mondrian_core::FrameRounding::Ceil)
+            .map(|position| position.frame as usize),
+        EffectTemporalSpan::Unbounded => Err(mondrian_core::TimelineTimeError::Overflow),
+    };
+    let early = MotionWindow::resolve(frame, first, count(support.past).map_err(invalid)?, 0)
+        .map_err(invalid)?;
+    let late = MotionWindow::resolve(frame, last, 0, count(support.future).map_err(invalid)?)
+        .map_err(invalid)?;
+    Ok((
+        first.checked_add(early.shifts()[0]).map_err(invalid)?,
+        last.checked_add(late.shifts()[late.shifts().len() - 1]).map_err(invalid)?,
+    ))
+}
+
+/// Additional author-grid samples needed by a downstream Clip history effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EffectVisualSourceWindow {
+    Selected,
+    ClipStart(usize),
+    WholeClip,
+    /// Bounds arbitrary sub-frame instants, including the final fractional cell.
+    ContinuousClip,
+}
+
 impl PreparedEffectProgram {
+    /// Conservative history needed for earlier stages of this Clip.
+    pub fn input_history_extent(
+        &self,
+    ) -> Result<EffectTemporalInputExtent, crate::EffectExecutionContractError> {
+        // A cut (always the first sample) deliberately emits no history edge.
+        // Range admission needs the authored envelope even at that sample.
+        let inner = &self.inner;
+        let adaptive = inner
+            .grade_before
+            .iter()
+            .chain(inner.grade_after.iter())
+            .flat_map(|grade| grade.inner.stack.instances.iter())
+            .chain(inner.stack.instances.iter())
+            .filter(|instance| instance.effect.effect_type == crate::EffectType::Stabilizer)
+            .try_fold(
+                EffectTemporalInputExtent::CURRENT_FRAME,
+                |extent, instance| {
+                    extent.accumulate(instance.definition.execution_contract().temporal_input)
+                },
+            )?;
+        self.inner
+            .zero_compiled
+            .stage_bindings()
+            .iter()
+            .try_fold(adaptive, |total, stage| {
+                let local = stage.input_history().iter().fold(
+                    EffectTemporalInputExtent::CURRENT_FRAME,
+                    |extent, sample| {
+                        extent.merge(crate::graph::temporal_input_extent_for_sample_offset(
+                            sample.offset(),
+                        ))
+                    },
+                );
+                total.accumulate(local)
+            })
+    }
+
+    /// Visit the frozen, bound VisualSource addresses of enabled stages.
+    ///
+    /// Range capture is conservative across dynamic graph builders. An
+    /// address can become active at any sample without changing its authored
+    /// value, so a single compiled graph's slots are insufficient here.
+    pub fn visit_authored_visual_sources(
+        &self,
+        mut visit: impl FnMut(mondrian_core::VisualSourceReference),
+    ) -> Result<(), EffectGraphBuildError> {
+        let mut sources = Vec::new();
+        self.visit_visual_source_history(|reference, _, _| sources.push(reference))?;
+        // Preserve the established forward author traversal for callers
+        // that only need the selected addresses.
+        for source in sources.into_iter().rev() {
+            visit(source);
+        }
+        Ok(())
+    }
+
+    /// Visit a source and the earliest downstream history offset that may reach it.
+    pub fn visit_visual_source_history(
+        &self,
+        mut visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
+        self.visit_visual_source_windows(|reference, offset, temporal, _| {
+            visit(reference, offset, temporal)
+        })
+    }
+
+    /// Visit upstream sources together with the author-grid windows that consume them.
+    pub fn visit_visual_source_windows(
+        &self,
+        mut visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+            EffectVisualSourceWindow,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
+        self.visit_visual_source_windows_in_range(None, |reference, offset, temporal, window, _| {
+            visit(reference, offset, temporal, window)
+        })
+    }
+
+    /// Audit a closed range of Clip-local output instants. The last callback
+    /// argument is the projected Clip-local input interval, before any
+    /// additional history/offset. No traversal here requests a pixel.
+    pub fn visit_visual_source_windows_in_range(
+        &self,
+        selected: Option<(TimelineTime, TimelineTime)>,
+        visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+            EffectVisualSourceWindow,
+            Option<(TimelineTime, TimelineTime)>,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
+        self.visit_visual_source_windows_until(None, selected, visit)
+    }
+
+    fn visit_visual_source_windows_until(
+        &self,
+        stack_end: Option<usize>,
+        mut selected: Option<(TimelineTime, TimelineTime)>,
+        mut visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+            EffectVisualSourceWindow,
+            Option<(TimelineTime, TimelineTime)>,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
+        let inner = &self.inner;
+        let stack = match stack_end {
+            Some(end) => {
+                inner.stack.instances.get(..end).ok_or(EffectGraphBuildError::InvalidGraph)?
+            }
+            None => &inner.stack.instances[..],
+        };
+        let instances = inner
+            .grade_before
+            .iter()
+            .flat_map(|grade| grade.inner.stack.instances.iter())
+            .chain(stack.iter())
+            .chain(
+                inner
+                    .grade_after
+                    .iter()
+                    .filter(|_| stack_end.is_none())
+                    .flat_map(|grade| grade.inner.stack.instances.iter()),
+            );
+        let mut downstream = TimelineTime::ZERO;
+        let mut echo = EffectTemporalInputExtent::CURRENT_FRAME;
+        let mut window = EffectVisualSourceWindow::Selected;
+        for instance in instances.rev() {
+            // The inactive image reference remains authored for switching back.
+            if crate::effect::uses_source_z(&instance.effect) {
+                continue;
+            }
+            if instance.effect.effect_type == crate::EffectType::TimeDisplacement
+                && instance.definition.execution_contract().temporal_input
+                    == EffectTemporalInputExtent::CURRENT_FRAME
+            {
+                continue;
+            }
+            let effect = &instance.effect;
+            if effect.effect_type == crate::EffectType::Stabilizer {
+                downstream = downstream
+                    .checked_add(crate::effect::stabilizer::history_limit(effect))
+                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    })?;
+                continue;
+            }
+            if effect.effect_type == crate::EffectType::Timewarp {
+                // An absolute retime replaces the downstream time domain.
+                // Extra downstream reads can lie inside or outside the selected
+                // interval. In that case use the complete available owner grid.
+                let input = selected.filter(|_| {
+                    downstream.is_zero()
+                        && echo == EffectTemporalInputExtent::CURRENT_FRAME
+                        && window == EffectVisualSourceWindow::Selected
+                });
+                if let Some(frame) = self.frame_context() {
+                    if let Some(mapped) =
+                        crate::effect::timewarp::source_window(effect, frame, input)?
+                    {
+                        if selected.is_some() {
+                            selected = Some(mapped);
+                            downstream = TimelineTime::ZERO;
+                            echo = EffectTemporalInputExtent::CURRENT_FRAME;
+                            window = EffectVisualSourceWindow::Selected;
+                        } else {
+                            window = window.max(EffectVisualSourceWindow::WholeClip);
+                        }
+                    }
+                } else {
+                    window = window.max(EffectVisualSourceWindow::WholeClip);
+                }
+                if crate::effect::timewarp::uses_layers(effect) {
+                    for reference in crate::effect::timewarp::layer_references(effect) {
+                        visit(reference, downstream, echo, window, selected);
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                effect.effect_type,
+                crate::EffectType::MotionBlur | crate::EffectType::MotionDeblur
+            ) {
+                let support = instance.definition.execution_contract().temporal_input;
+                if support != EffectTemporalInputExtent::CURRENT_FRAME {
+                    if let (Some(frame), Some((first, last))) = (self.frame_context(), selected)
+                        && downstream.is_zero()
+                        && echo == EffectTemporalInputExtent::CURRENT_FRAME
+                        && window == EffectVisualSourceWindow::Selected
+                    {
+                        selected = Some(motion_source_window(effect, frame, support, first, last)?);
+                    } else {
+                        echo = echo.accumulate(support).map_err(|error| {
+                            EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: error.to_string(),
+                            }
+                        })?;
+                    }
+                }
+                continue;
+            }
+            if instance.effect.effect_type == crate::EffectType::VideoCollage {
+                let mut local = TimelineTime::ZERO;
+                let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: instance.effect.effect_type.key(),
+                    effect_id: instance.effect.id,
+                    reason,
+                };
+                let sources = crate::video_collage::video_collage_sources(&instance.effect)
+                    .map_err(|error| invalid(error.to_string()))?;
+                for tile in sources.tiles.into_iter().rev() {
+                    let reference =
+                        tile.effective_reference().map_err(|error| invalid(error.to_string()))?;
+                    if reference == mondrian_core::VisualSourceReference::Unbound {
+                        local = local.min(tile.offset);
+                    } else {
+                        visit(reference, downstream, echo, window, selected);
+                    }
+                }
+                downstream =
+                    downstream.checked_add(local).map_err(|error| invalid(error.to_string()))?;
+            } else {
+                let properties = instance.effect.properties.iter().collect::<Vec<_>>();
+                for (_, property) in properties.into_iter().rev() {
+                    if let mondrian_core::PropertyValue::VisualSource(reference) =
+                        property.static_value()
+                        && *reference != mondrian_core::VisualSourceReference::Unbound
+                    {
+                        // Only the driving port observes history. Materials,
+                        // the entering image and upstream ports keep their
+                        // original dependency windows.
+                        let (source_window, interval) =
+                            if crate::simulation_history::observes_history(
+                                &effect.effect_type,
+                                property.descriptor.parameter_id(),
+                            ) {
+                                if let Some((a, b)) = selected
+                                    && window == EffectVisualSourceWindow::Selected
+                                    && downstream.is_zero()
+                                    && echo == EffectTemporalInputExtent::CURRENT_FRAME
+                                {
+                                    let start = self
+                                        .frame_context()
+                                        .map_or(TimelineTime::ZERO, |f| f.available_range().start);
+                                    (window, Some((start.min(a.min(b)), start.max(a.max(b)))))
+                                } else {
+                                    (EffectVisualSourceWindow::ContinuousClip, selected)
+                                }
+                            } else {
+                                (window, selected)
+                            };
+                        visit(*reference, downstream, echo, source_window, interval);
+                    }
+                }
+                if instance.effect.effect_type == crate::EffectType::Echo {
+                    echo = echo.accumulate(echo_author_time_extent(&instance.effect)).map_err(
+                        |error| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: instance.effect.effect_type.key(),
+                            effect_id: instance.effect.id,
+                            reason: error.to_string(),
+                        },
+                    )?;
+                }
+                if instance.effect.effect_type == crate::EffectType::TimeDisplacement {
+                    // Any earlier visual reference may be sampled at a time
+                    // selected by the map. Only dependency auditing uses this
+                    // conservative window, never image acquisition.
+                    window = EffectVisualSourceWindow::ContinuousClip;
+                }
+                if instance.effect.effect_type == crate::EffectType::CleanPlate {
+                    use mondrian_core::PropertyValue;
+                    let effect = &instance.effect;
+                    let id = |key| {
+                        effect.effect_type.parameter_id(key).expect("builtin Clean Plate parameter")
+                    };
+                    let alignment =
+                        effect.evaluate_enum_parameter(&id("alignment"), TimelineTime::ZERO);
+                    let local = if alignment.as_deref() == Some("frozen") {
+                        let limit = crate::clean_plate::CLEAN_PLATE_MAX_REFERENCES;
+                        let reference_count = id("reference_count");
+                        let animated = effect.properties.iter().any(|(_, property)| {
+                            property.descriptor.parameter_id() == &reference_count
+                                && property.is_enabled()
+                                && property.is_animated()
+                        });
+                        let authored_count =
+                            effect.evaluate_parameter(&reference_count, TimelineTime::ZERO);
+                        let count = match (animated, authored_count) {
+                            (false, Some(PropertyValue::Int(count)))
+                                if (1..=limit as i64).contains(&count) =>
+                            {
+                                count as usize
+                            }
+                            _ => limit,
+                        };
+                        EffectVisualSourceWindow::ClipStart(count)
+                    } else {
+                        EffectVisualSourceWindow::WholeClip
+                    };
+                    window = window.max(local);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Immutable selection available for an owner to reuse during a subsequent
     /// parameter-only preparation. Source recipes remain the host's authority.
     pub fn image_input_layout(&self, effect_id: EffectId) -> Option<&PreparedEffectImageInputs> {
@@ -1053,6 +2226,28 @@ impl PreparedEffectProgram {
         self.input_for_stage(graph.processor_input_stage(node)?)
     }
 
+    /// Locate the certified binding of one enabled Clip effect, excluding grade
+    /// assignments and synthetic mask stages. Never interpret a UI list index
+    /// as a compiled stage position (disabled effects have no stage).
+    pub fn stack_stage(&self, id: EffectId) -> Option<&CompiledEffectStageBinding> {
+        let mut matches = self
+            .inner
+            .stack
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.effect.id == id);
+        let (index, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        self.inner
+            .zero_compiled
+            .stage_bindings()
+            .iter()
+            .find(|binding| binding.origin() == Some(EffectStageOrigin::Stack { index }))
+    }
+
     /// Bind an entering-value capability from this program's actual compiler
     /// binding. This is not an authored stack index or an EffectId lookup.
     /// Synthetic composite/mask stages and zero-input producers have no such
@@ -1082,6 +2277,31 @@ impl PreparedEffectProgram {
             return None;
         }
         Some(PreparedEffectInput { program: self.clone(), origin })
+    }
+
+    /// Rebind a certified entering value to this source-fact view of the same
+    /// prepared program.
+    pub fn rebind_input(&self, input: &PreparedEffectInput) -> Option<PreparedEffectInput> {
+        if !input.belongs_to_author_program(self) {
+            return None;
+        }
+        let binding = self
+            .inner
+            .zero_compiled
+            .stage_bindings()
+            .iter()
+            .find(|stage| stage.origin() == Some(input.origin))?;
+        self.input_for_stage(binding)
+    }
+
+    /// Resolve a stage's author position after verifying this program owns its binding.
+    pub fn stage_origin(&self, stage: &CompiledEffectStageBinding) -> Option<EffectStageOrigin> {
+        self.inner
+            .zero_compiled
+            .stage_bindings()
+            .iter()
+            .find(|binding| binding.shares_origin(stage))?
+            .origin()
     }
 
     fn canonicalize_origins(
@@ -1136,6 +2356,53 @@ impl PreparedEffectProgram {
         )
     }
 
+    /// Explicit Preview preparation. Missing typed inputs become diagnosed
+    /// identities; ordinary preparation and Export remain strict.
+    pub fn prepare_for_auxiliary_preview(
+        effects: &[EffectNode],
+        masks: &[MaskComponent],
+        working_color_space: WorkingColorSpace,
+    ) -> Result<Self, EffectGraphBuildError> {
+        Self::prepare_hierarchical_for_auxiliary_preview(
+            effects,
+            masks,
+            &[],
+            &[],
+            working_color_space,
+            None,
+            &LutPreparationCache::uncached(),
+        )
+    }
+
+    /// Preview-only hierarchy. Every supplied grade must be prepared through
+    /// its explicit Preview constructor; policy cannot leak through a cache hit.
+    pub fn prepare_hierarchical_for_auxiliary_preview(
+        effects: &[EffectNode],
+        masks: &[MaskComponent],
+        grade_before: &[PreparedGradeGraph],
+        grade_after: &[PreparedGradeGraph],
+        working_color_space: WorkingColorSpace,
+        frame_context: Option<EffectFrameContext>,
+        lut_cache: &LutPreparationCache,
+    ) -> Result<Self, EffectGraphBuildError> {
+        Self::prepare_hierarchical_with_resources(
+            effects,
+            masks,
+            grade_before,
+            grade_after,
+            working_color_space,
+            frame_context,
+            EffectPreparationContext::new(lut_cache),
+            true,
+        )
+    }
+
+    /// Whether this immutable program admits Preview auxiliary substitutions.
+    /// Export owners must reject this policy, even if this frame has no fallback.
+    pub fn auxiliary_preview_enabled(&self) -> bool {
+        self.inner.stack.auxiliary_preview
+    }
+
     /// Prepare the canonical hierarchy around one Clip's legacy stack.
     ///
     /// `grade_before` contains group pre-Clip grades. `grade_after` contains
@@ -1157,6 +2424,7 @@ impl PreparedEffectProgram {
             working_color_space,
             None,
             EffectPreparationContext::new(lut_cache),
+            false,
         )
     }
 
@@ -1178,6 +2446,7 @@ impl PreparedEffectProgram {
             working_color_space,
             Some(frame_context),
             EffectPreparationContext::new(lut_cache),
+            false,
         )
     }
 
@@ -1192,14 +2461,28 @@ impl PreparedEffectProgram {
         working_color_space: WorkingColorSpace,
         frame_context: Option<EffectFrameContext>,
         resources: EffectPreparationContext<'_>,
+        auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
+        if grade_before
+            .iter()
+            .chain(grade_after)
+            .any(|grade| grade.inner.stack.auxiliary_preview != auxiliary_preview)
+        {
+            return Err(EffectGraphBuildError::InvalidGraph);
+        }
         let stack = PreparedEffectStack::prepare_with_optional_frame_context(
             effects,
             working_color_space,
             frame_context,
             resources,
+            masks,
+            auxiliary_preview,
         )?;
-        let masks = masks.iter().filter(|mask| mask.enabled).cloned().collect::<Vec<_>>();
+        let masks = masks
+            .iter()
+            .filter(|mask| mask.applies_clip_coverage())
+            .cloned()
+            .collect::<Vec<_>>();
         let grade_before: Arc<[PreparedGradeGraph]> = grade_before.to_vec().into();
         let grade_after: Arc<[PreparedGradeGraph]> = grade_after.to_vec().into();
         let zero_evaluation = evaluate_effect_pipeline(
@@ -1207,7 +2490,8 @@ impl PreparedEffectProgram {
             &stack,
             &masks,
             &grade_after,
-            TimelineTime::ZERO,
+            zero_evaluation_time(frame_context),
+            &[],
         );
         let zero_evaluation = zero_evaluation?;
         let zero_graph = zero_evaluation.graph;
@@ -1245,6 +2529,8 @@ impl PreparedEffectProgram {
                     dependency_identity,
                     zero_topology: topology,
                     zero_compiled,
+                    auxiliary_unavailable: Arc::from([]),
+                    origin_family: Arc::new(()),
                 }),
             });
         }
@@ -1272,6 +2558,8 @@ impl PreparedEffectProgram {
                 dependency_identity,
                 zero_topology: topology,
                 zero_compiled,
+                auxiliary_unavailable: Arc::from([]),
+                origin_family: Arc::new(()),
             }),
         })
     }
@@ -1285,7 +2573,7 @@ impl PreparedEffectProgram {
         &self,
         time: TimelineTime,
     ) -> Result<Arc<CompiledEffectGraph>, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.inner.stack.frame_context) {
             return Ok(Arc::clone(&self.inner.zero_compiled));
         }
         let mut evaluation = evaluate_effect_pipeline(
@@ -1294,10 +2582,12 @@ impl PreparedEffectProgram {
             &self.inner.masks,
             &self.inner.grade_after,
             time,
+            &self.inner.auxiliary_unavailable,
         )?;
         self.canonicalize_origins(&mut evaluation)?;
+        let envelope = self.evaluation_envelope(&evaluation.stage_bindings)?;
         let graph = evaluation.graph;
-        if graph.is_identity() && self.inner.execution_envelope.stages().is_empty() {
+        if graph.is_identity() && envelope.stages().is_empty() {
             return identity_compiled_effect_graph().ok_or(EffectGraphBuildError::InvalidGraph);
         }
         let topology = if self.inner.zero_topology.matches(&graph) {
@@ -1308,11 +2598,7 @@ impl PreparedEffectProgram {
             )
         };
         topology
-            .bind_with_execution_bindings(
-                graph,
-                self.inner.execution_envelope.clone(),
-                evaluation.stage_bindings,
-            )
+            .bind_with_execution_bindings(graph, envelope, evaluation.stage_bindings)
             .ok_or(EffectGraphBuildError::InvalidGraph)
     }
 
@@ -1327,7 +2613,7 @@ impl PreparedEffectProgram {
         time: TimelineTime,
         session: &mut EffectExecutionSession,
     ) -> Result<Arc<CompiledEffectGraph>, EffectGraphBuildError> {
-        if time == TimelineTime::ZERO {
+        if time == zero_evaluation_time(self.inner.stack.frame_context) {
             return Ok(Arc::clone(&self.inner.zero_compiled));
         }
         let mut evaluation = evaluate_effect_pipeline(
@@ -1336,10 +2622,12 @@ impl PreparedEffectProgram {
             &self.inner.masks,
             &self.inner.grade_after,
             time,
+            &self.inner.auxiliary_unavailable,
         )?;
         self.canonicalize_origins(&mut evaluation)?;
+        let envelope = self.evaluation_envelope(&evaluation.stage_bindings)?;
         let graph = evaluation.graph;
-        if graph.is_identity() && self.inner.execution_envelope.stages().is_empty() {
+        if graph.is_identity() && envelope.stages().is_empty() {
             return identity_compiled_effect_graph().ok_or(EffectGraphBuildError::InvalidGraph);
         }
         let (topology, retain_after_binding) = if self.inner.zero_topology.matches(&graph) {
@@ -1356,16 +2644,119 @@ impl PreparedEffectProgram {
             )
         };
         let compiled = topology
-            .bind_with_execution_bindings(
-                graph,
-                self.inner.execution_envelope.clone(),
-                evaluation.stage_bindings,
-            )
+            .bind_with_execution_bindings(graph, envelope, evaluation.stage_bindings)
             .ok_or(EffectGraphBuildError::InvalidGraph)?;
         if retain_after_binding {
             session.retain_effect_topology(topology);
         }
         Ok(compiled)
+    }
+
+    fn evaluation_envelope(
+        &self,
+        bindings: &[CompiledEffectStageBinding],
+    ) -> Result<EffectExecutionEnvelope, EffectGraphBuildError> {
+        // Topology can stay fixed while a sampled radius changes the ROI.
+        // Reuse the prepared envelope only when the validated frame contracts
+        // still match it, including stages that emitted no operation.
+        let prepared = &self.inner.execution_envelope;
+        if bindings
+            .iter()
+            .map(CompiledEffectStageBinding::contract)
+            .eq(prepared.stages().iter().copied())
+        {
+            Ok(prepared.clone())
+        } else {
+            execution_envelope_for_bindings(bindings)
+        }
+    }
+
+    /// Re-evaluate this exact frozen Preview program with host-proved missing
+    /// addresses. The author snapshot and all unfailed Definition stages remain
+    /// intact. Strict programs refuse this API, including an empty decision set.
+    pub fn evaluate_auxiliary_preview(
+        &self,
+        time: TimelineTime,
+        unavailable: &[mondrian_core::VisualSourceReference],
+    ) -> Result<Arc<CompiledEffectGraph>, EffectGraphBuildError> {
+        self.with_auxiliary_preview_unavailable_sources(unavailable)?.evaluate(time)
+    }
+
+    /// Freeze host-proved unavailable addresses into a read-only, attempt-local
+    /// Preview view. Retain this view for temporal samples and processor input
+    /// capabilities; the original program and its cached topology stay intact.
+    /// Source facts must authorize these decisions for every sample evaluated
+    /// through this view. A failure at only one decode time is not such proof.
+    pub fn with_auxiliary_preview_unavailable_sources(
+        &self,
+        unavailable: &[mondrian_core::VisualSourceReference],
+    ) -> Result<Self, EffectGraphBuildError> {
+        if !self.auxiliary_preview_enabled() {
+            return Err(EffectGraphBuildError::InvalidGraph);
+        }
+        let mut entries = unavailable
+            .iter()
+            .map(|reference| {
+                serde_json::to_vec(reference)
+                    .map(|bytes| (bytes, *reference))
+                    .map_err(|_| EffectGraphBuildError::InvalidGraph)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|a, b| a.0 == b.0);
+        let sources = entries.iter().map(|entry| entry.1).collect::<Vec<_>>();
+        if self.inner.auxiliary_unavailable.as_ref() == sources.as_slice() {
+            return Ok(self.clone());
+        }
+        let mut evaluation = evaluate_effect_pipeline(
+            &self.inner.grade_before,
+            &self.inner.stack,
+            &self.inner.masks,
+            &self.inner.grade_after,
+            zero_evaluation_time(self.inner.stack.frame_context),
+            &sources,
+        )?;
+        // A changed source context changes Definition entering values. Seal a
+        // fresh capability owner: neither the base program nor another view
+        // can authorize an input prefix from this view's graph.
+        let proof = Arc::new(());
+        for binding in Arc::make_mut(&mut evaluation.stage_bindings) {
+            binding.seal_origin(&proof);
+        }
+        let envelope = execution_envelope_for_bindings(&evaluation.stage_bindings)?;
+        let topology = if self.inner.zero_topology.matches(&evaluation.graph) {
+            Arc::clone(&self.inner.zero_topology)
+        } else {
+            Arc::new(
+                prepare_effect_graph_topology(&evaluation.graph)
+                    .ok_or(EffectGraphBuildError::InvalidGraph)?,
+            )
+        };
+        let zero_compiled = topology
+            .bind_with_execution_bindings(
+                evaluation.graph,
+                envelope.clone(),
+                evaluation.stage_bindings,
+            )
+            .ok_or(EffectGraphBuildError::InvalidGraph)?;
+        let mut inner = (*self.inner).clone();
+        inner.dependency_identity =
+            hierarchical_dependency_identity(&inner.stack, &inner.grade_before, &inner.grade_after);
+        if !entries.is_empty() {
+            let mut hasher = Sha256::new();
+            hasher.update(b"mondrian.auxiliary-preview-source-view.v1");
+            hasher.update(inner.dependency_identity.resource_fingerprint);
+            for (bytes, _) in entries {
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            inner.dependency_identity.resource_fingerprint = hasher.finalize().into();
+        }
+        inner.execution_envelope = envelope;
+        inner.zero_topology = topology;
+        inner.zero_compiled = zero_compiled;
+        inner.auxiliary_unavailable = sources.into();
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     /// Aggregated execution contract for the effect stack and masks.
@@ -1424,6 +2815,13 @@ impl PreparedEffectProgram {
         std::mem::size_of::<Self>()
             .saturating_add(std::mem::size_of::<PreparedEffectProgramInner>())
             .saturating_add(self.inner.stack.retained_bytes_estimate())
+            .saturating_add(
+                self.inner
+                    .auxiliary_unavailable
+                    .len()
+                    .saturating_mul(std::mem::size_of::<mondrian_core::VisualSourceReference>()),
+            )
+            .saturating_add(2 * std::mem::size_of::<usize>())
             .saturating_add(
                 self.inner
                     .grade_before
@@ -1489,6 +2887,11 @@ impl PreparedEffectProgram {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn root_resources_are_current(&self) -> Result<bool, EffectDependencyCheckError> {
+        resources_are_current_for_stack(&self.inner.stack)
+    }
+
     /// Cheap process-local definition/extension revision check.
     ///
     /// This does not read external resources and can reject a cached program
@@ -1509,11 +2912,20 @@ pub enum EffectDependencyCheckError {
         /// Structured adapter error rendered for diagnostics.
         reason: String,
     },
+    /// A frozen Custom OCIO configuration or LUT dependency changed.
+    #[error("cannot revalidate the pinned OCIO effect dependency: {reason}")]
+    ProjectOcio {
+        /// Structured OCIO diagnostic.
+        reason: String,
+    },
 }
 
 fn dependency_identity(stack: &PreparedEffectStack) -> EffectProgramDependencyIdentity {
     let mut hasher = Sha256::new();
     hasher.update(b"mondrian.prepared-effect-dependencies.v1");
+    if stack.auxiliary_preview {
+        hasher.update(b"auxiliary-preview-policy.v1");
+    }
     hasher.update(stack.definition_registry_revision().to_le_bytes());
     for input in stack.image_inputs().iter() {
         hasher.update([2]);
@@ -1553,6 +2965,17 @@ fn dependency_identity(stack: &PreparedEffectStack) -> EffectProgramDependencyId
                 hasher.update((identity.len() as u64).to_le_bytes());
                 hasher.update(identity.as_bytes());
             }
+            EffectResourceDependency::ProjectOcio { semantic_fingerprint, .. } => {
+                hasher.update([2]);
+                hasher.update(semantic_fingerprint);
+            }
+            EffectResourceDependency::IccProfile { path, fingerprint } => {
+                hasher.update([3]);
+                let bytes = path.as_os_str().as_encoded_bytes();
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+                hasher.update(fingerprint.as_bytes());
+            }
         }
     }
     EffectProgramDependencyIdentity {
@@ -1585,13 +3008,14 @@ fn evaluate_effect_pipeline(
     masks: &[MaskComponent],
     after: &[PreparedGradeGraph],
     time: TimelineTime,
+    unavailable: &[mondrian_core::VisualSourceReference],
 ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
     let mut combined = EvaluatedEffectGraph {
         graph: EffectRenderGraph::identity(),
         stage_bindings: Arc::from([]),
     };
     for (index, grade) in before.iter().enumerate() {
-        let evaluation = grade.evaluate_with_stage_bindings(time)?;
+        let evaluation = grade.evaluate_with_stage_bindings_and_sources(time, unavailable)?;
         append_evaluated_graph(
             &mut combined,
             evaluation,
@@ -1600,11 +3024,15 @@ fn evaluate_effect_pipeline(
     }
     append_evaluated_graph(
         &mut combined,
-        inject_masks(stack.evaluate_with_stage_bindings(time)?, masks, time),
+        inject_masks(
+            stack.evaluate_with_stage_bindings_and_sources(time, unavailable)?,
+            masks,
+            time,
+        ),
         None,
     )?;
     for (index, grade) in after.iter().enumerate() {
-        let evaluation = grade.evaluate_with_stage_bindings(time)?;
+        let evaluation = grade.evaluate_with_stage_bindings_and_sources(time, unavailable)?;
         append_evaluated_graph(
             &mut combined,
             evaluation,
@@ -1624,6 +3052,7 @@ fn evaluate_grade_input(
     grade: &PreparedGradeGraph,
     node: GradeGraphNodeId,
     time: TimelineTime,
+    unavailable: &[mondrian_core::VisualSourceReference],
 ) -> Result<EvaluatedEffectGraph, EffectGraphBuildError> {
     let Some(mondrian_core::GradeGraphNode {
         kind: GradeGraphNodeKind::Effect { input, .. }, ..
@@ -1638,6 +3067,7 @@ fn evaluate_grade_input(
         &grade.inner.effect_instances,
         grade.inner.stack.working_color_space,
         time,
+        unavailable,
     )
 }
 
@@ -1657,7 +3087,7 @@ fn evaluate_input_pipeline(
     for (index, grade) in program.grade_before.iter().take(before_count).enumerate() {
         append_evaluated_graph(
             &mut combined,
-            grade.evaluate_with_stage_bindings(time)?,
+            grade.evaluate_with_stage_bindings_and_sources(time, &program.auxiliary_unavailable)?,
             Some(ProgramGradePlacement::Before(index)),
         )?;
     }
@@ -1668,7 +3098,7 @@ fn evaluate_input_pipeline(
             .ok_or(EffectGraphBuildError::InvalidGraph)?;
         append_evaluated_graph(
             &mut combined,
-            evaluate_grade_input(grade, node, time)?,
+            evaluate_grade_input(grade, node, time, &program.auxiliary_unavailable)?,
             Some(ProgramGradePlacement::Before(assignment)),
         )?;
         return Ok(combined);
@@ -1688,6 +3118,11 @@ fn evaluate_input_pipeline(
         program.stack.working_color_space,
         program.stack.frame_context,
         time,
+        &program.stack.masks,
+        &AuxiliaryEvaluation {
+            preview: program.stack.auxiliary_preview,
+            unavailable: Arc::clone(&program.auxiliary_unavailable),
+        },
     )?;
     let stack = if matches!(origin, EffectStageOrigin::AfterGrade { .. }) {
         inject_masks(stack, &program.masks, time)
@@ -1699,7 +3134,10 @@ fn evaluate_input_pipeline(
         for (index, grade) in program.grade_after.iter().take(assignment).enumerate() {
             append_evaluated_graph(
                 &mut combined,
-                grade.evaluate_with_stage_bindings(time)?,
+                grade.evaluate_with_stage_bindings_and_sources(
+                    time,
+                    &program.auxiliary_unavailable,
+                )?,
                 Some(ProgramGradePlacement::After(index)),
             )?;
         }
@@ -1707,7 +3145,7 @@ fn evaluate_input_pipeline(
             program.grade_after.get(assignment).ok_or(EffectGraphBuildError::InvalidGraph)?;
         append_evaluated_graph(
             &mut combined,
-            evaluate_grade_input(grade, node, time)?,
+            evaluate_grade_input(grade, node, time, &program.auxiliary_unavailable)?,
             Some(ProgramGradePlacement::After(assignment)),
         )?;
     }
@@ -1722,16 +3160,50 @@ fn append_evaluated_graph(
     let current = combined.graph.output.unwrap_or(EffectGraphNodeId(0));
     let mut ids = HashMap::with_capacity(evaluation.graph.nodes.len());
     ids.insert(EffectGraphNodeId(0), current);
+    // Independent stacks/grades can both start at slot zero. Preserve explicit
+    // slots when free; remap collisions and their source evidence together.
+    let mut used_slots = combined
+        .graph
+        .nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            EffectGraphNodeKind::ExternalInput { slot, .. } => Some(slot),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    let mut slots = HashMap::new();
+    let mut next_slot = 0u32;
+    for node in &evaluation.graph.nodes {
+        if let EffectGraphNodeKind::ExternalInput { slot, .. } = node.kind {
+            if slot == crate::UNBOUND_AUXILIARY_SLOT || slots.contains_key(&slot) {
+                return Err(EffectGraphBuildError::InvalidGraph);
+            }
+            let assigned = if !used_slots.contains(&slot) {
+                slot
+            } else {
+                while used_slots.contains(&next_slot) {
+                    next_slot =
+                        next_slot.checked_add(1).ok_or(EffectGraphBuildError::InvalidGraph)?;
+                }
+                if next_slot == crate::UNBOUND_AUXILIARY_SLOT {
+                    return Err(EffectGraphBuildError::InvalidGraph);
+                }
+                next_slot
+            };
+            slots.insert(slot, assigned);
+            used_slots.insert(assigned);
+        }
+    }
     let mut next_id = u32::try_from(combined.graph.nodes.len())
         .map_err(|_| EffectGraphBuildError::InvalidGraph)?;
     for node in evaluation.graph.nodes.iter().skip(1) {
         let id = EffectGraphNodeId(next_id);
         next_id = next_id.checked_add(1).ok_or(EffectGraphBuildError::InvalidGraph)?;
         ids.insert(node.id, id);
-        combined
-            .graph
-            .nodes
-            .push(EffectGraphNode { id, kind: remap_graph_node_kind(&node.kind, &ids)? });
+        combined.graph.nodes.push(EffectGraphNode {
+            id,
+            kind: remap_graph_node_kind(&node.kind, &ids, &slots)?,
+        });
     }
     combined.graph.output = Some(remap_graph_id(
         evaluation.graph.output.unwrap_or(EffectGraphNodeId(0)),
@@ -1750,6 +3222,37 @@ fn append_evaluated_graph(
                 .map(|id| remap_graph_id(*id, &ids))
                 .collect::<Result<Vec<_>, _>>()?,
         )
+        .with_auxiliary_sources(
+            binding
+                .auxiliary_sources()
+                .iter()
+                .map(|source| {
+                    let slot = slots
+                        .get(&source.slot())
+                        .copied()
+                        .ok_or(EffectGraphBuildError::InvalidGraph)?;
+                    Ok(source.remapped(remap_graph_id(source.producer(), &ids)?, slot))
+                })
+                .collect::<Result<Vec<_>, EffectGraphBuildError>>()?
+                .into(),
+        )
+        .with_input_history(
+            binding
+                .input_history()
+                .iter()
+                .map(|source| {
+                    let slot = slots
+                        .get(&source.slot())
+                        .copied()
+                        .ok_or(EffectGraphBuildError::InvalidGraph)?;
+                    Ok(source.remapped(remap_graph_id(source.producer(), &ids)?, slot))
+                })
+                .collect::<Result<Vec<_>, EffectGraphBuildError>>()?
+                .into(),
+        )
+        .with_auxiliary_preview_fallback(binding.auxiliary_preview_fallback().cloned())
+        .with_native_mask_pipeline(binding.native_mask_pipeline())
+        .with_explicit_primary_history(binding.primary_history_is_explicit())
         .with_origin(match (grade, binding.origin()) {
             (
                 Some(ProgramGradePlacement::Before(assignment)),
@@ -1772,6 +3275,7 @@ fn append_evaluated_graph(
 fn remap_graph_node_kind(
     kind: &EffectGraphNodeKind,
     ids: &HashMap<EffectGraphNodeId, EffectGraphNodeId>,
+    slots: &HashMap<u32, u32>,
 ) -> Result<EffectGraphNodeKind, EffectGraphBuildError> {
     let remap = |id| remap_graph_id(id, ids);
     Ok(match kind {
@@ -1819,11 +3323,58 @@ fn remap_graph_node_kind(
                 mask_op: *mask_op,
             }
         }
-        EffectGraphNodeKind::MatteMix { base, graded, matte } => EffectGraphNodeKind::MatteMix {
-            base: remap(*base)?,
-            graded: remap(*graded)?,
-            matte: remap(*matte)?,
+        EffectGraphNodeKind::MatteMix { base, graded, matte, amount } => {
+            EffectGraphNodeKind::MatteMix {
+                base: remap(*base)?,
+                graded: remap(*graded)?,
+                matte: remap(*matte)?,
+                amount: *amount,
+            }
+        }
+        EffectGraphNodeKind::PreviewWindow { original, processed, window } => {
+            EffectGraphNodeKind::PreviewWindow {
+                original: remap(*original)?,
+                processed: remap(*processed)?,
+                window: *window,
+            }
+        }
+        EffectGraphNodeKind::GrainSampleBoxes { input, placement } => {
+            EffectGraphNodeKind::GrainSampleBoxes {
+                input: remap(*input)?,
+                placement: placement.clone(),
+            }
+        }
+        EffectGraphNodeKind::ExternalInput { slot, format, alpha, domain, time_offset } => {
+            EffectGraphNodeKind::ExternalInput {
+                slot: slots.get(slot).copied().ok_or(EffectGraphBuildError::InvalidGraph)?,
+                format: *format,
+                alpha: *alpha,
+                domain: *domain,
+                time_offset: *time_offset,
+            }
+        }
+        EffectGraphNodeKind::AuxiliaryEffect {
+            input,
+            auxiliary,
+            op,
+            role,
+            sampling,
+            output_matte,
+        } => EffectGraphNodeKind::AuxiliaryEffect {
+            input: remap(*input)?,
+            auxiliary: remap(*auxiliary)?,
+            op: op.clone(),
+            role: *role,
+            sampling: *sampling,
+            output_matte: *output_matte,
         },
+        EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+            EffectGraphNodeKind::MultiSource {
+                input: remap(*input)?,
+                sources: crate::multi_source::resolve_sources(sources, remap)?.into(),
+                effect: effect.clone(),
+            }
+        }
         EffectGraphNodeKind::MultiInput { inputs, blend_mode, opacity } => {
             EffectGraphNodeKind::MultiInput {
                 inputs: inputs.iter().map(|id| remap(*id)).collect::<Result<Vec<_>, _>>()?,
@@ -1847,6 +3398,12 @@ fn dependencies_are_current_for_stack(
     if effect_registry_revision() != stack.definition_registry_revision() {
         return Ok(false);
     }
+    resources_are_current_for_stack(stack)
+}
+
+fn resources_are_current_for_stack(
+    stack: &PreparedEffectStack,
+) -> Result<bool, EffectDependencyCheckError> {
     for dependency in stack.dependencies() {
         match dependency {
             EffectResourceDependency::CubeLut { path, semantic_fingerprint } => {
@@ -1861,6 +3418,26 @@ fn dependencies_are_current_for_stack(
                 }
             }
             EffectResourceDependency::ExtensionManaged { .. } => {}
+            EffectResourceDependency::IccProfile { path, fingerprint } => {
+                use mondrian_core::{
+                    display_calibration::IccProfileFingerprint,
+                    icc_rgb_transform::read_rgb_profile_file,
+                };
+                let bytes = read_rgb_profile_file(path).map_err(|error| {
+                    EffectDependencyCheckError::Unreadable {
+                        path: path.clone(),
+                        reason: error.to_string(),
+                    }
+                })?;
+                if IccProfileFingerprint::from_bytes(&bytes) != *fingerprint {
+                    return Ok(false);
+                }
+            }
+            EffectResourceDependency::ProjectOcio { engine, .. } => {
+                engine
+                    .ensure_loaded()
+                    .map_err(|reason| EffectDependencyCheckError::ProjectOcio { reason })?;
+            }
         }
     }
     Ok(true)
@@ -1903,7 +3480,7 @@ fn inject_masks(
                     kind: EffectGraphNodeKind::MaskCombine {
                         left,
                         right: source_id,
-                        mask_op: params.mask_op,
+                        mask_op: params.mask_op.into(),
                     },
                 });
                 emitted_nodes.push(combine_id);
@@ -1915,7 +3492,7 @@ fn inject_masks(
         let mix_id = EffectGraphNodeId(next_id);
         graph.nodes.push(EffectGraphNode {
             id: mix_id,
-            kind: EffectGraphNodeKind::MatteMix { base, graded, matte },
+            kind: EffectGraphNodeKind::MatteMix { base, graded, matte, amount: 1.0 },
         });
         emitted_nodes.push(mix_id);
         graph.output = Some(mix_id);
@@ -2028,6 +3605,119 @@ mod tests {
                 _ => None,
             })
             .expect("prepared LUT operation")
+    }
+
+    fn integrated_input(path: &Path, space: &str) -> EffectNode {
+        let kind = EffectType::IntegratedColor;
+        let mut effect = EffectNode::with_defaults(kind.clone());
+        for (key, value) in [
+            (
+                "input_lut",
+                PropertyValue::Resource(ParameterResourceReference::ExternalFile {
+                    path: path.to_path_buf().into(),
+                }),
+            ),
+            ("input_lut_space", PropertyValue::Enum(space.into())),
+            ("exposure", PropertyValue::Float(1.0)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        effect
+    }
+
+    #[test]
+    fn integrated_color_input_lut_reuses_frozen_cube_before_gpu_grade() {
+        // A concurrent extension publication would invalidate the stack before
+        // the resource check can distinguish a changed cube from a missing one.
+        let _registry = crate::effect::isolated_effect_registry();
+        let path = temporary_cube("integrated-input");
+        let cache = LutPreparationCache::new(crate::LutPreparationCacheConfig::new(4, 1024 * 1024));
+        let ws = WorkingColorSpace::LinearRec709;
+        let prepare = |effect| {
+            PreparedEffectProgram::prepare_with_lut_cache(&[effect], &[], ws, &cache).unwrap()
+        };
+        let identity = prepare(EffectNode::with_defaults(EffectType::IntegratedColor));
+        assert!(!identity.has_external_dependencies());
+        let standalone = prepare(bound_lut_effect(&path));
+        let program = prepare(integrated_input(&path, "scene_linear"));
+        let frozen = prepared_lut_from_program(&standalone);
+        assert!(Arc::ptr_eq(&frozen, &prepared_lut_from_program(&program)));
+        assert!(program.has_external_dependencies());
+        assert!(program.dependencies_are_current().unwrap());
+        let graph = program.evaluate(TimelineTime::ZERO).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let [crate::EffectGpuStage::PointOps { operations, .. }, crate::EffectGpuStage::Spatial {
+            pass: crate::EffectGpuSpatialPass::IntegratedColor { .. },
+            ..
+        }] = pipeline.stages()
+        else {
+            panic!("expected input LUT before the spatial grade")
+        };
+        assert!(matches!(
+            operations.as_slice(),
+            [crate::EffectGpuPointOp::Lut3D { lut, intensity, options, .. }]
+                if Arc::ptr_eq(lut, &frozen)
+                    && *intensity == 1.0 && *options == crate::Lut3DOptions::default()
+        ));
+        std::fs::write(&path, IDENTITY_CUBE_2.replace("1 1 1", "0 1 1")).unwrap();
+        assert!(!program.dependencies_are_current().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        cache.clear();
+        assert!(matches!(
+            program.dependencies_are_current(),
+            Err(EffectDependencyCheckError::Unreadable { path: missing, .. }) if missing == path
+        ));
+        assert!(Arc::ptr_eq(&frozen, &prepared_lut_from_program(&program)));
+        let missing =
+            PreparedEffectProgram::prepare(&[integrated_input(&path, "scene_linear")], &[], ws);
+        assert!(matches!(
+            missing,
+            Err(EffectGraphBuildError::ResourceUnavailable {
+                recovery: crate::EffectResourceRecovery::ExternalChange, parameter_id, ..
+            }) if parameter_id == EffectType::IntegratedColor.parameter_id("input_lut").unwrap()
+        ));
+    }
+
+    #[test]
+    fn integrated_color_input_lut_preserves_processing_domain_only_for_cube() {
+        let path = temporary_cube("integrated-domain");
+        let prepare = |space| {
+            PreparedEffectProgram::prepare(
+                &[integrated_input(&path, space)],
+                &[],
+                WorkingColorSpace::LinearRec709,
+            )
+        };
+        assert!(matches!(
+            prepare("unassigned"),
+            Err(EffectGraphBuildError::ResourceUnavailable {
+                recovery: crate::EffectResourceRecovery::AuthorEdit, parameter_id, ..
+            }) if parameter_id == EffectType::IntegratedColor.parameter_id("input_lut_space").unwrap()
+        ));
+        let program = prepare("srgb").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let compiled = program.evaluate(TimelineTime::ZERO).unwrap();
+        let nodes = &compiled.graph().nodes;
+        let domain = crate::EffectColorDomain::DisplayEncodedRgb {
+            color_space: mondrian_core::types::ColorSpace::Srgb,
+        };
+        let lut = nodes
+            .iter()
+            .position(|node| {
+                matches!(
+                    &node.kind,
+                    EffectGraphNodeKind::DomainEffect {
+                        op: EffectRenderOp::Lut3D { .. }, domain_contract, ..
+                    } if *domain_contract == EffectColorDomainContract::preserving(domain)
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            &nodes[lut + 1].kind,
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::IntegratedColor { .. }, .. }
+        ));
     }
 
     fn cpu_linear_contract() -> EffectExecutionContract {
@@ -2180,7 +3870,7 @@ mod tests {
     fn exposure_effect(stops: f32) -> EffectNode {
         let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
         let exposure_id = EffectType::BasicCorrection
-            .parameter_id("exposure")
+            .parameter_id("master_exposure")
             .expect("exposure parameter ID");
         effect
             .set_static_value_by_parameter(&exposure_id, PropertyValue::Float(stops))
@@ -2304,7 +3994,7 @@ mod tests {
     fn prepared_grade_clones_share_resources_and_animated_evaluation_changes_only_frame_graph() {
         let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
         let exposure_id = EffectType::BasicCorrection
-            .parameter_id("exposure")
+            .parameter_id("master_exposure")
             .expect("exposure parameter ID");
         let path = effect
             .properties
@@ -2362,26 +4052,14 @@ mod tests {
             ));
         }
 
+        let _registry = crate::effect::isolated_effect_registry();
         let path = temporary_cube("mondrian-prepared-grade-lut");
-        let grade = (0..32)
-            .find_map(|_| {
-                // Other unit tests register extensions in this process. A registry
-                // edit legitimately invalidates a prepared graph; only assert
-                // LUT freshness across a coherent registry observation.
-                let revision = effect_registry_revision();
-                let prepared = PreparedGradeGraph::prepare(
-                    &serial_grade(bound_lut_effect(&path)),
-                    WorkingColorSpace::LinearRec709,
-                );
-                let current = prepared.as_ref().map(|grade| grade.dependencies_are_current());
-                if effect_registry_revision() != revision {
-                    std::thread::yield_now();
-                    return None;
-                }
-                assert!(current.expect("prepare grade LUT").expect("check grade LUT"));
-                Some(prepared.expect("prepare grade LUT"))
-            })
-            .expect("effect registry must stabilize during LUT freshness check");
+        let grade = PreparedGradeGraph::prepare(
+            &serial_grade(bound_lut_effect(&path)),
+            WorkingColorSpace::LinearRec709,
+        )
+        .expect("prepare grade LUT");
+        assert!(grade.dependencies_are_current().expect("check grade LUT"));
         assert!(grade.has_external_dependencies());
         assert!(grade.retained_bytes_estimate() > std::mem::size_of::<PreparedGradeGraph>());
         let _ = std::fs::remove_file(path);
@@ -2699,6 +4377,16 @@ mod tests {
         let second = program.evaluate(tt(8)).expect("second frame");
         assert_ne!(first.signature_hash(), second.signature_hash());
         assert_eq!(program.retained_bytes_estimate(), retained_before);
+        for (frame, radius) in [(&first, 3.2), (&second, 6.8)] {
+            let halo = crate::adjustment::gaussian_blur_input_halo(radius).unwrap();
+            assert_eq!(
+                frame.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::Expand {
+                    horizontal_pixels: halo,
+                    vertical_pixels: halo
+                }
+            );
+        }
     }
 
     #[test]

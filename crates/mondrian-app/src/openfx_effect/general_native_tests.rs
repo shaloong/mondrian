@@ -209,6 +209,7 @@ fn general_input_definition_requires_explicit_ports_and_preserves_author_paramet
                 Some(frame),
                 EffectPreparationContext::new(&LutPreparationCache::uncached())
                     .with_image_inputs(inputs),
+                false,
             )
         };
         assert!(

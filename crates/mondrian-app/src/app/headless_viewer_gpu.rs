@@ -63,6 +63,21 @@ enum HeadlessGpuStartupStage {
     ProgressStarted,
     RendererCreated,
 }
+// Scope only allocations on the fresh headless device. Preserve validation
+// errors and retain the startup owner for consuming shutdown on failure.
+fn allocate_headless_stage<T>(
+    device: &wgpu::Device,
+    stage: &'static str,
+    allocate: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let result = allocate();
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        anyhow::bail!("Headless GPU allocation failed during {stage}: {error}");
+    }
+    result
+}
+
 const HEADLESS_NATIVE_IMPORT_GPU_TIMING_DEFAULT_OBSERVATION_CAPACITY: usize = 65_536;
 const HEADLESS_NATIVE_IMPORT_GPU_TIMING_MAX_OBSERVATION_CAPACITY: usize = 1_048_576;
 static NEXT_HEADLESS_NATIVE_IMPORT_GPU_TIMING_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -915,6 +930,13 @@ impl HeadlessViewerGpuAdapter {
                     }
                 };
                 let descriptor = wgpu::DeviceDescriptor {
+                    // Repeated headless jobs share adapter memory with the desktop.
+                    // Avoid reserving large DX12 heaps for small initial resources.
+                    memory_hints: if raw_adapter_info.backend == wgpu::Backend::Dx12 {
+                        wgpu::MemoryHints::MemoryUsage
+                    } else {
+                        wgpu::MemoryHints::default()
+                    },
                     required_features: native_video_texture_device_features(supported_features)
                         | ocio_lut_filtering_device_features(supported_features)
                         | mondrian_renderer::program_scopes_device_features(supported_features)
@@ -953,23 +975,29 @@ impl HeadlessViewerGpuAdapter {
                     ViewerGpuDeviceProgressWake::default(),
                 )?);
                 observe_stage(HeadlessGpuStartupStage::ProgressStarted)?;
-                let timestamp_ring = GpuTimestampQueryRing::new(
-                    &device,
-                    &queue,
-                    HEADLESS_GPU_TIMESTAMP_RING_CAPACITY,
-                )
-                .or_else(|| {
-                    GpuTimestampQueryRing::new_for_passes(
+                let timestamp_ring = allocate_headless_stage(&device, "timestamp queries", || {
+                    Ok(GpuTimestampQueryRing::new(
                         &device,
                         &queue,
                         HEADLESS_GPU_TIMESTAMP_RING_CAPACITY,
-                        HEADLESS_GPU_TIMESTAMP_MAX_PASSES,
                     )
-                });
-                startup.as_mut().expect("created progress guard").install_runtime(
-                    ViewerGpuExecutionRuntime::new_on_context(&context, policy)
-                        .map_err(HeadlessViewerGpuError::from)?,
-                );
+                    .or_else(|| {
+                        GpuTimestampQueryRing::new_for_passes(
+                            &device,
+                            &queue,
+                            HEADLESS_GPU_TIMESTAMP_RING_CAPACITY,
+                            HEADLESS_GPU_TIMESTAMP_MAX_PASSES,
+                        )
+                    }))
+                })?;
+                allocate_headless_stage(&device, "Viewer renderer", || {
+                    let runtime = ViewerGpuExecutionRuntime::new_on_context(&context, policy)
+                        .map_err(HeadlessViewerGpuError::from)?;
+                    // Install before inspecting the scope, so even an asynchronously
+                    // reported OOM retires the upload worker through its owner.
+                    startup.as_mut().expect("created progress guard").install_runtime(runtime);
+                    Ok(())
+                })?;
                 observe_stage(HeadlessGpuStartupStage::RendererCreated)?;
                 Ok(Self {
                     device_progress: ViewerGpuDeviceGenerationMember::empty(),

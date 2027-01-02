@@ -4,8 +4,11 @@ use super::product_action::TimelineInsertAssetPayload;
 use super::timeline_asset_placement::{AssetPlacementRange, PreparedAssetClipSource};
 use super::AppState;
 use mondrian_assets::AssetKind;
+use mondrian_core::timeline_data::EditorialSourceIdentity;
 use mondrian_core::{
-    events::AppEvent, FramePosition, FrameRounding, MondrianError, TimelineTime, TimelineTimeRange,
+    events::AppEvent, FramePosition, FrameRounding, MondrianError, PictureInterpretationError,
+    Resolution, ResolvedPictureGeometry, SmpteTimecodeReference, TimelineTime, TimelineTimeRange,
+    VideoStreamInfo,
 };
 use mondrian_timeline::{
     apply_insert_edit, Clip, InsertEditOutcome, InsertEditPlacement, InsertEditRequest,
@@ -220,10 +223,47 @@ pub(super) fn create_asset_clip(
     }
 }
 
-pub(super) fn auto_fit_picture(
+/// Picture geometry and the optional editorial clock from one Asset revision.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AssetPlacementPicture {
+    geometry: ResolvedPictureGeometry,
+    source_timecode: Option<SmpteTimecodeReference>,
+}
+
+impl AssetPlacementPicture {
+    pub(super) fn resolve(video: &VideoStreamInfo) -> Result<Self, PictureInterpretationError> {
+        Ok(Self {
+            geometry: ResolvedPictureGeometry::resolve(
+                Resolution { width: video.width, height: video.height },
+                video.picture,
+                None,
+                None,
+            )?,
+            source_timecode: video.source_timecode,
+        })
+    }
+
+    pub(super) fn apply(
+        self,
+        sequence: &mondrian_timeline::Sequence,
+        clip: &mut Clip,
+    ) -> mondrian_core::Result<()> {
+        auto_fit_picture(sequence, clip, self.geometry)?;
+        if let Some(interpretation) = clip.media_interpretation_mut()
+            && interpretation.editorial_source.is_none()
+            && let Some(timecode) = self.source_timecode
+        {
+            interpretation.editorial_source =
+                EditorialSourceIdentity::new(None, Some(timecode), None).ok();
+        }
+        Ok(())
+    }
+}
+
+fn auto_fit_picture(
     sequence: &mondrian_timeline::Sequence,
     clip: &mut Clip,
-    picture: mondrian_core::ResolvedPictureGeometry,
+    picture: ResolvedPictureGeometry,
 ) -> mondrian_core::Result<()> {
     let [media_width, media_height] = picture.display_extent();
     if !media_width.is_finite()

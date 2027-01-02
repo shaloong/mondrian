@@ -192,6 +192,8 @@ impl AppState {
             mondrian_renderer::solve_shot_match(&reference_statistics, &payload.target_statistics);
         let mut effect = mondrian_effects::instantiate_effect_node(EffectType::ColorWheel)
             .map_err(|error| gallery_error(error.to_string()))?;
+        // Match the scene-linear input, leaving the wheel and the
+        // secondary mask neutral and available for manual refinement.
         effect.instantiate_for_clip("Grade · Shot Match".to_owned());
         self.resolve_effect_resources(&mut effect)?;
         set_vec3_parameter(&mut effect, "gain", solution.gain_rgb)?;

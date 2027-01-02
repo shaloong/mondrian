@@ -20,8 +20,10 @@ use mondrian_core::automation::{
     QualifierSampleSet, MAX_QUALIFIER_SAMPLES,
 };
 use mondrian_core::display_labels::{color_space_label, frame_rate_label};
-use mondrian_core::effect_data::EffectType;
-use mondrian_core::mask_data::{MaskTrackingDirection, MaskTrackingModel, MaskTrackingSettings};
+use mondrian_core::effect_data::{EffectNode, EffectType};
+use mondrian_core::mask_data::{
+    MaskParticipation, MaskTrackingDirection, MaskTrackingModel, MaskTrackingSettings,
+};
 use mondrian_core::types::{
     AssetId, AudioComponentEditId, AudioSourceComponentId, BlendMode, ClipId, ClipLinkGroupId,
     ColorSpace, EffectId, JobId, KeyframeId, MaskId, Rational, SequenceId, TrackId,
@@ -94,7 +96,9 @@ use mondrian_ui_widgets::{
     ViewerSurface, WaveformDisplay,
 };
 
+use super::mask_editor::{MaskEditorAction, MaskEditorEdit, MaskEditorSettings, MaskEditorTarget};
 use crate::app::exporting::{builtin_export_presets, export_preset_extension};
+use crate::app::paint_authoring::repair::{RepairSettings, RepairTarget};
 use crate::app::preview_unavailability::{PreviewUnavailability, PreviewUnavailabilityDisposition};
 use crate::app::product_action::{
     AssetTargetPayload, GradeAddEffectPayload, GradeCreateDefinitionPayload, GradeProductAction,
@@ -262,6 +266,9 @@ pub trait AssetThumbnailSource {
     fn thumbnail_for_asset(&self, asset: &AssetRecord) -> AssetThumbnailState;
 }
 
+/// Read-only auxiliary-input advisory returned by a Viewer preview source.
+pub use crate::app::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryNotice as ViewerAuxiliaryNotice;
+
 /// Supplies render-ready viewer preview frames for the active application state.
 ///
 /// Implementations own preview caching, media decode, and render-plan execution.
@@ -287,6 +294,11 @@ pub trait ViewerPreviewSource {
     /// Return the current color pipeline health status for the viewer.
     fn viewer_color_pipeline_status(&self) -> Option<ViewerColorPipelineStatus> {
         None
+    }
+
+    /// Optional advisories for the exact current frame.
+    fn viewer_auxiliary_notices(&self, _state: &AppState) -> Vec<ViewerAuxiliaryNotice> {
+        Vec::new()
     }
 }
 
@@ -928,19 +940,11 @@ impl PanelListModel {
         localizer: Option<&Localizer>,
     ) -> Self {
         let target = state.primary_selected_clip().filter(|selection| selection.is_video_track);
-        let apply_blocker = match target {
-            Some(selection) if selected_clip_track_is_locked(state, selection) => {
-                Some("所选剪辑所在轨道已锁定")
-            }
-            Some(_) => None,
-            None => Some("选择视频剪辑后应用效果"),
-        };
-        let action_target = if apply_blocker.is_none() {
-            target
-        } else {
-            None
-        };
-        let mut model = Self::effect_registry_model(action_target, apply_blocker, localizer);
+        let action_target =
+            target.filter(|selection| !selected_clip_track_is_locked(state, *selection));
+        let clip = action_target
+            .and_then(|selection| state.active_sequence()?.find_clip(selection.clip_id));
+        let mut model = Self::effect_registry_model(action_target, clip, localizer);
         video_transitions::append_registered_transitions(&mut model, state, localizer);
         model
     }
@@ -948,13 +952,12 @@ impl PanelListModel {
     /// Build the visible effect browser from the shared effect registry.
     pub fn from_effect_registry(selected_clip: Option<SelectedClipRef>) -> Self {
         let effect_target = selected_clip.filter(|selection| selection.is_video_track);
-        let apply_blocker = effect_target.is_none().then_some("选择视频剪辑后应用效果");
-        Self::effect_registry_model(effect_target, apply_blocker, None)
+        Self::effect_registry_model(effect_target, None, None)
     }
 
     fn effect_registry_model(
         effect_target: Option<SelectedClipRef>,
-        _apply_blocker: Option<&'static str>,
+        clip: Option<&Clip>,
         localizer: Option<&Localizer>,
     ) -> Self {
         let mut effects = effect_library_types()
@@ -1005,6 +1008,26 @@ impl PanelListModel {
                 let name = localized_effect_name(&effect_type, localizer);
                 let depth = categories.len();
                 let mut item = PanelListItem::new(name).with_tree_depth(depth as u8);
+                if effect_type.requires_title_geometry()
+                    && let Some(clip) = clip
+                {
+                    let message = if !clip.is_basic_title() {
+                        Some(("vector-motion-needs-title", "仅可用于可编辑的标题"))
+                    } else if clip.effect_insertion_index(&effect_type).is_err() {
+                        Some((
+                            "vector-motion-needs-prefix",
+                            "请将矢量运动放在像素效果之前并断开图像输入",
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((key, fallback)) = message {
+                        let reason =
+                            localizer.map_or_else(|| fallback.to_owned(), |ui| ui.text(key));
+                        items.push(item.with_subtitle(reason).disabled(true));
+                        continue;
+                    }
+                }
                 if let Some(selection) = effect_target {
                     item = item.with_activate_action(visual_effect_add_to_clip_action(
                         VisualEffectAddToClipPayload { clip_id: selection.clip_id, effect_type },
@@ -1078,6 +1101,7 @@ pub struct ViewerPanelModel {
     pub source: Option<ViewerSourceModel>,
     pub status: String,
     pub status_tone: ViewerStatusTone,
+    pub(crate) status_detail: Option<String>,
     pub resolution_label: String,
     pub position_label: String,
     pub duration_label: String,
@@ -1108,6 +1132,130 @@ pub struct ViewerPanelModel {
     pub power_window: Option<ViewerPowerWindowModel>,
     /// Selected visible Clip transform projected at the current author time.
     pub clip_transform: Option<ViewerClipTransformModel>,
+    pub(super) paint: Option<ViewerPaintModel>,
+    pub(super) reshape: Option<reshape::ViewerReshapeModel>,
+    pub(super) qualifier_picker: Option<ViewerQualifierPicker>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ViewerPaintModel {
+    capture: crate::app::paint_authoring::PaintCapture,
+    overlay: ViewerClipTransform,
+    guides: mondrian_ui_widgets::ViewerRepairOverlay,
+    repair_geometry: Option<ViewerSourceGeometry>,
+    liquify_guides: Option<crate::app::paint_authoring::LiquifyGuides>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ViewerSourceGeometry {
+    source_extent: [f32; 2],
+    display_from_source: [f32; 6],
+}
+
+impl ViewerSourceGeometry {
+    fn media(geometry: mondrian_core::ResolvedPictureGeometry) -> Self {
+        let encoded = geometry.encoded_resolution();
+        let [width, height] = [encoded.width as f32, encoded.height as f32];
+        let [display_width, display_height] = geometry.display_extent().map(|value| value as f32);
+        let [a, b, tx, c, d, ty] = geometry.source_to_display_affine();
+        // Normalizing a cardinal orientation cancels the display scale.
+        let display_from_source = [
+            a * width / display_width,
+            b * height / display_width,
+            tx / display_width,
+            c * width / display_height,
+            d * height / display_height,
+            ty / display_height,
+        ]
+        .map(f32::round);
+        Self {
+            source_extent: [
+                width * geometry.sample_aspect_ratio().to_f64() as f32,
+                height,
+            ],
+            display_from_source,
+        }
+    }
+
+    fn source_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [a, b, tx, c, d, ty] = self.display_from_source;
+        let [x, y] = [x - tx, y - ty];
+        // The linear part is orthogonal, so the inverse is its transpose.
+        [a * x + c * y, b * x + d * y]
+    }
+
+    fn display_vector(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [a, b, _, c, d, _] = self.display_from_source;
+        [a * x + b * y, c * x + d * y]
+    }
+
+    fn guide(
+        self,
+        patch: mondrian_effects::dead_pixel_fixer::RepairPatch,
+        selected: Option<u32>,
+    ) -> mondrian_ui_widgets::ViewerRepairGuide {
+        let [a, b, tx, c, d, ty] = self.display_from_source;
+        let [x, y] = patch.center;
+        let center = [a * x + b * y + tx, c * x + d * y + ty];
+        let [w, h] = std::array::from_fn(|axis| patch.size[axis] / self.source_extent[axis]);
+        mondrian_ui_widgets::ViewerRepairGuide {
+            center,
+            selected: selected == Some(patch.id),
+            donor: patch.clone_offset().map(|offset| {
+                let [dx, dy] = self.display_vector(offset);
+                [center[0] + dx, center[1] + dy]
+            }),
+            normalized_size: [a.abs() * w + b.abs() * h, c.abs() * w + d.abs() * h],
+            ellipse: patch.shape == mondrian_effects::dead_pixel_fixer::PatchShape::Ellipse,
+            enabled: patch.enabled,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dead_pixel_repair_guide_and_pointer_agree_on_rotated_anamorphic_media() {
+    use mondrian_core::{
+        PictureOrientation, PictureStreamMetadata, ResolvedPictureGeometry, SampleAspectRatio,
+    };
+    use mondrian_effects::dead_pixel_fixer::{PatchFill, PatchShape, RepairPatch};
+
+    let picture = ResolvedPictureGeometry::resolve_with_overrides(
+        mondrian_core::Resolution { width: 128, height: 64 },
+        PictureStreamMetadata {
+            sample_aspect_ratio: Some(SampleAspectRatio::new(2, 1).unwrap()),
+            orientation: PictureOrientation::RotateClockwise90,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let geometry = ViewerSourceGeometry::media(picture);
+    let patch = RepairPatch {
+        id: 1,
+        center: [0.25, 0.75],
+        follow_anchor: None,
+        size: [10.0, 8.0],
+        feather: 0.0,
+        shape: PatchShape::Rectangle,
+        fill: PatchFill::Grid,
+        enabled: true,
+    };
+    let guide = geometry.guide(patch, None);
+    assert_eq!(geometry.source_extent, [256.0, 64.0]);
+    assert_eq!(guide.center, [0.25, 0.25]);
+    assert_eq!(guide.normalized_size, [8.0 / 64.0, 10.0 / 256.0]);
+    assert_eq!(geometry.source_point(guide.center), patch.center);
+    let clone = geometry.guide(
+        RepairPatch {
+            fill: PatchFill::Clone { center: [0.5, 0.625] },
+            ..patch
+        },
+        Some(1),
+    );
+    assert!(clone.selected);
+    assert_eq!(clone.donor, Some([0.375, 0.5]));
+    assert_eq!(geometry.display_vector([0.25, -0.125]), [0.125, 0.25]);
 }
 
 /// Source controls are a projection of its independent paused transport.
@@ -1143,11 +1291,20 @@ impl ViewerSourceModel {
 }
 
 /// App-owned identity plus domain-light Viewer geometry for one Power Window.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewerPowerWindowModel {
-    pub clip_id: ClipId,
-    pub mask_id: MaskId,
+    pub(super) target: MaskEditorTarget,
+    pub author_time: TimelineTime,
     pub overlay: ViewerPowerWindow,
+    pub(super) presentation: MaskEditorSettings,
+}
+
+impl ViewerPowerWindowModel {
+    pub(super) fn same_projection(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.author_time == other.author_time
+            && self.overlay == other.overlay
+    }
 }
 
 /// App-owned stable parameter addresses and domain-light Viewer transform geometry.
@@ -1238,6 +1395,7 @@ impl ViewerPanelModel {
         state: &AppState,
         localizer: Option<&Localizer>,
     ) {
+        self.status_detail = None;
         if self.frame_content.is_none() && !self.transparent_canvas {
             return;
         }
@@ -1429,11 +1587,91 @@ impl ViewerPanelModel {
 
         let (status, status_tone) =
             viewer_processor_progress_status(state, status, status_tone, localizer);
+        let (status, status_tone, status_detail) =
+            if matches!(preview_state, Some(ViewerPreviewState::Ready(_)))
+                && state.processor_feedback.active_progress().is_none()
+                && let Some(preview) = preview
+                && let Some((summary, detail)) = viewer_auxiliary_status(state, preview, localizer)
+            {
+                (summary, ViewerStatusTone::Warning, Some(detail))
+            } else {
+                (status, status_tone, None)
+            };
+        let paint = viewer_paint_model(state, sequence);
+        let clip_transform = source_id
+            .is_none()
+            .then(|| viewer_clip_transform_model(state, sequence))
+            .flatten();
+        let reshape = clip_transform
+            .as_ref()
+            .and_then(|transform| reshape::project(state, sequence, transform));
+        let qualifier_picker =
+            clip_transform.as_ref().and_then(|_| viewer_qualifier_picker(state, sequence));
+        let status_detail = status_detail.or_else(|| {
+            qualifier_picker.map(|picker| {
+                if picker.target.three_d {
+                    viewer_text(
+                        localizer,
+                        "viewer-qualifier-3d-hint",
+                        "按住 Alt 单击取样，另按 Shift 添加或 Ctrl 排除。",
+                    )
+                } else {
+                    viewer_text(
+                        localizer,
+                        "viewer-qualifier-hsl-hint",
+                        "Alt 单击或拖线取样设置已启用的范围，另按 Shift 扩大或 Ctrl 收窄。",
+                    )
+                }
+            })
+        });
+        let status_detail = status_detail.or_else(|| {
+            reshape.as_ref().map(|_| {
+                viewer_text(
+                    localizer,
+                    "viewer-reshape-hint",
+                    "单击轮廓添加点对，拖动方形源点或圆形目标点。重叠时按住 Shift 选择目标点。",
+                )
+            })
+        });
+        let status_detail = status_detail.or_else(|| {
+            paint.as_ref().map(|model| {
+                if let Some(brush) = model.capture.liquify_brush() {
+                    if brush.tool == mondrian_effects::liquify::LiquifyTool::Clone {
+                        viewer_text(
+                            localizer,
+                            "viewer-liquify-clone-hint",
+                            "按住 Alt 单击以选择仿制源，再拖动以复制该处的变形。",
+                        )
+                    } else {
+                        viewer_text(
+                            localizer,
+                            "viewer-liquify-hint",
+                            "在画面上拖动以扭曲图像，松开后可撤销整笔。",
+                        )
+                    }
+                } else if let Some(hint) = model.capture.repair_hint() {
+                    viewer_text(localizer, hint, "在 Viewer 上编辑坏点补丁。")
+                } else if model.capture.needs_out_point() {
+                    viewer_text(
+                        localizer,
+                        "viewer-paint-custom-range-hint",
+                        "将序列出点设在当前帧之后，以指定笔触的结束位置。",
+                    )
+                } else {
+                    viewer_text(
+                        localizer,
+                        "viewer-paint-hint",
+                        "在 Viewer 的片段图像上绘制，松开鼠标提交笔触。",
+                    )
+                }
+            })
+        });
         Self {
             title: sequence.name.clone(),
             source,
             status,
             status_tone,
+            status_detail,
             resolution_label: format!(
                 "{}x{} @ {:.2} fps",
                 resolution.width, resolution.height, fps
@@ -1494,10 +1732,10 @@ impl ViewerPanelModel {
                 .is_none()
                 .then(|| viewer_power_window_model(state, sequence))
                 .flatten(),
-            clip_transform: source_id
-                .is_none()
-                .then(|| viewer_clip_transform_model(state, sequence))
-                .flatten(),
+            clip_transform,
+            paint,
+            reshape,
+            qualifier_picker,
         }
     }
 
@@ -1512,6 +1750,7 @@ impl ViewerPanelModel {
             source: None,
             status: viewer_text(localizer, "viewer-no-sequence", "没有序列"),
             status_tone: ViewerStatusTone::Neutral,
+            status_detail: None,
             resolution_label: viewer_text(localizer, "viewer-no-signal", "无信号"),
             position_label: "00:00:00:00".into(),
             duration_label: String::new(),
@@ -1541,8 +1780,204 @@ impl ViewerPanelModel {
             color_pipeline_status: None,
             power_window: None,
             clip_transform: None,
+            paint: None,
+            reshape: None,
+            qualifier_picker: None,
         }
     }
+}
+
+fn viewer_auxiliary_status(
+    state: &AppState,
+    preview: &dyn ViewerPreviewSource,
+    localizer: Option<&Localizer>,
+) -> Option<(String, String)> {
+    let notices = preview.viewer_auxiliary_notices(state);
+    if notices.is_empty() {
+        return None;
+    }
+    let fallback;
+    let localizer = match localizer {
+        Some(localizer) => localizer,
+        None => {
+            fallback = Localizer::new(AppUiLocale::ZhCn).ok()?;
+            &fallback
+        }
+    };
+    let mut args = fluent_bundle::FluentArgs::new();
+    args.set("count", notices.len() as i64);
+    let summary = localizer.format("viewer-auxiliary-effects-skipped", Some(&args));
+    let detail = notices
+        .iter()
+        .filter_map(|notice| viewer_auxiliary_detail(state, notice, localizer))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((summary, detail))
+}
+
+fn viewer_auxiliary_detail(
+    state: &AppState,
+    notice: &ViewerAuxiliaryNotice,
+    localizer: &Localizer,
+) -> Option<String> {
+    use mondrian_core::{
+        timeline_data::{TimelineClipEndpointContext, TimelineClipExecutionRef},
+        GradeGraphNodeKind,
+    };
+    use mondrian_effects::AuxiliaryPreviewFallbackCause;
+    use mondrian_renderer::{PreparedAuxiliaryConsumerLocation, PreparedGradeAssignmentScope};
+    let find_sequence = |id| state.sequences().iter().find(|sequence| sequence.id == id);
+    let sequence = find_sequence(notice.sequence_id)?;
+    let mut location = Vec::new();
+    let mut push_placement = |placement: TimelineClipExecutionRef| -> Option<()> {
+        let owner = find_sequence(placement.sequence_id)?;
+        let clip = owner.find_clip(placement.clip_id)?;
+        location.push(owner.name.clone());
+        location.push(clip.label.clone().unwrap_or_else(|| default_clip_label(clip)));
+        match placement.endpoint {
+            TimelineClipEndpointContext::Ordinary => {}
+            TimelineClipEndpointContext::TransitionLeft { .. } => {
+                location.push(localizer.text("viewer-auxiliary-transition-outgoing"));
+            }
+            TimelineClipEndpointContext::TransitionRight { .. } => {
+                location.push(localizer.text("viewer-auxiliary-transition-incoming"));
+            }
+        }
+        Some(())
+    };
+    for step in notice.path.iter() {
+        let placement = match step {
+            mondrian_renderer::PreparedVisualInstanceStep::Nested(step) => Some(step.placement),
+            mondrian_renderer::PreparedVisualInstanceStep::Auxiliary(key) => key.placement,
+        };
+        if let Some(placement) = placement {
+            push_placement(placement)?;
+        }
+    }
+    if let Some(placement) = notice.placement {
+        push_placement(placement)?;
+    } else {
+        location.push(sequence.name.clone());
+    }
+    let effect_id = notice.fallback.effect_id();
+    let effect = match notice.location {
+        PreparedAuxiliaryConsumerLocation::ClipEffect => sequence
+            .find_clip(notice.placement?.clip_id)?
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)?,
+        PreparedAuxiliaryConsumerLocation::Grade { scope, definition, node } => {
+            let grade = sequence.grade_definition(definition)?;
+            location.push(localizer.text(match scope {
+                PreparedGradeAssignmentScope::GroupPreClip => "viewer-auxiliary-grade-before",
+                PreparedGradeAssignmentScope::Clip => "inspector-grade-clip",
+                PreparedGradeAssignmentScope::GroupPostClip => "viewer-auxiliary-grade-after",
+                PreparedGradeAssignmentScope::Timeline => "inspector-grade-timeline",
+            }));
+            location.push(grade.name.clone());
+            let version = grade.active()?;
+            let node = version.graph.nodes.iter().find(|candidate| candidate.id == node)?;
+            let GradeGraphNodeKind::Effect { effect, .. } = &node.kind else {
+                return None;
+            };
+            if effect.id != effect_id {
+                return None;
+            }
+            effect
+        }
+    };
+    let (_, property) = effect.properties.iter().find(|(_, property)| {
+        property.descriptor.parameter_id() == notice.fallback.parameter_id()
+    })?;
+    let mut args = fluent_bundle::FluentArgs::new();
+    args.set("location", location.join(" › "));
+    args.set(
+        "effect",
+        localized_effect_name(&effect.effect_type, Some(localizer)),
+    );
+    args.set(
+        "parameter",
+        localizer.parameter_text(
+            &property.descriptor.schema.message_id,
+            &property.descriptor.display_name,
+        ),
+    );
+    args.set(
+        "reason",
+        localizer.text(match notice.fallback.cause() {
+            AuxiliaryPreviewFallbackCause::Unbound => "viewer-auxiliary-unbound",
+            AuxiliaryPreviewFallbackCause::Unavailable => "viewer-auxiliary-unavailable",
+        }),
+    );
+    Some(localizer.format("viewer-auxiliary-detail", Some(&args)))
+}
+
+fn viewer_source_geometry(
+    state: &AppState,
+    sequence: &Sequence,
+    clip: &Clip,
+    [width, height]: [f32; 2],
+) -> Option<ViewerSourceGeometry> {
+    if clip.media_asset_id().is_some() {
+        return Some(ViewerSourceGeometry::media(viewer_media_picture_geometry(
+            state, clip,
+        )?));
+    }
+    let owner = match clip.nested_sequence_id() {
+        Some(id) => state.sequences().iter().find(|child| child.id == id)?,
+        None => sequence,
+    };
+    Some(ViewerSourceGeometry {
+        source_extent: [
+            width * owner.settings.pixel_aspect_ratio.ratio().unwrap_or(1.0),
+            height,
+        ],
+        display_from_source: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    })
+}
+
+fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPaintModel> {
+    let capture = state.selected_paint_capture()?;
+    let transform = viewer_clip_transform_model(state, sequence)?;
+    if capture.clip != transform.clip_id || !transform.overlay.editable {
+        return None;
+    }
+    let mut liquify_guides = None;
+    let repair_geometry = if capture.repair_hint().is_some() || capture.liquify_brush().is_some() {
+        let (_, clip) = clip_for_selection(sequence, &state.primary_selected_clip()?)?;
+        liquify_guides = capture.liquify_guides(clip);
+        Some(viewer_source_geometry(
+            state,
+            sequence,
+            clip,
+            transform.overlay.frame_extent,
+        )?)
+    } else {
+        None
+    };
+    let guides = repair_geometry.zip(capture.repair_settings()).map_or_else(
+        Default::default,
+        |(geometry, settings)| mondrian_ui_widgets::ViewerRepairOverlay {
+            patches: state
+                .repair_patch_guides(capture)
+                .into_iter()
+                .map(|patch| geometry.guide(patch, capture.selected_repair_id()))
+                .collect(),
+            line_width: settings.line_width,
+            hide_during_edit: settings.hide_during_edit,
+            clone_offset: capture
+                .clone_cursor_offset()
+                .filter(|_| settings.show)
+                .map(|offset| geometry.display_vector(offset)),
+        },
+    );
+    Some(ViewerPaintModel {
+        capture,
+        overlay: transform.overlay,
+        guides,
+        repair_geometry,
+        liquify_guides,
+    })
 }
 
 fn viewer_clip_transform_model(
@@ -1591,15 +2026,8 @@ fn viewer_clip_frame_extent(
     sequence: &Sequence,
     clip: &Clip,
 ) -> Option<[f32; 2]> {
-    let resolution = if let Some(asset_id) = clip.media_asset_id() {
-        let asset = state.asset_library()?.get_asset(asset_id).ok()??;
-        let video = asset.media_probe()?.primary_video()?;
-        let geometry = mondrian_core::ResolvedPictureGeometry::resolve_with_overrides(
-            mondrian_core::Resolution { width: video.width, height: video.height },
-            video.picture,
-            clip.media_interpretation()?.picture_overrides(),
-        )
-        .ok()?;
+    let resolution = if clip.media_asset_id().is_some() {
+        let geometry = viewer_media_picture_geometry(state, clip)?;
         let [width, height] = geometry.display_extent();
         [width as f32, height as f32]
     } else if let Some(child_id) = clip.nested_sequence_id() {
@@ -1620,31 +2048,143 @@ fn viewer_clip_frame_extent(
         .then_some(resolution)
 }
 
-fn viewer_power_window_model(
+fn viewer_media_picture_geometry(
+    state: &AppState,
+    clip: &Clip,
+) -> Option<mondrian_core::ResolvedPictureGeometry> {
+    let asset = state.asset_library()?.get_asset(clip.media_asset_id()?).ok()??;
+    let video = asset.media_probe()?.primary_video()?;
+    mondrian_core::ResolvedPictureGeometry::resolve_with_overrides(
+        mondrian_core::Resolution { width: video.width, height: video.height },
+        video.picture,
+        clip.media_interpretation()?.picture_overrides(),
+    )
+    .ok()
+}
+
+/// Match the compositor's order. Normalize only at the two endpoints so the
+/// Viewer can resize or render a proxy without changing source-space edits.
+fn mask_sequence_projection(
+    placement: [f32; 6],
+    picture: Option<mondrian_core::ResolvedPictureGeometry>,
+    source: mondrian_core::Resolution,
+    output: mondrian_core::Resolution,
+) -> Option<[f32; 6]> {
+    let (placement, source) = match picture {
+        Some(geometry) => (
+            mondrian_core::compose_picture_affine(placement, geometry.source_to_display_affine())?,
+            geometry.encoded_resolution(),
+        ),
+        None => (placement, source),
+    };
+    // Same cutoff as the timeline sampler, measured before normalization.
+    let det = placement[0] * placement[4] - placement[1] * placement[3];
+    if !det.is_finite() || det.abs() <= 1.0e-6 {
+        return None;
+    }
+    let unit = mondrian_core::Resolution { width: 1, height: 1 };
+    mondrian_renderer::project_affine_to_sampled_extents(placement, source, unit, output, unit)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ViewerQualifierPicker {
+    target: crate::app::clip_analysis::qualifier_pick::Target,
+    sequence_from_source: [f32; 6],
+}
+
+fn viewer_qualifier_picker(state: &AppState, sequence: &Sequence) -> Option<ViewerQualifierPicker> {
+    let target = state.qualifier_pick_target()?;
+    let (_, clip) = clip_for_selection(sequence, &state.primary_selected_clip()?)?;
+    let time = state.current_timeline_time().ok()?.unwrap_or(sequence.playhead);
+    let placement = clip.transform.evaluate_affine(clip.timeline_to_clip_time(time).ok()?);
+    let picture = if clip.media_asset_id().is_some() {
+        Some(viewer_media_picture_geometry(state, clip)?)
+    } else {
+        None
+    };
+    let extent = sequence.settings.resolution;
+    Some(ViewerQualifierPicker {
+        target,
+        sequence_from_source: mask_sequence_projection(placement, picture, extent, extent)?,
+    })
+}
+
+pub(super) fn configure_qualifier_picker(
+    surface: &mut ViewerSurface,
+    picker: Option<ViewerQualifierPicker>,
+) {
+    use crate::app::clip_analysis::qualifier_pick::{Operation, Pick, ACTION};
+    use mondrian_ui_widgets::viewer_surface::{ViewerSampleAction, ViewerSamplePicker};
+    surface.replace_sample_picker(picker.map(|picker| {
+        let target = picker.target;
+        let action: Box<ViewerSampleAction> = Box::new(move |position, end, modifiers| {
+            let operation = if modifiers.ctrl {
+                Operation::Exclude
+            } else if modifiers.shift {
+                Operation::Include
+            } else {
+                Operation::Replace
+            };
+            Action::Custom {
+                namespace: crate::app::ui_actions::APP_SHELL_NAMESPACE.into(),
+                name: ACTION.into(),
+                payload: serde_json::to_value(Pick { target, position, end, operation })
+                    .expect("finite source coordinates"),
+            }
+        });
+        ViewerSamplePicker {
+            sequence_from_source: picker.sequence_from_source,
+            allow_segment: !target.three_d,
+            action,
+        }
+    }));
+}
+
+pub(super) fn viewer_power_window_model(
     state: &AppState,
     sequence: &Sequence,
 ) -> Option<ViewerPowerWindowModel> {
+    let target = MaskEditorTarget::selected(state)?;
     let selection = state.primary_selected_clip()?;
-    if !selection.is_video_track {
-        return None;
-    }
-    let (mask_id, mask_clip_id, _) = state.primary_selected_mask()?;
-    if mask_clip_id != selection.clip_id {
-        return None;
-    }
     let (resolved_selection, clip) = clip_for_selection(sequence, &selection)?;
-    let mask = clip.mask(mask_id)?;
-    let timeline_time = state.current_timeline_time().ok().flatten().unwrap_or(sequence.playhead);
-    let author_time = clip.clamped_visual_author_time(timeline_time).unwrap_or(clip.clip_time_in);
+    let mask = clip.mask(target.mask_id)?;
+    let timeline_time = state.current_timeline_time().ok()?.unwrap_or(sequence.playhead);
+    let track = sequence
+        .video_tracks
+        .iter()
+        .find(|track| track.id == resolved_selection.track_id)?;
+    if !track.is_visible
+        || track.is_muted
+        || clip.is_disabled
+        || !clip.contains(timeline_time).ok()?
+    {
+        return None;
+    }
+    let author_time = clip.clamped_visual_author_time(timeline_time).ok()?;
+    let picture = if clip.media_asset_id().is_some() {
+        Some(viewer_media_picture_geometry(state, clip)?)
+    } else {
+        None
+    };
+    let source = match clip.nested_sequence_id() {
+        Some(child) => state.sequences().iter().find(|s| s.id == child)?.settings.resolution,
+        None => sequence.settings.resolution,
+    };
+    let sequence_from_source = mask_sequence_projection(
+        clip.transform.evaluate_affine(author_time),
+        picture,
+        source,
+        sequence.settings.resolution,
+    )?;
     let shape = viewer_power_window_shape(&mask.evaluate_at(author_time).shape);
     Some(ViewerPowerWindowModel {
-        clip_id: clip.id,
-        mask_id,
+        target,
+        author_time,
+        presentation: MaskEditorSettings::default(),
         overlay: ViewerPowerWindow {
             shape,
-            editable: !state.is_playing()
-                && !mask.locked
-                && !selected_clip_track_is_locked(state, resolved_selection),
+            sequence_from_source,
+            editable: !state.is_playing() && !mask.locked && !track.is_locked,
         },
     })
 }
@@ -1677,7 +2217,7 @@ fn viewer_power_window_shape(shape: &MaskShape) -> ViewerPowerWindowShape {
     }
 }
 
-fn mask_shape_from_viewer(shape: ViewerPowerWindowShape) -> MaskShape {
+pub(super) fn mask_shape_from_viewer(shape: ViewerPowerWindowShape) -> MaskShape {
     match shape {
         ViewerPowerWindowShape::Rectangle { x, y, width, height, corner_radius } => {
             MaskShape::Rectangle { x, y, width, height, corner_radius }
@@ -2745,6 +3285,8 @@ pub struct InspectorPanelModel {
     pub selected_effect_id: Option<EffectId>,
     /// Selected Mask nested inside the selected video Clip.
     pub selected_mask_id: Option<MaskId>,
+    pub(super) mask_editor: Option<(MaskEditorTarget, MaskEditorSettings)>,
+    pub(super) repair_editor: Option<(RepairTarget, RepairSettings)>,
     /// Whether inspector controls may dispatch mutations for the selected clip.
     pub is_editable: bool,
     /// Human-readable reason shown when a selected clip cannot be edited.
@@ -2905,6 +3447,7 @@ pub struct InspectorEffectModel {
         Option<std::sync::Arc<crate::app::preview_native_gui::PreviewNativeGuiController>>,
     /// Effect instance id targeted by enable/disable actions.
     pub effect_id: EffectId,
+    analysis: Option<inspector_analysis::InspectorAnalysis>,
     /// Human-readable effect name.
     pub label: String,
     /// Whether the effect is enabled.
@@ -2916,6 +3459,8 @@ pub struct InspectorEffectModel {
     pub(super) groups: Option<inspector_groups::InspectorEffectGroups>,
     /// Per-property editor values, one per row in the PropertyBag.
     pub properties: Vec<InspectorEffectPropertyModel>,
+    /// CMT-13 dedicated 3×4 Color Matrix projection for a complete Channel Mixer.
+    pub(crate) channel_matrix: Option<crate::app_ui::channel_matrix::InspectorChannelMatrixModel>,
 }
 
 /// Compact Inspector projection of the selected Clip's grading hierarchy.
@@ -2973,6 +3518,8 @@ pub struct InspectorMaskModel {
     pub label: String,
     /// Whether the Mask participates in picture execution.
     pub enabled: bool,
+    /// Which parts of the render graph may use this enabled Mask.
+    pub participation: MaskParticipation,
     /// Whether geometry, parameters, order, and removal are locked.
     pub locked: bool,
     /// Whether complete geometry is stored as exact Clip-local shape keys.
@@ -3004,7 +3551,9 @@ pub struct InspectorEffectPropertyModel {
     pub group_name: Option<String>,
     /// Localized group heading, independent of adjacent-group identity.
     pub group_label: Option<String>,
-    /// Display-only enum labels indexed by exact canonical option keys.
+    /// Localized hover explanation for a parameter when the definition supplies one.
+    pub description: Option<String>,
+    /// Display-only choice labels indexed by exact author option keys.
     pub enum_labels: BTreeMap<String, String>,
     /// Display rows from the current presented plugin frame, never author schema.
     pub(crate) presented_choices: Option<Box<[mondrian_effects::EffectProcessorChoiceOption]>>,
@@ -3080,6 +3629,7 @@ fn inspector_property_model(
         group_label: property.descriptor.ui_metadata.group_name.as_deref().map(|group| {
             localizer.parameter_group_text(property.descriptor.parameter_id().as_str(), group)
         }),
+        description: localizer.parameter_description(property.descriptor.parameter_id().as_str()),
         enum_labels: property
             .descriptor
             .schema
@@ -3116,6 +3666,47 @@ fn inspector_property_model(
     }
 }
 
+fn project_ocio_choices(
+    model: &mut InspectorEffectPropertyModel,
+    effect: &mondrian_effects::EffectNode,
+    catalog: &mondrian_core::OcioEffectCatalog,
+    localizer: &Localizer,
+) {
+    let parameter = model.schema.parameter_id.as_str().rsplit('.').next().unwrap_or_default();
+    let blank = if matches!(parameter, "input_color_space" | "output_color_space") {
+        localizer.text("ocio-effect-working-space")
+    } else {
+        localizer.text("resource-unbound")
+    };
+    model.enum_labels.insert(String::new(), blank);
+    let choices: &[String] = match parameter {
+        "input_color_space" | "output_color_space" => &catalog.color_spaces,
+        "display" => {
+            model
+                .enum_labels
+                .extend(catalog.displays.iter().map(|(name, _)| (name.clone(), name.clone())));
+            return;
+        }
+        "view" => {
+            let selected = effect.evaluate_text_parameter(
+                &effect.effect_type.parameter_id("display").expect("OCIO display"),
+                TimelineTime::ZERO,
+            );
+            catalog
+                .displays
+                .iter()
+                .find(|(name, _)| Some(name) == selected.as_ref())
+                .map_or(&[][..], |(_, views)| views.as_slice())
+        }
+        "look" => &catalog.looks,
+        "file" => &catalog.files,
+        _ => &[],
+    };
+    model
+        .enum_labels
+        .extend(choices.iter().map(|name| (name.clone(), name.clone())));
+}
+
 fn inspector_effect_property_model(
     path: &str,
     property: &mondrian_core::automation::AnimatedProperty,
@@ -3131,6 +3722,53 @@ fn inspector_effect_property_model(
             current_keyframe_id: property.keyframe_at(author_time).map(|key| key.id),
         });
     model
+}
+
+/// Project the dedicated CMT-13 3×4 Color Matrix from a Channel Mixer snapshot.
+///
+/// This is fail-closed: all twelve weights must resolve uniquely by
+/// definition-stable parameter identity to finite Float cells with finite hard
+/// ranges. A missing, ambiguous, or mistyped weight hides the table while the
+/// existing scalar Inspector rows remain untouched.
+fn project_channel_matrix(
+    effect: &EffectNode,
+    properties: &[InspectorEffectPropertyModel],
+) -> Option<crate::app_ui::channel_matrix::InspectorChannelMatrixModel> {
+    use crate::app_ui::channel_matrix::{InspectorChannelMatrixCell, InspectorChannelMatrixModel};
+
+    if effect.effect_type != EffectType::ChannelMixer {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(12);
+    let mut can_reset_identity = false;
+    for key in crate::app::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS {
+        let parameter_id = effect.effect_type.parameter_id(key).ok()?;
+        let stable_address = effect.properties.unique_address_for_parameter_id(&parameter_id)?;
+        let mut matches = properties.iter().filter(|property| property.address == stable_address);
+        let property = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let PropertyValue::Float(value) = &property.value else {
+            return None;
+        };
+        let hard_min = property.hard_min.filter(|value| value.is_finite())?;
+        let hard_max = property.hard_max.filter(|value| value.is_finite())?;
+        if hard_min > hard_max {
+            return None;
+        }
+        can_reset_identity |= property.can_reset;
+        cells.push(InspectorChannelMatrixCell {
+            address: property.address.clone(),
+            value: *value,
+            hard_min,
+            hard_max,
+            step: property.step.filter(|step| step.is_finite() && *step > 0.0),
+            decimals: property_panels::numeric_decimals(property.step, *value),
+        });
+    }
+    let cells: [InspectorChannelMatrixCell; 12] = cells.try_into().ok()?;
+    Some(InspectorChannelMatrixModel { cells, can_reset_identity })
 }
 
 fn inspector_grade_hierarchy_model(
@@ -3169,6 +3807,9 @@ fn inspector_grade_hierarchy_model(
                         | EffectType::Curves
                         | EffectType::GamutCompression
                         | EffectType::HighlightRecovery
+                        | EffectType::ColorCompressor
+                        | EffectType::GamutMapping
+                        | EffectType::IntegratedColor
                         | EffectType::HueSaturationLightness
                 )
             })
@@ -3609,11 +4250,85 @@ impl InspectorPanelModel {
             .content
             .basic_title()
             .map(|title| {
-                let bag = title.property_bag();
-                mondrian_core::BasicTitle::PROPERTY_PATHS
+                use mondrian_core::{
+                    BasicTitle, BasicTitleContentKind, TitleMetadataField, TitleTimecode,
+                    TitleTimecodeSource, TITLE_METADATA_LINE_PATHS,
+                };
+
+                let properties = title.property_bag();
+                let content_kind = title.content_kind();
+                let generated_paths = match content_kind {
+                    BasicTitleContentKind::Text | BasicTitleContentKind::MetadataBurnIn => &[][..],
+                    BasicTitleContentKind::Timecode => {
+                        BasicTitle::TIMECODE_PROPERTY_PATHS.as_slice()
+                    }
+                    BasicTitleContentKind::Numbers => BasicTitle::NUMBERS_PROPERTY_PATHS.as_slice(),
+                    BasicTitleContentKind::ClipInfo => {
+                        BasicTitle::CLIP_INFO_PROPERTY_PATHS.as_slice()
+                    }
+                };
+                let metadata_lines = title.metadata_lines().ok().flatten();
+                let metadata_paths = metadata_lines
+                    .into_iter()
+                    .flatten()
+                    .zip(TITLE_METADATA_LINE_PATHS)
+                    .flat_map(|(line, paths)| {
+                        let timecode = line.enabled && line.field.is_timecode();
+                        [
+                            Some(paths.enabled),
+                            line.enabled.then_some(paths.field),
+                            line.enabled.then_some(paths.position),
+                            line.enabled.then_some(paths.scale),
+                            (line.enabled && line.field != TitleMetadataField::SequenceTimecode)
+                                .then_some(paths.track),
+                            timecode.then_some(paths.format),
+                            timecode.then_some(paths.display_rate),
+                            timecode.then_some(paths.time_origin),
+                            timecode.then_some(paths.offset),
+                            (timecode && line.custom_start_frame.is_some())
+                                .then_some(paths.start_frame),
+                        ]
+                        .into_iter()
+                        .flatten()
+                    });
+                let decimal_controls = title
+                    .numbers_format()
+                    .ok()
+                    .flatten()
+                    .is_some_and(mondrian_core::TitleNumbersFormat::uses_decimal_controls);
+                let clock =
+                    title.timecode().ok().flatten().map(|TitleTimecode { source, .. }| source);
+                let is_custom = matches!(clock, Some(TitleTimecodeSource::Custom { .. }));
+                let is_media = matches!(clock, Some(TitleTimecodeSource::Media { .. }));
+                let shows_original = properties.evaluate(
+                    BasicTitle::TIMECODE_COMPOSITE_ORIGINAL_PATH,
+                    clip_author_time,
+                ) == Some(PropertyValue::Bool(true));
+                generated_paths
                     .iter()
+                    .copied()
+                    .chain(metadata_paths)
+                    .chain(BasicTitle::PROPERTY_PATHS)
+                    .filter(|path| match *path {
+                        BasicTitle::TEXT_PATH => content_kind == BasicTitleContentKind::Text,
+                        BasicTitle::HORIZONTAL_ALIGN_PATH => !title.is_timecode(),
+                        BasicTitle::VERTICAL_ALIGN_PATH => {
+                            matches!(
+                                content_kind,
+                                BasicTitleContentKind::Text | BasicTitleContentKind::Numbers
+                            )
+                        }
+                        BasicTitle::TIMECODE_RATE_PATH
+                        | BasicTitle::TIMECODE_DROP_PATH
+                        | BasicTitle::TIMECODE_START_PATH => is_custom,
+                        BasicTitle::TIMECODE_MEDIA_CLIP_PATH => is_media || !shows_original,
+                        BasicTitle::NUMBERS_DECIMALS_PATH
+                        | BasicTitle::NUMBERS_GROUP_PATH
+                        | BasicTitle::NUMBERS_ZERO_PAD_PATH => decimal_controls,
+                        _ => true,
+                    })
                     .filter_map(|path| {
-                        bag.property(path).map(|property| {
+                        properties.property(path).map(|property| {
                             let mut model = inspector_property_model(
                                 path,
                                 property,
@@ -3622,6 +4337,31 @@ impl InspectorPanelModel {
                             );
                             model.keyframe_state =
                                 InspectorKeyframeState::from_property(property, clip_author_time);
+                            if path == BasicTitle::CLIP_INFO_TRACK_PATH
+                                || TITLE_METADATA_LINE_PATHS.iter().any(|line| path == line.track)
+                            {
+                                let sound = metadata_lines.is_some_and(|lines| {
+                                    lines.into_iter().zip(TITLE_METADATA_LINE_PATHS).any(
+                                        |(line, paths)| {
+                                            paths.track == path
+                                                && line.field == TitleMetadataField::SoundTimecode
+                                        },
+                                    )
+                                });
+                                let (prefix, tracks) = if sound {
+                                    ("A", &sequence.audio_tracks)
+                                } else {
+                                    ("V", &sequence.video_tracks)
+                                };
+                                model.enum_labels.extend(tracks.iter().enumerate().map(
+                                    |(index, track)| {
+                                        (
+                                            track.id.to_string(),
+                                            format!("{prefix}{} · {}", index + 1, track.name),
+                                        )
+                                    },
+                                ));
+                            }
                             model
                         })
                     })
@@ -3639,6 +4379,9 @@ impl InspectorPanelModel {
             selected_mask_id: state.primary_selected_mask().and_then(|(mask_id, clip_id, _)| {
                 (clip_id == resolved_selection.clip_id).then_some(mask_id)
             }),
+            mask_editor: MaskEditorTarget::selected(state)
+                .map(|target| (target, MaskEditorSettings::default())),
+            repair_editor: state.selected_repair_editor(),
             is_editable,
             edit_disabled_reason: (!is_editable).then(|| localizer.text("inspector-track-locked")),
             enabled: !clip.is_disabled,
@@ -3742,79 +4485,143 @@ impl InspectorPanelModel {
             },
             clip_properties,
             title_font_catalog: Default::default(),
-            effects: clip
-                .effects
-                .iter()
-                .map(|effect| {
-                    let definition = mondrian_effects::effect_definition(&effect.effect_type);
-                    let mut model = InspectorEffectModel {
-                        native_author_view: matches!(effect.effect_type, EffectType::External(_))
+            effects: {
+                let ocio_catalog = std::cell::OnceCell::new();
+                clip.effects
+                    .iter()
+                    .map(|effect| {
+                        let definition = mondrian_effects::effect_definition(&effect.effect_type);
+                        let properties: Vec<InspectorEffectPropertyModel> =
+                            if mondrian_effects::tracking::baked_mesh::BakedMesh::is_baked(effect) {
+                                // Baked destinations retain the effect row but have no measurement controls.
+                                Vec::new()
+                            } else {
+                                let ocio_mode = (effect.effect_type
+                                    == EffectType::OcioColorSpaceTransform)
+                                    .then(|| {
+                                        mondrian_effects::OcioTransformMode::from_node(effect)
+                                            .unwrap_or(mondrian_effects::OcioTransformMode::Convert)
+                                    });
+                                let collage_grid = (effect.effect_type == EffectType::VideoCollage)
+                                    .then(|| {
+                                        ["columns", "rows"].map(|key| {
+                                            match effect.evaluate_property(
+                                                &effect.effect_type.property_path(key),
+                                                clip_author_time,
+                                            ) {
+                                                Some(PropertyValue::Int(value)) => {
+                                                    u32::try_from(value).unwrap_or(0)
+                                                }
+                                                _ => 0,
+                                            }
+                                        })
+                                    });
+
+                                let mut properties = effect.properties.iter().collect::<Vec<_>>();
+                                properties.sort_by(|(left_path, left), (right_path, right)| {
+                                    left.descriptor
+                                        .ui_metadata
+                                        .display_order
+                                        .unwrap_or(u32::MAX)
+                                        .cmp(
+                                            &right
+                                                .descriptor
+                                                .ui_metadata
+                                                .display_order
+                                                .unwrap_or(u32::MAX),
+                                        )
+                                        .then_with(|| left_path.cmp(right_path))
+                                });
+                                properties
+                                    .into_iter()
+                                    .filter(|(_, property)| {
+                                        if let Some(mode) = ocio_mode {
+                                            return property
+                                                .descriptor
+                                                .parameter_id()
+                                                .as_str()
+                                                .rsplit('.')
+                                                .next()
+                                                .is_some_and(|name| mode.uses(name));
+                                        }
+                                        let Some([columns, rows]) = collage_grid else {
+                                            return true;
+                                        };
+                                        mondrian_effects::video_collage_source_position(
+                                            property.descriptor.parameter_id(),
+                                        )
+                                        .is_none_or(|(column, row)| column < columns && row < rows)
+                                    })
+                                    .map(|(path, property)| {
+                                        let mut model = inspector_effect_property_model(
+                                            path,
+                                            property,
+                                            clip_author_time,
+                                            clip,
+                                            localizer,
+                                            sequence.time_base(),
+                                        );
+                                        if ocio_mode.is_some()
+                                            && matches!(model.value, PropertyValue::Text(_))
+                                        {
+                                            let catalog = ocio_catalog.get_or_init(|| {
+                                                mondrian_core::OcioEffectCatalog::for_engine(
+                                                    state.project_color_environment().engine(),
+                                                )
+                                                .unwrap_or_default()
+                                            });
+                                            project_ocio_choices(
+                                                &mut model, effect, catalog, localizer,
+                                            );
+                                        }
+                                        model
+                                    })
+                                    .collect()
+                            };
+                        let channel_matrix = (effect.effect_type == EffectType::ChannelMixer)
+                            .then(|| project_channel_matrix(effect, &properties))
+                            .flatten();
+                        let mut model = InspectorEffectModel {
+                            native_author_view: matches!(
+                                effect.effect_type,
+                                EffectType::External(_)
+                            )
                             .then(|| {
                                 state
                                     .native_visual_author_view(sequence.id, clip.id, effect.id)
                                     .ok()
                             })
                             .flatten(),
-                        native_gui_controller: None,
-                        effect_id: effect.id,
-                        label: localized_effect_name(&effect.effect_type, Some(localizer)),
-                        enabled: effect.is_enabled,
-                        has_image_inputs: definition.as_ref().is_some_and(|definition| {
-                            !definition.image_input_declaration().is_empty()
-                        }),
-                        buttons: definition
-                            .as_ref()
-                            .map_or_else(Vec::new, |definition| definition.buttons().to_vec()),
-                        groups: None,
-                        properties: {
-                            let mut properties = effect
-                                .properties
-                                .iter()
-                                .filter(|(_, property)| {
-                                    !property.descriptor.ui_metadata.hidden_in_inspector
-                                })
-                                .collect::<Vec<_>>();
-                            properties.sort_by(|(left_path, left), (right_path, right)| {
-                                left.descriptor
-                                    .ui_metadata
-                                    .display_order
-                                    .unwrap_or(u32::MAX)
-                                    .cmp(
-                                        &right
-                                            .descriptor
-                                            .ui_metadata
-                                            .display_order
-                                            .unwrap_or(u32::MAX),
-                                    )
-                                    .then_with(|| left_path.cmp(right_path))
-                            });
-                            properties
-                                .into_iter()
-                                .map(|(path, property)| {
-                                    inspector_effect_property_model(
-                                        path,
-                                        property,
-                                        clip_author_time,
-                                        clip,
-                                        localizer,
-                                        sequence.time_base(),
-                                    )
-                                })
-                                .collect()
-                        },
-                    };
-                    if let Some(layout) =
-                        definition.as_ref().and_then(|definition| definition.inspector_layout())
-                    {
-                        model.groups = Some(inspector_groups::InspectorEffectGroups::project(
-                            layout.clone(),
-                            &mut model.properties,
-                            &model.buttons,
-                        ));
-                    }
-                    model
-                })
-                .collect(),
+                            native_gui_controller: None,
+                            effect_id: effect.id,
+                            analysis: inspector_analysis::InspectorAnalysis::project(
+                                state, sequence, clip, effect,
+                            ),
+                            label: localized_effect_name(&effect.effect_type, Some(localizer)),
+                            enabled: effect.is_enabled,
+                            has_image_inputs: definition.as_ref().is_some_and(|definition| {
+                                !definition.image_input_declaration().is_empty()
+                            }),
+                            buttons: definition
+                                .as_ref()
+                                .map_or_else(Vec::new, |definition| definition.buttons().to_vec()),
+                            groups: None,
+                            properties,
+                            channel_matrix,
+                        };
+                        if let Some(layout) =
+                            definition.as_ref().and_then(|definition| definition.inspector_layout())
+                        {
+                            model.groups = Some(inspector_groups::InspectorEffectGroups::project(
+                                layout.clone(),
+                                &mut model.properties,
+                                &model.buttons,
+                            ));
+                        }
+                        model
+                    })
+                    .collect()
+            },
             grade: inspector_grade_hierarchy_model(state, sequence, clip),
             masks: clip
                 .masks
@@ -3830,6 +4637,7 @@ impl InspectorPanelModel {
                         mask_id: mask.id,
                         label: mask.name.clone(),
                         enabled: mask.enabled,
+                        participation: mask.participation,
                         locked: mask.locked,
                         shape_animation_enabled: mask.shape_animation_enabled,
                         shape_kind,
@@ -3883,6 +4691,8 @@ impl InspectorPanelModel {
             empty_message: Some(AppMessage::new("inspector-empty-selection")),
             selected_effect_id: None,
             selected_mask_id: None,
+            mask_editor: None,
+            repair_editor: None,
             is_editable: false,
             edit_disabled_reason: None,
             enabled: false,
@@ -3919,6 +4729,8 @@ impl InspectorPanelModel {
             empty_message: None,
             selected_effect_id: None,
             selected_mask_id: None,
+            mask_editor: None,
+            repair_editor: None,
             is_editable: false,
             edit_disabled_reason: None,
             enabled: true,
@@ -4804,6 +5616,98 @@ fn source_frame_at_scrub_ratio(last_frame: i64, ratio: f32) -> i64 {
     }
 }
 
+pub(super) fn configure_viewer_power_window(
+    surface: &mut ViewerSurface,
+    window: Option<&ViewerPowerWindowModel>,
+) {
+    surface.replace_power_window_projection(window.map(|window| {
+        let target = window.target;
+        let author_time = window.author_time;
+        let sequence_from_source = window.overlay.sequence_from_source;
+        let original = mask_shape_from_viewer(window.overlay.shape.clone());
+        let action: Box<mondrian_ui_widgets::ViewerPowerWindowAction> = Box::new(move |shape| {
+            MaskEditorAction::action(
+                target,
+                MaskEditorEdit::WriteShape {
+                    author_time,
+                    sequence_from_source,
+                    original: original.clone(),
+                    shape: mask_shape_from_viewer(shape),
+                },
+            )
+        });
+        (window.overlay.clone(), action)
+    }));
+    if let Some(window) = window {
+        surface.set_mask_editor_presentation(
+            window.presentation.selection.viewer_mode(),
+            window.presentation.viewer_style(),
+        );
+    }
+}
+
+pub(super) fn configure_viewer_paint(
+    surface: &mut ViewerSurface,
+    model: Option<&ViewerPaintModel>,
+) {
+    surface.replace_paint_projection(model.map(|model| {
+        let capture = model.capture;
+        let extent = model.overlay.frame_extent;
+        let repair_geometry = model.repair_geometry;
+        let action: Box<mondrian_ui_widgets::ViewerPaintStrokeAction> =
+            Box::new(move |mut path| {
+                if let Some(geometry) = repair_geometry {
+                    for point in &mut path {
+                        *point = geometry.source_point(*point);
+                    }
+                    capture.action(path, geometry.source_extent)
+                } else {
+                    capture.action(path, extent)
+                }
+            });
+        (model.overlay, action)
+    }));
+    if let Some(model) = model {
+        surface.set_repair_guides(model.guides.clone());
+        if let (Some(brush), Some(geometry)) =
+            (model.capture.liquify_brush(), model.repair_geometry)
+        {
+            let capture = model.capture;
+            let [a, b, tx, c, d, ty] = geometry.display_from_source;
+            let [w, h] = geometry.source_extent.map(|v| brush.diameter / v);
+            let size = [a.abs() * w + b.abs() * h, c.abs() * w + d.abs() * h];
+            let picker: Option<Box<mondrian_ui_widgets::ViewerPaintStrokeAction>> =
+                if brush.tool == mondrian_effects::liquify::LiquifyTool::Clone {
+                    Some(Box::new(move |path| {
+                        capture.stroke_action(
+                            path.into_iter().map(|point| geometry.source_point(point)).collect(),
+                            geometry.source_extent,
+                            true,
+                        )
+                    }))
+                } else {
+                    None
+                };
+            let mut grid = Vec::new();
+            let mut ink = Color::WHITE;
+            if let Some(guides) = &model.liquify_guides {
+                let [r, g, b_ink] = guides.rgb;
+                ink = Color::from_rgba8(r, g, b_ink, 200);
+                if let Ok(mut lines) =
+                    guides.frame.viewer_grid(geometry.source_extent, guides.divisions)
+                {
+                    for point in lines.iter_mut().flatten() {
+                        let [x, y] = *point;
+                        *point = [a * x + b * y + tx, c * x + d * y + ty];
+                    }
+                    grid = lines;
+                }
+            }
+            surface.set_distortion_brush(grid, ink, size, picker);
+        }
+    }
+}
+
 fn viewer_panel_content(model: &ViewerPanelModel, locale: AppUiLocale) -> Box<dyn Widget> {
     let viewer = Box::new(viewer_panel(model));
     let Some(source) = model.source.as_ref() else {
@@ -4962,7 +5866,7 @@ fn viewer_panel_content(model: &ViewerPanelModel, locale: AppUiLocale) -> Box<dy
 }
 
 fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
-    let surface = ViewerSurface::new(model.title.clone(), model.width, model.height)
+    let mut surface = ViewerSurface::new(model.title.clone(), model.width, model.height)
         .with_status(model.status.clone())
         .with_status_tone(model.status_tone)
         .with_resolution_label(model.resolution_label.clone())
@@ -5004,6 +5908,7 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
                 scale,
             })
         });
+    surface.set_status_detail(model.status_detail.clone());
     let surface = with_viewer_transport_icons(surface);
     let surface = if let Some(message) = model.empty_message.clone() {
         surface.with_empty_message(message)
@@ -5018,20 +5923,11 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
         Some(reference) => surface.with_comparison_reference(reference),
         None => surface,
     };
-    let surface = if let Some(window) = model.power_window.clone() {
-        let clip_id = window.clip_id;
-        let mask_id = window.mask_id;
-        surface.with_power_window(window.overlay).on_power_window_edit(move |shape| {
-            visual_mask_write_shape_action(VisualMaskWriteShapePayload {
-                clip_id,
-                mask_id,
-                shape: mask_shape_from_viewer(shape),
-                interpolation: MaskShapeInterpolation::Hold,
-            })
-        })
-    } else {
-        surface
-    };
+    let mut surface = surface;
+    configure_viewer_power_window(&mut surface, model.power_window.as_ref());
+    reshape::configure(&mut surface, model.reshape.as_ref());
+    configure_qualifier_picker(&mut surface, model.qualifier_picker);
+    configure_viewer_paint(&mut surface, model.paint.as_ref());
     if let Some(transform) = model.clip_transform.clone() {
         surface
             .with_clip_transform(transform.overlay)
@@ -5761,7 +6657,11 @@ fn effect_node_accent(effect_type: &EffectType) -> Color {
     let colors = current_theme().colors.clone();
     match effect_type {
         EffectType::External(_) => colors.effect_external,
-        EffectType::GaussianBlur | EffectType::Sharpen => colors.effect_filter,
+        EffectType::GaussianBlur
+        | EffectType::Sharpen
+        | EffectType::BoxBlur
+        | EffectType::DirectionalBlur => colors.effect_filter,
+        EffectType::UnsharpMask => colors.effect_filter,
         EffectType::Lut3D => colors.effect_lut,
         EffectType::ChromaKey | EffectType::LumaKey => colors.effect_key,
         _ => colors.effect_default,
@@ -6647,8 +7547,10 @@ fn demo_panel_action(name: &str) -> Action {
     }
 }
 
+mod inspector_analysis;
 pub(super) mod inspector_groups;
 pub(super) mod parametric_editor;
+pub(super) mod reshape;
 pub(super) use timeline_panel::default_clip_label;
 mod export_panel;
 use export_panel::*;

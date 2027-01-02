@@ -3,28 +3,122 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::app::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryProjectionContext;
 use crate::app::preview_timeline_execution::{
     resolve_preview_timeline_with_programs_and_observer, PreparedPreviewTimelineWork,
-    PreviewTimelineExecutionBinding, PreviewTimelineExecutionFact, PreviewTimelineFrameRequest,
-    PreviewTimelineMediaRequest, PreviewTimelinePendingDependency, PreviewTimelinePreparation,
-    PreviewTimelineResolution, PreviewTimelineSourceAdapters, PreviewTimelineTitleRequest,
-    PreviewTimelineWorkPoll,
+    PreviewGrainGraphBinding, PreviewTimelineExecutionBinding, PreviewTimelineExecutionFact,
+    PreviewTimelineFrameRequest, PreviewTimelineMediaRequest, PreviewTimelinePendingDependency,
+    PreviewTimelinePreparation, PreviewTimelineResolution, PreviewTimelineSourceAdapters,
+    PreviewTimelineTitleRequest, PreviewTimelineWorkPoll,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AuxiliaryAdvisoryScope {
+    key: FrameEvaluationKey,
+    session: AuthoringSessionId,
+    intent: crate::app::preview_execution::PreviewPlaybackIntent,
+    generation: u64,
+}
+
+pub(super) struct CurrentAuxiliaryAdvisory {
+    scope: AuxiliaryAdvisoryScope,
+    output_key: PreviewOutputKey,
+    context: Arc<PreviewAuxiliaryProjectionContext>,
+}
 
 /// Reconstruct the media timeline dependency for consumers that keep
 /// branch-local pending handling.
 fn media_pending_dependency_from_wait(
     dependencies: &[EvaluationDependency],
 ) -> Option<PreviewTimelinePendingDependency> {
-    dependencies.first().map(|dependency| match dependency {
-        EvaluationDependency::MediaProducer(key) => PreviewTimelinePendingDependency::Media {
+    dependencies.iter().find_map(EvaluationDependency::media_key).map(|key| {
+        PreviewTimelinePendingDependency::Media {
             asset_id: key.asset_id,
             wait: crate::app::preview_timeline_execution::PreviewTimelineMediaWait::Producer,
-        },
+        }
     })
 }
 
+fn clean_plate_media_configuration(
+    request: &PreviewTimelineMediaRequest,
+) -> PreviewTimelineMediaRequest {
+    let mut configuration = request.clone();
+    configuration.source_sample =
+        mondrian_core::SourceSampleTarget::covering(mondrian_core::TimelineTime::ZERO);
+    configuration
+}
+
+fn retarget_clean_plate_media(
+    key: &MediaPreviewKey,
+    sample: mondrian_core::SourceSampleTarget,
+) -> Result<MediaPreviewKey, PreviewUnavailability> {
+    let mut retargeted = key.clone();
+    retargeted.decode = key.decode.at_source_sample(sample).map_err(|error| {
+        PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, error.to_string())
+    })?;
+    Ok(retargeted)
+}
+
+fn evaluation_projection(
+    evaluation: &ResolvedFrameEvaluation,
+) -> Option<&Arc<PreviewAuxiliaryProjectionContext>> {
+    crate::app::preview_auxiliary::resolved_auxiliary_projection(&evaluation.elements).or_else(
+        || {
+            evaluation.dependencies.iter().find_map(|dependency| match dependency {
+                EvaluationDependency::OrderedProjection(context) => Some(context),
+                _ => None,
+            })
+        },
+    )
+}
+
 impl<O: Clone> PreviewProductionRuntime<O> {
+    /// Shared Asset authority for current evaluation, prefetch, and preroll.
+    pub(super) fn resolve_auxiliary_asset(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        request: &crate::app::preview_auxiliary::PreviewAuxiliaryAssetRequest,
+    ) -> Result<
+        crate::app::preview_auxiliary::PreviewAuxiliaryAssetPlan,
+        crate::app::preview_auxiliary::PreviewAuxiliaryAssetError,
+    > {
+        let mondrian_core::VisualSourceReference::Asset { asset_id, .. } = request.reference else {
+            return Err(PreviewUnavailability::blocked(
+                PreviewOutputStage::MediaResolution,
+                "auxiliary picture source is unbound",
+            )
+            .into());
+        };
+        let authoring = snapshot.authoring().ok_or_else(|| {
+            PreviewUnavailability::blocked(
+                PreviewOutputStage::MediaResolution,
+                "auxiliary source requires the project Asset Library",
+            )
+        })?;
+        let asset = authoring
+            .asset_library()
+            .get_asset(asset_id)
+            .map_err(|error| {
+                PreviewUnavailability::failed(
+                    PreviewOutputStage::MediaResolution,
+                    error.to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                crate::app::preview_auxiliary::PreviewAuxiliaryAssetError::SourceUnavailable(
+                    PreviewUnavailability::blocked(
+                        PreviewOutputStage::MediaResolution,
+                        format!("auxiliary Asset {asset_id} does not exist in the project library"),
+                    ),
+                )
+            })?;
+        crate::app::preview_auxiliary::resolve_preview_auxiliary_asset(
+            request,
+            &asset,
+            self.hardware_decode_admission.get(),
+        )
+    }
+
     /// Acquire one frame evaluation through the single authoritative entry.
     ///
     /// This is the only path that may call [`Self::resolve_timeline`]; every
@@ -45,13 +139,31 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         evaluation_key: FrameEvaluationKey,
     ) -> FrameResolutionOutcome {
         self.synchronize_visual_program_authoring_session(snapshot);
+        let advisory_scope = self.auxiliary_advisory_scope(snapshot, evaluation_key);
+        if advisory_scope.is_some() {
+            self.current_auxiliary_advisory.borrow_mut().take();
+        }
         let clock = self.evaluation_working_set_clock.get();
-        if let Some(evaluation) =
-            self.evaluation_working_set.borrow_mut().get(evaluation_key, clock)
-        {
-            bump(&self.metrics.timeline_evaluation_hits);
-            self.request_timeline_render_cache_lookup(&evaluation);
-            return FrameResolutionOutcome::Ready(evaluation);
+        let cached = self.evaluation_working_set.borrow_mut().get(evaluation_key, clock);
+        if let Some(evaluation) = cached {
+            if self.auxiliary_evaluation_sources_are_current(snapshot, &evaluation)
+                && evaluation.dependencies.iter().all(|dependency| match dependency {
+                    EvaluationDependency::GrainSource(key) => {
+                        super::grain_calibration::grain_source_is_current(snapshot, key)
+                    }
+                    EvaluationDependency::MediaProducer(_)
+                    | EvaluationDependency::OrderedProjection(_) => true,
+                    EvaluationDependency::CleanPlate(evidence) => {
+                        self.clean_plate_sources_are_current(snapshot, proxy_demands, evidence)
+                    }
+                })
+            {
+                bump(&self.metrics.timeline_evaluation_hits);
+                self.request_timeline_render_cache_lookup(&evaluation);
+                self.publish_auxiliary_advisory(advisory_scope, &evaluation);
+                return FrameResolutionOutcome::Ready(evaluation);
+            }
+            self.evaluation_working_set.borrow_mut().invalidate_key(evaluation_key);
         }
         let request_priority = if snapshot.transport().is_speculative_preparation() {
             MediaPreviewRequestPriority::Prefetch
@@ -90,7 +202,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 || (None, Arc::from([])),
                 |(prepared, dependencies)| (Some(prepared), dependencies),
             );
-        let (resolution, dependencies, pending_dependencies) = self.resolve_timeline(
+        let (resolution, mut dependencies, pending_dependencies) = self.resolve_timeline(
             snapshot,
             proxy_demands,
             PreviewTimelineFrameRequest::new(
@@ -127,7 +239,40 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         );
         match resolution {
             PreviewTimelineResolution::Ready(resolved) => {
+                if let Some(context) = resolved.ordered_projection {
+                    if !self.auxiliary_projection_sources_are_current(snapshot, &context) {
+                        return FrameResolutionOutcome::Unavailable(
+                            PreviewUnavailability::blocked(
+                                PreviewOutputStage::MediaResolution,
+                                "ordered auxiliary sources changed during Preview execution",
+                            ),
+                        );
+                    }
+                    dependencies.push(EvaluationDependency::OrderedProjection(context));
+                }
+                if let Some(plates) = resolved.ordered_plates {
+                    dependencies.push(EvaluationDependency::CleanPlate(plates));
+                }
+                if !dependencies.iter().all(|source| match source {
+                    EvaluationDependency::CleanPlate(evidence) => {
+                        self.clean_plate_sources_are_current(snapshot, proxy_demands, evidence)
+                    }
+                    _ => true,
+                }) {
+                    return FrameResolutionOutcome::Unavailable(PreviewUnavailability::blocked(
+                        PreviewOutputStage::MediaResolution,
+                        "Clean Plate reference sources changed during Preview execution",
+                    ));
+                }
                 let plan = resolved.plan;
+                if let Err(reason) =
+                    crate::app::preview_auxiliary::admit_resolved_auxiliary_projection(
+                        &plan.elements,
+                        &mut self.frame_store.borrow_mut(),
+                    )
+                {
+                    return FrameResolutionOutcome::Unavailable(reason);
+                }
                 let resolved_quality = match resolved_preview_presentation_quality(&plan.elements) {
                     mondrian_playback::FramePresentationQuality::Ready => {
                         ResolvedFrameQuality::Full
@@ -146,7 +291,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     working: plan.working,
                     cpu_materialization_active_bytes: plan.cpu_materialization_active_bytes,
                     key: evaluation_key,
-                    output_key: plan.cache_key,
+                    output_key: plan.cache_key.with_playback_scale(evaluation_key.runtime_scale),
                     elements: plan.elements.into(),
                     color_context: plan.color_context,
                     resolved_quality,
@@ -170,6 +315,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     self.evaluation_working_set_clock.set(clock.saturating_add(1));
                 }
                 self.request_timeline_render_cache_lookup(&evaluation);
+                self.publish_auxiliary_advisory(advisory_scope, &evaluation);
                 FrameResolutionOutcome::Ready(evaluation)
             }
             PreviewTimelineResolution::Empty => FrameResolutionOutcome::Empty,
@@ -186,22 +332,184 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     | PreviewTimelinePendingDependency::Execution { .. }
                     | PreviewTimelinePendingDependency::Temporal { .. } => false,
                 };
-                self.evaluation_working_set.borrow_mut().insert_preparing(
-                    evaluation_key,
-                    request_priority,
-                    dependencies.into(),
-                    pending_dependencies.into(),
-                    memoized,
-                    preparation,
-                    clock,
-                );
-                self.evaluation_working_set_clock.set(clock.saturating_add(1));
+                let mut working_set = self.evaluation_working_set.borrow_mut();
+                if let Some(preparation) = preparation {
+                    working_set.insert_preparing(
+                        evaluation_key,
+                        request_priority,
+                        dependencies.into(),
+                        pending_dependencies.into(),
+                        memoized,
+                        preparation,
+                        clock,
+                    );
+                    self.evaluation_working_set_clock.set(clock.saturating_add(1));
+                } else if memoized && !pending_dependencies.is_empty() {
+                    working_set.insert_waiting(
+                        evaluation_key,
+                        request_priority,
+                        pending_dependencies.into(),
+                    );
+                }
                 FrameResolutionOutcome::Pending(dependency)
             }
             PreviewTimelineResolution::Unavailable { reason } => {
                 FrameResolutionOutcome::Unavailable(reason)
             }
         }
+    }
+
+    fn auxiliary_advisory_scope(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        key: FrameEvaluationKey,
+    ) -> Option<AuxiliaryAdvisoryScope> {
+        let transport = snapshot.transport();
+        if transport.is_speculative_preparation()
+            || self.transport_epoch.get() != Some(transport.epoch())
+            || key.frame != transport.current_frame().max(0)
+        {
+            return None;
+        }
+        let authoring = snapshot.authoring()?;
+        let sequence = authoring.active_sequence()?;
+        if key.sequence_id != sequence.id
+            || key.sequence_revision != sequence.revision
+            || key.author_generation != authoring.author_generation()
+        {
+            return None;
+        }
+        Some(AuxiliaryAdvisoryScope {
+            key,
+            session: authoring.session_id(),
+            intent: transport.playback_intent(),
+            generation: self.execution.borrow().generation(),
+        })
+    }
+
+    fn publish_auxiliary_advisory(
+        &self,
+        scope: Option<AuxiliaryAdvisoryScope>,
+        evaluation: &ResolvedFrameEvaluation,
+    ) {
+        let Some(scope) = scope.filter(|_| evaluation.output_key.requires_auxiliary_revalidation)
+        else {
+            return;
+        };
+        if let Some(context) = evaluation_projection(evaluation) {
+            self.current_auxiliary_advisory.replace(Some(CurrentAuxiliaryAdvisory {
+                scope,
+                output_key: evaluation.output_key.clone(),
+                context: Arc::clone(context),
+            }));
+        }
+    }
+
+    pub(crate) fn current_auxiliary_advisory(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) -> Option<Arc<PreviewAuxiliaryProjectionContext>> {
+        let current = self.current_auxiliary_advisory.borrow();
+        let advisory = current.as_ref().filter(|advisory| !advisory.context.notices.is_empty())?;
+        let key = advisory.scope.key;
+        if self.auxiliary_advisory_scope(snapshot, key)? != advisory.scope {
+            return None;
+        }
+        let authoring = snapshot.authoring()?;
+        let (_, width, height, color_space) = self
+            .resolve_preview_generation_contract(snapshot, authoring, authoring.active_sequence()?)
+            .ok()?;
+        (key.width == width
+            && key.height == height
+            && key.display_color_space == color_space
+            && key.display_contract_identity == self.display_snapshot_identity.get()
+            && key.raster_requirement == self.raster_requirement.get()
+            && key.runtime_scale == self.execution_scale(snapshot))
+        .then(|| Arc::clone(&advisory.context))
+    }
+
+    /// Check source facts for a retained static GPU artifact using its admitted
+    /// metadata. This can reuse the artifact after decoded inputs have retired.
+    pub(super) fn can_reuse_auxiliary_gpu_output(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        output_key: &PreviewOutputKey,
+        adaptation: &RenderMonitorAdaptation,
+    ) -> bool {
+        let current = self.current_auxiliary_advisory.borrow();
+        let Some(advisory) = current.as_ref() else {
+            return false;
+        };
+        let (tap, settings) = self.viewer_signal_monitoring.get();
+        self.auxiliary_advisory_scope(snapshot, advisory.scope.key) == Some(advisory.scope)
+            && advisory
+                .output_key
+                .with_monitor_adaptation(adaptation)
+                .with_signal_monitoring(tap, settings)
+                == *output_key
+            && self.auxiliary_projection_sources_are_current(snapshot, &advisory.context)
+    }
+
+    fn auxiliary_projection_sources_are_current(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        context: &PreviewAuxiliaryProjectionContext,
+    ) -> bool {
+        context.available_queries.iter().all(|(request, expected)| {
+            matches!(self.resolve_auxiliary_asset(snapshot, request), Ok(current) if &current == expected)
+        }) && context.unavailable_queries.iter().all(|request| {
+            matches!(self.resolve_auxiliary_asset(snapshot, request), Err(reason) if reason.permits_missing_source_fallback())
+        })
+    }
+
+    fn clean_plate_sources_are_current(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        proxy_demands: &dyn PreviewProxyDemandSink,
+        evidence: &crate::app::preview_timeline_execution::CleanPlateSourceEvidence,
+    ) -> bool {
+        let Some(authoring) = snapshot.authoring() else {
+            return false;
+        };
+        if !evidence.sequences.iter().all(|&(id, revision)| {
+            authoring
+                .sequences()
+                .iter()
+                .any(|sequence| sequence.id == id && sequence.revision == revision)
+        }) {
+            return false;
+        }
+        if !evidence.auxiliary.iter().all(|(request, expected)| {
+            matches!(self.resolve_auxiliary_asset(snapshot, request), Ok(current) if &current == expected)
+        }) || !evidence.unavailable_auxiliary.iter().all(|request| {
+            matches!(self.resolve_auxiliary_asset(snapshot, request), Err(reason) if reason.permits_missing_source_fallback())
+        }) {
+            return false;
+        }
+        let mut current_media = HashMap::new();
+        let intent = if evidence.ordered {
+            MediaKeyIntent::OrderedRecipe
+        } else {
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    self.execution_scale(snapshot),
+                ),
+                proxy_demands,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            }
+        };
+        evidence.media.iter().all(|(request, expected)| {
+            // Revalidate the physical revision once per source configuration.
+            // Each comparison still checks the exact source sample.
+            let current =
+                current_media.entry(clean_plate_media_configuration(request)).or_insert_with(
+                    || self.media_preview_key_for_timeline_request(snapshot, request, intent),
+                );
+            let Ok(current) = current else { return false };
+            retarget_clean_plate_media(current, request.source_sample)
+                .is_ok_and(|retargeted| &retargeted == expected)
+        })
     }
 
     fn request_timeline_render_cache_lookup(&self, evaluation: &ResolvedFrameEvaluation) {
@@ -211,6 +519,65 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 .borrow()
                 .request_lookup(identity, evaluation.color_context.working_color_space());
         }
+    }
+
+    fn auxiliary_evaluation_sources_are_current(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        evaluation: &ResolvedFrameEvaluation,
+    ) -> bool {
+        use crate::app::preview_auxiliary::PreviewAuxiliaryEvidence;
+
+        let projection = evaluation_projection(evaluation);
+        if projection.is_some_and(|context| {
+            !self.auxiliary_projection_sources_are_current(snapshot, context)
+        }) {
+            return false;
+        }
+        let mut bindings = Vec::new();
+        for element in evaluation.elements.iter() {
+            crate::app::preview_auxiliary::collect_auxiliary_bindings(element, &mut bindings);
+        }
+        let mut observed = std::collections::HashMap::new();
+        for binding in bindings {
+            for source in &binding.sources {
+                match &source.evidence {
+                    PreviewAuxiliaryEvidence::Asset(asset) if projection.is_none() => {
+                        let current = observed.entry(&asset.request).or_insert_with(|| {
+                            self.resolve_auxiliary_asset(snapshot, &asset.request)
+                        });
+                        if !matches!(current, Ok(plan) if plan == &asset.plan) {
+                            return false;
+                        }
+                    }
+                    PreviewAuxiliaryEvidence::Asset(_) => {}
+                    PreviewAuxiliaryEvidence::Visual(visual) => {
+                        if matches!(
+                            visual.address,
+                            mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(_)
+                        ) && !source
+                            .frame
+                            .as_ref()
+                            .and_then(|frame| frame.source_key())
+                            .is_some_and(|key| {
+                                super::grain_calibration::grain_source_is_current(snapshot, key)
+                            })
+                        {
+                            return false;
+                        }
+                        if !snapshot.authoring().is_some_and(|authoring| {
+                            authoring.sequences().iter().any(|sequence| {
+                                sequence.id == visual.sequence_id
+                                    && sequence.revision == visual.revision
+                            })
+                        }) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn bump_timeline_resolve_count(&self) {
@@ -282,18 +649,42 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         Vec<EvaluationDependency>,
     ) {
         let media_dependencies = RefCell::new(prior_dependencies.to_vec());
+        let observed_media = RefCell::new(
+            prior_dependencies
+                .iter()
+                .filter_map(|dependency| match dependency {
+                    EvaluationDependency::MediaProducer(key) => Some(key.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::HashSet<_>>(),
+        );
         let pending_dependencies = RefCell::new(Vec::new());
         let observed_keys = RefCell::new(Vec::new());
+        let observe = |dependency: EvaluationDependency, pending: bool| {
+            let mut dependencies = media_dependencies.borrow_mut();
+            let first_observation = match &dependency {
+                EvaluationDependency::MediaProducer(key) => {
+                    observed_media.borrow_mut().insert(key.clone())
+                }
+                _ => !dependencies.contains(&dependency),
+            };
+            if first_observation {
+                dependencies.push(dependency.clone());
+            }
+            if pending {
+                let mut pending = pending_dependencies.borrow_mut();
+                if !pending.contains(&dependency) {
+                    pending.push(dependency);
+                }
+            }
+        };
         let mut media_frame = |request: PreviewTimelineMediaRequest| {
             observed_keys.borrow_mut().clear();
             let result =
                 self.media_frame_for_plan_observing_key(snapshot, proxy_demands, request, |key| {
                     let dependency = EvaluationDependency::MediaProducer(key.clone());
-                    observed_keys.borrow_mut().push(dependency.clone());
-                    let mut dependencies = media_dependencies.borrow_mut();
-                    if !dependencies.contains(&dependency) {
-                        dependencies.push(dependency);
-                    }
+                    observe(dependency.clone(), false);
+                    observed_keys.borrow_mut().push(dependency);
                 });
             if matches!(
                 &result,
@@ -312,6 +703,38 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let mut title_frame =
             |request: PreviewTimelineTitleRequest| self.title_frame_for_plan(request);
+        let mut frozen_media = HashMap::new();
+        let mut freeze_media =
+            |request: &PreviewTimelineMediaRequest, validated: Option<&MediaPreviewKey>| {
+                let key = match validated {
+                    Some(key) => key.clone(),
+                    None => {
+                        // A reference window may contain thousands of samples
+                        // from the same admitted file and stream.
+                        let frozen = frozen_media
+                            .entry(clean_plate_media_configuration(request))
+                            .or_insert_with(|| {
+                                let policy = self.media_source_work_policy(snapshot);
+                                let intent = self.observed_media_intent(
+                                    snapshot,
+                                    proxy_demands,
+                                    policy.access_mode,
+                                );
+                                self.media_preview_key_for_timeline_request(
+                                    snapshot, request, intent,
+                                )
+                            });
+                        let frozen = frozen.as_ref().map_err(Clone::clone)?;
+                        retarget_clean_plate_media(frozen, request.source_sample)?
+                    }
+                };
+                observe(EvaluationDependency::MediaProducer(key.clone()), false);
+                Ok(key)
+            };
+        let mut auxiliary_asset =
+            |request: &crate::app::preview_auxiliary::PreviewAuxiliaryAssetRequest| {
+                self.resolve_auxiliary_asset(snapshot, request)
+            };
         let Some(author_snapshot) = snapshot
             .authoring()
             .map(PreviewAuthoringSnapshot::visual_author_snapshot_identity)
@@ -333,16 +756,39 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let heterogeneous_graph_budget =
             self.heterogeneous_effect_decision.get().cpu_prefix_grant().graph_execution();
-        let mut execute = |work| self.execute_prepared_timeline_work(snapshot, proxy_demands, work);
+        let mut execute = |work: Arc<PreparedPreviewTimelineWork>| {
+            {
+                let mut dependencies = media_dependencies.borrow_mut();
+                dependencies.retain(|dependency| {
+                    !matches!(dependency, EvaluationDependency::CleanPlate(_))
+                });
+                if let Some(evidence) = work.clean_plate_evidence() {
+                    dependencies.push(EvaluationDependency::CleanPlate(Arc::clone(evidence)));
+                }
+            }
+            self.execute_prepared_timeline_work(snapshot, work)
+        };
+        let mut grain_binding = |binding: PreviewGrainGraphBinding<'_>, graph| {
+            self.bind_preview_grain_graph(
+                snapshot,
+                binding,
+                graph,
+                super::grain_calibration::PreviewGrainBindingUse::Materialize(&cancellation),
+                |key, pending| observe(EvaluationDependency::GrainSource(key.clone()), pending),
+            )
+        };
         let resolution = resolve_preview_timeline_with_programs_and_observer(
-            request,
+            request.with_title_assets(self.title_assets.borrow().names()),
             PreviewTimelineSourceAdapters::new(&mut media_frame, &mut title_frame)
+                .with_frozen_media(&mut freeze_media)
+                .with_auxiliary_assets(&mut auxiliary_asset)
+                .with_grain_binding(&mut grain_binding)
                 .with_execution(&mut execute),
             PreviewTimelineExecutionBinding::new(
                 &self.visual_programs,
                 &self.scratch,
                 generation,
-                cancellation,
+                cancellation.clone(),
                 author_snapshot,
                 &self.visual_dependencies,
                 heterogeneous_graph_budget,
@@ -399,7 +845,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     pub(super) fn execute_prepared_timeline_work(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
-        proxy_demands: &dyn PreviewProxyDemandSink,
         work: Arc<PreparedPreviewTimelineWork>,
     ) -> PreviewTimelineWorkPoll {
         let unavailable = |reason| {
@@ -415,10 +860,10 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let processor_sources = || {
             work.processor_sources(self.media_source_work_policy(snapshot), |request| {
-                self.freeze_media_preview_key_for_timeline_request(
+                self.media_preview_key_for_timeline_request(
                     snapshot,
-                    proxy_demands,
                     &request,
+                    MediaKeyIntent::FrozenRecipe,
                 )
             })
         };
@@ -452,7 +897,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let failure = self.visual_failures.borrow_mut().remove(&key);
         if let Some(failure) = failure.filter(|failure| !failure.retry_is_ready()) {
-            let is_user_blocked = failure.blocked.is_some();
+            let failure_unavailability =
+                failure.unavailability(PreviewOutputStage::TimelineComposite);
             if !snapshot.transport().is_speculative_preparation()
                 && let Some(receipt) = failure.blocked
             {
@@ -466,14 +912,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     );
                 }
             }
-            return unavailable(if is_user_blocked {
-                PreviewUnavailability::blocked(
-                    PreviewOutputStage::TimelineComposite,
-                    failure.detail,
-                )
-            } else {
-                PreviewUnavailability::failed(PreviewOutputStage::TimelineComposite, failure.detail)
-            });
+            return unavailable(failure_unavailability);
         }
         let ready = self.visual_ready.borrow_mut().remove(&key);
         if let Some(ready) = ready {
@@ -542,13 +981,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.execution.borrow_mut().set_pending(true);
             return PreviewTimelineWorkPoll::Pending;
         }
+        if let Err(reason) = work.freeze_sparse_sources(|assets| {
+            self.capture_range_preview_sources(snapshot, assets, None)
+        }) {
+            return unavailable(reason);
+        }
         let ordered_sources = match work
             .ordered_media_assets()
             .map(|assets| {
-                self.capture_ordered_preview_sources(
+                self.capture_range_preview_sources(
                     snapshot,
                     assets,
-                    work.request().frame_extent(),
+                    Some(work.request().frame_extent()),
                 )
             })
             .transpose()
@@ -588,6 +1032,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         .map(|deadline| task.project_adapter_deadline(deadline, sampled_at));
         let grant = self.heterogeneous_effect_decision.get().cpu_prefix_grant();
+        if let Err(reason) = work.admit_auxiliary_working_set(&mut self.frame_store.borrow_mut()) {
+            return unavailable(reason);
+        }
+        if !self.viewer_cpu_fallback_active.get() {
+            work.admit_temporal_gpu_inputs(&mut self.frame_store.borrow_mut());
+        }
         let sequence_id = work.sequence_id();
         let native_gui =
             if ordered_sources.is_some() || work.materializes_interactive_approximation() {

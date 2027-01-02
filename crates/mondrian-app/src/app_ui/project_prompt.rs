@@ -347,6 +347,8 @@ impl ProjectPrompt {
                     sequence_id: self.sequence,
                     name,
                     settings: current.settings.clone(),
+                    scene_lights: None,
+                    scene_camera: None,
                 },
             )),
             Edit::Delete if state.can_delete_sequence(self.sequence) => {

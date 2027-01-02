@@ -120,8 +120,18 @@ The heap budget excludes stack, allocator overhead and OS allocations.
 For module admission and execution the [launcher](../../crates/mondrian-extension-runtime/src/launch.rs)
 restricts inheritance to the protocol pipes and null stderr. It clears the environment
 and fails closed if the platform cannot restrict inheritance. This bounds incoming
-handles. It does not govern other processes spawned concurrently by the editor. The host owns
-termination and reaping. Windows assigns a kill-on-close job at creation and
+handles. On Windows a handle list protects the receiving worker, but another
+concurrent child can still inherit the temporarily exposed pipe endpoints.
+The App injects a shared [launch guard](../../crates/mondrian-core/src/native_child_launch.rs)
+into the interpreter, native and web launchers. They own it exclusively from
+before exposing the handles until all local child endpoints close, including
+failed startup. Ordinary editor child creation takes shared access. An unrelated
+plugin scan therefore cannot hold a writer open after the worker exits.
+Keep new launch sites in this protocol. Third-party launchers outside this
+protocol are not covered. Profile preparation, readiness, I/O and child waits
+remain outside the guard.
+
+The host owns termination and reaping. Windows assigns a kill-on-close job at creation and
 retains verified process handles to wait for discovered descendants before
 runtime lease release. A durable retirement marker withdraws artifact admission before reclamation; temporarily locked files remain retired until recovery. Unix isolates the process group and stops remaining
 members before reaping the leader so its ID cannot be recycled during cleanup.
@@ -348,7 +358,14 @@ resources. Copy and expansion happen outside the inventory lock after reservatio
 launch rechecks the exact publication. Each instance
 has a unique directory and owns a file lock through retirement. Startup and
 explicit reclamation skip live locks and unknown files; on Windows they
-also reclaim orphaned AppContainer profiles. The
+also reclaim orphaned AppContainer profiles. A new Windows owner lock
+records that the instance has never launched. Before calling the platform
+launcher the host clears and flushes that marker under the exclusive lock.
+Only an exact, intact pre-launch marker permits image-only retirement.
+Legacy, interrupted and unrecognized owner records require full profile
+recovery, including when an earlier cleanup already removed the image.
+Both paths check executable mappings and delete sharing before releasing
+the owner. The
 [platform launchers](../../crates/mondrian-extension-runtime/src/native_launch.rs)
 apply confinement before execution. Windows replaces the fresh private
 AppContainer profile's default write grants with protected read/execute ACLs,

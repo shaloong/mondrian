@@ -525,8 +525,10 @@ impl SupervisedAudioWorker {
             EncodedPrepare::new(&prepare, &spec.preparation_payload)
                 .map_err(|error| classify_io("startup handshake", error))?
         };
-        let mut process =
-            ProcessOwner::new(command.spawn().map_err(|error| worker_failed("startup", error))?);
+        let mut process = ProcessOwner::new(
+            mondrian_core::native_child_launch::ordinary(|| command.spawn())
+                .map_err(|error| worker_failed("startup", error))?,
+        );
         if let Some(registrar) = native_child_settlement {
             // Original final Drop reports every later error using the same owner.
             // Evidence failure never replaces actual startup semantics.

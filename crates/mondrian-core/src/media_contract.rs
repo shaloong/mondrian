@@ -1498,6 +1498,39 @@ impl ChannelLayout {
     }
 }
 
+/// Bounded, single-line source evidence suitable for production slates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ProductionLabel(String);
+
+impl ProductionLabel {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ProductionLabel {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() > 1024 || value.trim().is_empty() || value.chars().any(char::is_control) {
+            return Err("production label requires 1–1024 bytes of single-line text");
+        }
+        Ok(Self(value.trim().to_owned()))
+    }
+}
+
+/// Metadata owned by one physical picture stream, independent of its frame clock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoProductionMetadata {
+    pub reel: Option<ProductionLabel>,
+    pub scene: Option<ProductionLabel>,
+    pub shot: Option<ProductionLabel>,
+    pub take: Option<ProductionLabel>,
+    pub camera: Option<ProductionLabel>,
+    pub keywords: Option<ProductionLabel>,
+}
+
 /// Persistable video-stream probe facts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoStreamInfo {
@@ -1529,6 +1562,11 @@ pub struct VideoStreamInfo {
     /// Whether the frame rate came from positive decoder evidence.
     #[serde(default)]
     pub frame_rate_proven: bool,
+    /// Proven SMPTE label at source time zero for this video stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_timecode: Option<crate::SmpteTimecodeReference>,
+    /// Camera and slate labels preserved by the demuxer.
+    pub production: VideoProductionMetadata,
     /// Encoded pixel format or a non-authoritative storage fallback.
     ///
     /// This field is executable evidence only through
@@ -1655,6 +1693,64 @@ pub struct AudioStreamInfo {
     pub bit_depth: u16,
     /// Average encoded bitrate in bits per second.
     pub avg_bitrate: u64,
+    /// Exact recording-clock evidence for this physical audio stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_timecode: Option<AudioSourceTimecode>,
+}
+
+/// Audio recording origin and optional declared SMPTE grid.
+///
+/// The origin remains a time, since quantizing the BWF sample count to a
+/// frame would discard its phase relative to the timecode grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AudioSourceTimecode {
+    origin: crate::TimelineTime,
+    grid: Option<crate::SmpteTimecodeReference>,
+}
+
+impl AudioSourceTimecode {
+    /// Build recording evidence from a sample count and its native sample rate.
+    pub fn from_sample_count(
+        samples_since_midnight: u64,
+        sample_rate: u32,
+        clock: Option<(Rational, crate::SmpteCountingMode)>,
+    ) -> Option<Self> {
+        let origin = crate::TimelineTime::new(
+            i64::try_from(samples_since_midnight).ok()?,
+            i64::from(sample_rate),
+        )
+        .ok()?;
+        let grid =
+            clock.and_then(|(rate, mode)| crate::SmpteTimecodeReference::new(rate, mode, 0).ok());
+        Some(Self { origin, grid })
+    }
+
+    /// Exact offset of the physical stream's first sample from midnight.
+    pub const fn origin(self) -> crate::TimelineTime {
+        self.origin
+    }
+
+    /// Validated native frame grid, with no frame offset.
+    pub fn grid(self) -> Option<crate::SmpteTimecodeReference> {
+        self.grid.filter(|grid| grid.start_frame() == 0 && grid.validate().is_ok())
+    }
+
+    /// Resolve the recording time after applying the exact source offset.
+    /// Reverse playback retains strict-predecessor ownership at frame edges.
+    pub fn frame_at(
+        self,
+        source: crate::SourceSampleTarget,
+        rate: Rational,
+    ) -> std::result::Result<crate::FramePosition, crate::TimelineTimeError> {
+        let time = self.origin.checked_add(source.time())?;
+        let target = match source.boundary() {
+            crate::SourceSamplingBoundary::Covering => crate::SourceSampleTarget::covering(time),
+            crate::SourceSamplingBoundary::StrictPredecessor => {
+                crate::SourceSampleTarget::strict_predecessor(time)
+            }
+        };
+        target.to_frame_position(rate)
+    }
 }
 
 /// One explicitly selected physical audio stream and its source revision.
@@ -1788,6 +1884,8 @@ mod tests {
             picture: PictureStreamMetadata::default(),
             frame_rate: Rational::new(25, 1),
             frame_rate_proven: true,
+            source_timecode: None,
+            production: Default::default(),
             pixel_format: PixelFormat::P010,
             pixel_format_proven,
             color_range: DecodedVideoRange::Limited,

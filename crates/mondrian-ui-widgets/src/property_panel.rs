@@ -151,6 +151,9 @@ pub struct PropertyRow {
     key: Option<String>,
     label: Label,
     control: Box<dyn Widget>,
+    full_width: bool,
+    tooltip: Option<String>,
+    tooltip_visible: bool,
     height: PropertyRowHeight,
     bounds: Rect,
     control_bounds: Rect,
@@ -170,6 +173,9 @@ impl PropertyRow {
                 .with_font_size(visual.row_label_font_size)
                 .with_padding(0.0, 0.0),
             control,
+            full_width: false,
+            tooltip: None,
+            tooltip_visible: false,
             height: PropertyRowHeight::Default,
             bounds: Rect::ZERO,
             control_bounds: Rect::ZERO,
@@ -177,6 +183,14 @@ impl PropertyRow {
             label_indent: 0.0,
             label_width: None,
         }
+    }
+
+    /// Full-width rows skip the label lane while preserving standard row
+    /// spacing, clipping, tooltip, and content-height behavior.
+    pub fn full_width(control: Box<dyn Widget>) -> Self {
+        let mut row = Self::new("", control);
+        row.full_width = true;
+        row
     }
 
     /// Indent a nested row label while keeping the control column aligned.
@@ -198,7 +212,11 @@ impl PropertyRow {
         bounds: Rect,
         min_control: f32,
     ) -> (FormLayout, f32) {
-        let width = self.label_width.unwrap_or(base.label_width);
+        let width = if self.full_width {
+            0.0
+        } else {
+            self.label_width.unwrap_or(base.label_width)
+        };
         let stack = min_control > 0.0
             && width > 0.0
             && !self.label().is_empty()
@@ -233,6 +251,17 @@ impl PropertyRow {
     pub fn with_height(mut self, height: f32) -> Self {
         self.height = PropertyRowHeight::Fixed(height.max(1.0));
         self
+    }
+
+    /// Show an optional hover explanation for this whole property row.
+    pub fn with_tooltip(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    /// Optional hover explanation attached to this row.
+    pub fn tooltip(&self) -> Option<&str> {
+        self.tooltip.as_deref()
     }
 
     /// Reserve at least `minimum` points and stretch to the panel's bottom edge.
@@ -285,7 +314,14 @@ impl PropertyRow {
             PropertyRowHeight::Remaining(minimum) => remaining.max(minimum),
             PropertyRowHeight::Content => f32::MAX,
         };
-        let mut constraint = form.control_constraint(bounds, limit);
+        let mut constraint = if self.full_width {
+            LayoutConstraint {
+                min: Size::ZERO,
+                max: Size::new(bounds.width, limit),
+            }
+        } else {
+            form.control_constraint(bounds, limit)
+        };
         constraint.max.width = constraint.max.width.min(self.control.max_layout_width());
         let measured = self.control.measure(constraint);
         let height = match self.height {
@@ -578,6 +614,35 @@ impl PropertyPanel {
         }
         None
     }
+
+    fn update_row_tooltips(&mut self, position: Point, ctx: &mut EventContext) {
+        let mut hide_stale = false;
+        let mut show = None;
+        for section in self.sections.iter_mut().rev() {
+            for row in section.rows.iter_mut().rev() {
+                if row.bounds.contains(position) {
+                    if let Some(tooltip) = row.tooltip.clone() {
+                        show = Some((
+                            tooltip,
+                            Point::new(row.bounds.x, row.bounds.y + row.bounds.height),
+                        ));
+                        row.tooltip_visible = true;
+                    }
+                } else if row.tooltip_visible {
+                    hide_stale = true;
+                    row.tooltip_visible = false;
+                }
+            }
+        }
+        // Hide first: a previously visible row can be visited after the new
+        // hovered row in reverse paint order, and must not clear its tooltip.
+        if hide_stale {
+            ctx.tooltip.hide();
+        }
+        if let Some((tooltip, position)) = show {
+            ctx.tooltip.show(tooltip, position);
+        }
+    }
 }
 
 impl PropertyPanel {
@@ -690,6 +755,9 @@ impl PropertyPanel {
                 row.bounds = Rect::new(content.x, y, content.width, row_h + top);
                 rects.control.width = rects.control.width.min(row.control.max_layout_width());
                 row.control_bounds = rects.control;
+                if row.full_width {
+                    row.control_bounds = row.bounds;
+                }
                 let indent = row.label_indent.min(rects.label.width);
                 let label_bounds = Rect::new(
                     rects.label.x + indent,
@@ -699,6 +767,10 @@ impl PropertyPanel {
                 );
                 row.label_position = label_bounds.min();
                 row.label.layout(label_bounds);
+                if row.full_width {
+                    row.label_position = Point::ZERO;
+                    row.label.layout(Rect::ZERO);
+                }
                 if reuse {
                     row.control.layout_after_scroll(rects.control);
                 } else {
@@ -795,6 +867,9 @@ impl Widget for PropertyPanel {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if let UiEvent::MouseMove { position, .. } = event {
+            self.update_row_tooltips(*position, ctx);
+        }
         for section in self.sections.iter_mut().rev() {
             for row in section.rows.iter_mut().rev() {
                 if row.control.event(event, ctx) == EventResult::Handled {
@@ -809,6 +884,13 @@ impl Widget for PropertyPanel {
                 ctx.request_repaint();
                 return EventResult::Handled;
             }
+        }
+        EventResult::Ignored
+    }
+
+    fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if let UiEvent::MouseMove { position, .. } = event {
+            self.update_row_tooltips(*position, ctx);
         }
         EventResult::Ignored
     }
@@ -873,7 +955,9 @@ impl Widget for PropertyPanel {
                     continue;
                 }
                 ctx.push_clip(row.bounds);
-                row.label.paint(ctx);
+                if !row.full_width {
+                    row.label.paint(ctx);
+                }
                 ctx.push_clip(row.control_bounds);
                 row.control.paint(ctx);
                 ctx.pop_clip();
@@ -922,6 +1006,7 @@ mod tests {
     use crate::Slider;
     use mondrian_core::Color;
     use mondrian_editor_state::Action;
+    use mondrian_ui_core::tooltip::{TooltipManager, TooltipState};
     use mondrian_ui_core::widget::DrawCommandEncoder;
     use mondrian_ui_theme::ThemePreset;
     use std::cell::Cell;
@@ -989,6 +1074,48 @@ mod tests {
         fn measure(&self, constraint: LayoutConstraint) -> Size {
             self.seen.borrow_mut().push(constraint);
             constraint.constrain(Size::new(80.0, 24.0))
+        }
+
+        fn layout(&mut self, bounds: Rect) {
+            self.bounds = bounds;
+        }
+
+        fn event(&mut self, _event: &UiEvent, _ctx: &mut EventContext) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn paint(&self, _ctx: &mut PaintContext) {}
+
+        fn hit_test(&self, point: Point) -> bool {
+            self.bounds.contains(point)
+        }
+    }
+
+    struct WidthAwareProbeWidget {
+        id: WidgetId,
+        seen: Rc<RefCell<Vec<LayoutConstraint>>>,
+        bounds: Rect,
+    }
+
+    impl WidthAwareProbeWidget {
+        fn new(seen: Rc<RefCell<Vec<LayoutConstraint>>>) -> Self {
+            Self { id: WidgetId::new(), seen, bounds: Rect::ZERO }
+        }
+    }
+
+    impl Widget for WidthAwareProbeWidget {
+        fn id(&self) -> WidgetId {
+            self.id
+        }
+
+        fn measure(&self, constraint: LayoutConstraint) -> Size {
+            self.seen.borrow_mut().push(constraint);
+            let height = if constraint.max.width >= 220.0 {
+                48.0
+            } else {
+                24.0
+            };
+            constraint.constrain(Size::new(48.0, height))
         }
 
         fn layout(&mut self, bounds: Rect) {
@@ -1499,6 +1626,100 @@ mod tests {
     }
 
     #[test]
+    fn full_width_row_spans_content_and_skips_label_lane() {
+        let handled = Rc::new(Cell::new(false));
+        let mut panel = PropertyPanel::new("Inspector").with_section(
+            PropertySection::new("Matrix")
+                .with_row(PropertyRow::full_width(Box::new(ProbeWidget::new(
+                    Rc::clone(&handled),
+                ))))
+                .with_row(PropertyRow::new(
+                    "Next",
+                    Box::new(ProbeWidget::new(Rc::clone(&handled))),
+                )),
+        );
+        panel.layout(Rect::new(10.0, 20.0, 300.0, 200.0));
+        let content = panel.content_rect();
+        let rows = &panel.sections[0].rows;
+        let full = &rows[0];
+        let next = &rows[1];
+
+        assert_eq!(full.control_bounds.x, content.x);
+        assert_eq!(full.control_bounds.width, content.width);
+        assert_eq!(full.bounds, full.control_bounds);
+        assert_eq!(full.label(), "");
+        assert_eq!(full.label_position, Point::ZERO);
+        assert!(
+            next.bounds.y >= full.bounds.y + full.bounds.height,
+            "following labeled row must start below the full-width row"
+        );
+        assert_eq!(
+            next.control_bounds.x,
+            content.x + panel.options.label_width + panel.options.control_gap
+        );
+        assert_eq!(panel.child_count(), 2);
+
+        let mut encoder = RecordingEncoder::default();
+        let theme = ThemePreset::Dark.build();
+        let mut ctx = PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: Rect::new(0.0, 0.0, 320.0, 220.0),
+        };
+        panel.paint(&mut ctx);
+        assert_eq!(
+            encoder.clips.iter().filter(|clip| **clip == full.bounds).count(),
+            2
+        );
+        assert!(!encoder.texts.iter().any(String::is_empty));
+        assert!(encoder.texts.contains(&"Next".to_string()));
+        assert_eq!(encoder.clip_pops, encoder.clips.len());
+    }
+
+    #[test]
+    fn full_width_content_row_measures_full_width_and_keeps_following_row_below() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut panel = PropertyPanel::new("Inspector").with_section(
+            PropertySection::new("Matrix")
+                .with_row(
+                    PropertyRow::full_width(Box::new(WidthAwareProbeWidget::new(Rc::clone(&seen))))
+                        .with_content_height(),
+                )
+                .with_row(PropertyRow::new(
+                    "Next",
+                    Box::new(ProbeWidget::new(Rc::new(Cell::new(false)))),
+                )),
+        );
+        let measured =
+            panel.measure(LayoutConstraint { min: Size::ZERO, max: Size::new(300.0, f32::MAX) });
+        panel.layout(Rect::new(0.0, 0.0, 300.0, measured.height));
+        let content_width = 300.0 - panel.options.margin * 2.0;
+        let expected = LayoutConstraint {
+            min: Size::ZERO,
+            max: Size::new(content_width, f32::MAX),
+        };
+        let recorded = seen.borrow();
+        assert!(!recorded.is_empty());
+        assert!(
+            recorded.iter().all(|constraint| *constraint == expected),
+            "full-width content measurement must use the content width, not the label lane: {recorded:?}"
+        );
+        let rows = &panel.sections[0].rows;
+        assert_eq!(
+            rows[0].bounds.height, 48.0,
+            "content height must follow the full-width measurement"
+        );
+        assert_eq!(rows[0].control_bounds, rows[0].bounds);
+        assert!(rows[1].bounds.y >= rows[0].bounds.y + rows[0].bounds.height);
+        assert!(
+            rows[1].bounds.y + rows[1].bounds.height + panel.options.margin
+                <= measured.height + 0.01,
+            "following row must remain inside the measured panel"
+        );
+    }
+
+    #[test]
     fn property_panel_routes_events_to_rows() {
         let handled = Rc::new(Cell::new(false));
         let mut panel =
@@ -1802,5 +2023,97 @@ mod tests {
             theme.colors.primary,
             visual.section_selected_alpha
         )));
+    }
+
+    #[derive(Default)]
+    struct RecordingTooltip {
+        state: Option<TooltipState>,
+        hides: usize,
+    }
+
+    impl TooltipManager for RecordingTooltip {
+        fn show(&mut self, text: String, position: Point) {
+            self.state = Some(TooltipState { text, position, visible: true });
+        }
+
+        fn hide(&mut self) {
+            self.state = None;
+            self.hides += 1;
+        }
+
+        fn current(&self) -> Option<&TooltipState> {
+            self.state.as_ref()
+        }
+
+        fn update(&mut self, _delta_ms: u64) {}
+    }
+
+    #[test]
+    fn property_row_tooltips_follow_child_moves_and_hide_on_exit() {
+        let handled = Rc::new(Cell::new(false));
+        let mut panel = PropertyPanel::new("Inspector").with_section(
+            PropertySection::new("Exposure")
+                .with_row(
+                    PropertyRow::new("Bypass", Box::new(ProbeWidget::new(Rc::clone(&handled))))
+                        .with_tooltip("Bypass Linear Light"),
+                )
+                .with_row(
+                    PropertyRow::new("Offset", Box::new(ProbeWidget::new(Rc::clone(&handled))))
+                        .with_tooltip("Offset applies after exposure"),
+                ),
+        );
+        panel.layout(Rect::new(0.0, 0.0, 320.0, 220.0));
+        let bounds: Vec<Rect> = panel.sections[0].rows.iter().map(|row| row.bounds).collect();
+        let center = |rect: Rect| Point::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+        let first = center(bounds[0]);
+        let second = center(bounds[1]);
+        assert!(bounds[0].contains(first) && bounds[1].contains(second));
+
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let dispatch = |_: Action| {};
+        let mut tooltip = RecordingTooltip::default();
+        let move_to = |position| UiEvent::MouseMove { position, modifiers: Modifiers::none() };
+
+        {
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            assert_eq!(
+                panel.before_child_event(&move_to(first), &mut ctx),
+                EventResult::Ignored
+            );
+        }
+        assert_eq!(
+            tooltip.current().map(|state| state.text.as_str()),
+            Some("Bypass Linear Light")
+        );
+        assert_eq!(tooltip.hides, 0);
+
+        // Only before_child_event visits the panel when the deepest target is a
+        // row control that handles MouseMove. Switching rows replaces, rather
+        // than hides, the previous row's tooltip.
+        {
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            assert_eq!(
+                panel.before_child_event(&move_to(second), &mut ctx),
+                EventResult::Ignored
+            );
+        }
+        assert_eq!(
+            tooltip.current().map(|state| state.text.as_str()),
+            Some("Offset applies after exposure")
+        );
+        assert_eq!(tooltip.hides, 1);
+
+        // The router forwards this same outside position to the old row's
+        // ancestors when the pointer leaves for a non-descendant widget.
+        {
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            assert_eq!(
+                panel.before_child_event(&move_to(Point::new(900.0, 900.0)), &mut ctx),
+                EventResult::Ignored
+            );
+        }
+        assert!(tooltip.current().is_none());
+        assert_eq!(tooltip.hides, 2);
     }
 }

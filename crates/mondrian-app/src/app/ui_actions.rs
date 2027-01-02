@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use super::exporting::TimelineExportRequest;
+use super::product_action::VisualMaskSetParticipationPayload;
 pub use super::product_action::{
     AssetAudioComponentRebindPayload, AssetCreateFolderPayload, AssetCreateGeneratedPayload,
     AssetImportFilesPayload, AssetLibraryMovePayload, AssetLibrarySelectionPayload,
@@ -559,6 +560,31 @@ pub enum NewProjectDraftUpdatePayload {
     PreviewCacheEnabled(bool),
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SceneLightDraftEdit {
+    Select(mondrian_core::SceneLightId),
+    Add {
+        name: String,
+        source: mondrian_core::SceneLightSource,
+    },
+    Remove(mondrian_core::SceneLightId),
+    Name(mondrian_core::SceneLightId, String),
+    Enabled(mondrian_core::SceneLightId, bool),
+    Parameter(
+        mondrian_core::SceneLightId,
+        mondrian_timeline::scene_light::SceneLightParameter,
+        f64,
+    ),
+    Falloff(mondrian_core::SceneLightId, SceneLightFalloffMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SceneLightFalloffMode {
+    None,
+    Smooth,
+    InverseSquare,
+}
+
 /// One change to the shell-local project settings draft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectSettingsDraftUpdatePayload {
@@ -566,6 +592,17 @@ pub enum ProjectSettingsDraftUpdatePayload {
     ColorEngine(ColorEngine),
     /// Allow proxy media for this project.
     ProxyEnabled(bool),
+}
+
+/// Changes stay in the settings draft until the user applies the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SceneCameraDraftEdit {
+    Yaw(f64),
+    Pitch(f64),
+    Roll(f64),
+    HorizontalFov(f64),
+    ToggleKey,
+    Reset,
 }
 
 /// One mutation to the shell-local sequence-settings draft.
@@ -621,6 +658,9 @@ pub enum SequenceSettingsDraftUpdatePayload {
     PreviewResolutionScale(f32),
     /// Whether preview rendering cache is enabled.
     PreviewCacheEnabled(bool),
+    /// Edit one composition light in the uncommitted Sequence settings draft.
+    SceneLight(SceneLightDraftEdit),
+    SceneCamera(SceneCameraDraftEdit),
 }
 
 /// Section selected in the app UI sequence settings dialog.
@@ -632,6 +672,10 @@ pub enum SequenceSettingsTabPayload {
     Color,
     /// Preview render/cache settings.
     Preview,
+    /// Sequence-owned lights consumed by visual effects.
+    Lighting,
+    /// Sequence-owned active perspective camera.
+    Camera,
 }
 
 /// Build an action that selects a clip in the active timeline.
@@ -749,6 +793,26 @@ pub fn video_transition_toggle_current_key_action(
 /// Build an action that creates a generated Basic Title.
 pub fn timeline_create_basic_title_action() -> Action {
     ProductAction::Timeline(TimelineProductAction::CreateBasicTitle).into_external_action()
+}
+
+/// Request a clock-driven title at the timeline insertion point.
+pub fn timeline_create_timecode_title_action() -> Action {
+    ProductAction::Timeline(TimelineProductAction::CreateTimecodeTitle).into_external_action()
+}
+
+/// Request a formatted numeric title at the timeline insertion point.
+pub fn timeline_create_numbers_title_action() -> Action {
+    ProductAction::Timeline(TimelineProductAction::CreateNumbersTitle).into_external_action()
+}
+
+/// Request a title driven by the selected clip metadata field.
+pub fn timeline_create_clip_info_title_action() -> Action {
+    ProductAction::Timeline(TimelineProductAction::CreateClipInfoTitle).into_external_action()
+}
+
+/// Request a multi-line metadata burn-in at the timeline insertion point.
+pub fn timeline_create_metadata_burn_in_action() -> Action {
+    ProductAction::Timeline(TimelineProductAction::CreateMetadataBurnIn).into_external_action()
 }
 
 /// Build an action that changes one visual Transition range.
@@ -995,6 +1059,14 @@ pub fn visual_effect_toggle_current_key_action(
         .into_external_action()
 }
 
+/// Build an action that atomically resets the twelve Channel Mixer weights to identity.
+pub fn visual_effect_reset_channel_mixer_matrix_action(
+    payload: VisualEffectTargetPayload,
+) -> Action {
+    ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(payload))
+        .into_external_action()
+}
+
 /// Build an action that appends one Mask to a video Clip.
 pub fn visual_mask_add_to_clip_action(payload: VisualMaskAddToClipPayload) -> Action {
     ProductAction::VisualMask(VisualMaskProductAction::AddToClip(payload)).into_external_action()
@@ -1008,6 +1080,12 @@ pub fn visual_mask_select_action(payload: VisualMaskTargetPayload) -> Action {
 /// Build an action that changes one Mask's execution-enabled state.
 pub fn visual_mask_set_enabled_action(payload: VisualMaskSetEnabledPayload) -> Action {
     ProductAction::VisualMask(VisualMaskProductAction::SetEnabled(payload)).into_external_action()
+}
+
+/// Build an action that changes where one Mask participates in rendering.
+pub fn visual_mask_set_participation_action(payload: VisualMaskSetParticipationPayload) -> Action {
+    ProductAction::VisualMask(VisualMaskProductAction::SetParticipation(payload))
+        .into_external_action()
 }
 
 /// Build an action that changes one Mask's author-edit lock.

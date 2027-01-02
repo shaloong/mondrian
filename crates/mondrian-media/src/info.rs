@@ -26,9 +26,9 @@ pub use mondrian_core::{
 #[cfg(test)]
 use mondrian_core::{AudioChannelLayout, AudioChannelPosition};
 use mondrian_core::{
-    VideoContentLightMetadata, VideoHdrChromaticity, VideoHdrMetadataPayload, VideoHdrRational,
-    VideoIccProfileMetadata, VideoMasteringDisplayLuminance, VideoMasteringDisplayMetadata,
-    VideoMasteringDisplayPrimaries,
+    SmpteCountingMode, SmpteTimecodeReference, VideoContentLightMetadata, VideoHdrChromaticity,
+    VideoHdrMetadataPayload, VideoHdrRational, VideoIccProfileMetadata,
+    VideoMasteringDisplayLuminance, VideoMasteringDisplayMetadata, VideoMasteringDisplayPrimaries,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -715,6 +715,8 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
                         picture,
                         frame_rate,
                         frame_rate_proven,
+                        source_timecode: None,
+                        production: Default::default(),
                         pixel_format,
                         pixel_format_proven,
                         color_range,
@@ -758,6 +760,8 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
                     picture,
                     frame_rate,
                     frame_rate_proven,
+                    source_timecode: None,
+                    production: Default::default(),
                     pixel_format,
                     pixel_format_proven,
                     color_range: DecodedVideoRange::Unknown,
@@ -820,6 +824,7 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
                     channel_layout,
                     bit_depth,
                     avg_bitrate: 0,
+                    source_timecode: None,
                 });
             }
             _ => {}
@@ -871,6 +876,13 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
         }
     }
 
+    capture_video_source_metadata(&input, &mut video_streams);
+    if container == "wav"
+        && let [audio] = audio_streams.as_mut_slice()
+        && audio.sample_rate > 0
+    {
+        audio.source_timecode = crate::wave_timecode::read(path);
+    }
     let info = MediaProbeSnapshot {
         duration,
         file_size,
@@ -897,6 +909,73 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
     }
 
     Ok(info)
+}
+
+fn capture_video_source_metadata(
+    input: &ffmpeg::format::context::Input,
+    videos: &mut [VideoStreamInfo],
+) {
+    let container = input.metadata();
+    let single = videos.len() == 1;
+    for video in videos {
+        let Some(stream) = input.stream(video.index as usize) else {
+            continue;
+        };
+        let metadata = stream.metadata();
+        let field = |keys: &[&str]| {
+            let read =
+                |tags: &ffmpeg::DictionaryRef<'_>| production_label(metadata_entries(tags), keys);
+            // Only a genuinely absent stream tag can inherit the container.
+            // Conflicting or invalid local evidence must stay unresolved.
+            match read(&metadata) {
+                Ok(None) if single => read(&container).ok().flatten(),
+                local => local.ok().flatten(),
+            }
+        };
+        video.production = mondrian_core::VideoProductionMetadata {
+            reel: field(&["reel_name", "reel", "tape_name"]),
+            scene: field(&["scene", "scene_number"]),
+            shot: field(&["shot", "shot_number"]),
+            take: field(&["take", "take_number"]),
+            camera: field(&["camera_id", "camera_name"]),
+            keywords: field(&["keywords", "com.apple.quicktime.keywords"]),
+        };
+        if video.frame_rate_proven {
+            video.source_timecode = field(&["timecode", "time_code"])
+                .and_then(|label| parse_source_timecode(video.frame_rate, label.as_str()));
+        }
+    }
+}
+
+fn production_label<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+    keys: &[&str],
+) -> Result<Option<mondrian_core::ProductionLabel>, &'static str> {
+    let mut result = None;
+    for (key, value) in entries {
+        if !keys.iter().any(|candidate| key.eq_ignore_ascii_case(candidate)) {
+            continue;
+        }
+        if value.len() > 1024 {
+            return Err("oversized production metadata");
+        }
+        let label = mondrian_core::ProductionLabel::try_from(value.to_owned())?;
+        if result.as_ref().is_some_and(|previous| previous != &label) {
+            return Err("ambiguous production metadata");
+        }
+        result = Some(label);
+    }
+    Ok(result)
+}
+
+fn parse_source_timecode(rate: Rational, label: &str) -> Option<SmpteTimecodeReference> {
+    let label = label.trim();
+    let mode = if label.contains(';') {
+        SmpteCountingMode::DropFrame
+    } else {
+        SmpteCountingMode::NonDropFrame
+    };
+    SmpteTimecodeReference::parse_start(rate, mode, label).ok()
 }
 
 #[cfg(test)]
@@ -3479,6 +3558,162 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).expect("remove closed range fixtures");
+    }
+
+    #[test]
+    fn production_labels_reject_ambiguity_and_non_displayable_input() {
+        let keys = &["scene", "scene_number"];
+        assert!(
+            production_label([("scene", "B"), ("SCENE_NUMBER", "C")].into_iter(), keys).is_err()
+        );
+        let label = production_label(
+            [("SCENE", "  十二  "), ("scene_number", "十二")].into_iter(),
+            keys,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(label.as_str(), "十二");
+        for invalid in ["", "   ", "two\nlines", &"x".repeat(1025)] {
+            assert!(production_label([("scene", invalid)].into_iter(), keys).is_err());
+            assert!(
+                serde_json::from_value::<mondrian_core::ProductionLabel>(serde_json::json!(
+                    invalid
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn production_labels_belong_to_the_selected_picture_stream() {
+        let root = tempfile::tempdir().unwrap();
+        for dual in [false, true] {
+            let path = root.path().join(format!("labels-{dual}.mkv"));
+            let mut command = crate::ffmpeg_command().unwrap();
+            command.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=64x64:r=25",
+                "-map",
+                "0:v",
+            ]);
+            if dual {
+                command.args(["-map", "0:v", "-metadata:s:v:1", "scene=12B"]);
+            }
+            let output = command
+                .args([
+                    "-t",
+                    "0.2",
+                    "-c:v",
+                    "mpeg4",
+                    "-metadata",
+                    "scene=container",
+                    "-metadata",
+                    "reel_name=R7",
+                    "-metadata:s:v:0",
+                    "scene=12A",
+                    "-metadata:s:v:0",
+                    "take=03",
+                    "-metadata:s:v:0",
+                    "keywords=夜景",
+                ])
+                .arg(path.as_os_str())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let probe = probe_media_info(&path).unwrap();
+            assert_eq!(probe.video_streams.len(), if dual { 2 } else { 1 });
+            let first = &probe.video_streams[0].production;
+            assert_eq!(first.scene.as_ref().unwrap().as_str(), "12A");
+            assert_eq!(first.take.as_ref().unwrap().as_str(), "03");
+            assert_eq!(first.keywords.as_ref().unwrap().as_str(), "夜景");
+            assert_eq!(
+                first.reel.as_ref().map(|s| s.as_str()),
+                (!dual).then_some("R7")
+            );
+            if dual {
+                let second = &probe.video_streams[1].production;
+                assert_eq!(second.scene.as_ref().unwrap().as_str(), "12B");
+                assert_eq!(second.take, None);
+                assert_eq!(second.reel, None);
+            }
+        }
+    }
+
+    #[test]
+    fn probe_preserves_independent_source_timecodes_on_video_streams() {
+        let root = tempfile::tempdir().expect("timecode fixture directory");
+        let path = root.path().join("independent.mov");
+        let output = crate::ffmpeg_command()
+            .expect("admit timecode fixture command")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=25",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=24",
+                "-map",
+                "0:v",
+                "-map",
+                "1:v",
+                "-t",
+                "0.2",
+                "-c:v",
+                "mpeg4",
+                "-metadata:s:v:0",
+                "timecode=02:11:22:23",
+                "-metadata:s:v:1",
+                "timecode=03:22:11:12",
+            ])
+            .arg(&path)
+            .output()
+            .expect("create two-stream MOV");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let probe = probe_media_info(&path).expect("probe MOV");
+        assert_eq!(probe.video_streams.len(), 2);
+        for (index, rate, label) in [
+            (0, Rational::FPS_25, "02:11:22:23"),
+            (1, Rational::FPS_24, "03:22:11:12"),
+        ] {
+            let video = &probe.video_streams[index];
+            assert_eq!(video.index, index as u32);
+            assert_eq!(video.source_timecode, parse_source_timecode(rate, label));
+            let origin = video.source_timecode.expect("stream-owned timecode");
+            assert_eq!(origin.timecode_at_media_frame(0).unwrap().label(), label);
+        }
+    }
+
+    #[test]
+    fn source_timecode_rejects_invalid_or_unmatched_drop_frame_labels() {
+        let parsed = parse_source_timecode(Rational::FPS_2997, "01:00:59;29").unwrap();
+        assert_eq!(
+            parsed.timecode_at_media_frame(1).unwrap().label(),
+            "01:01:00;02"
+        );
+        assert_eq!(
+            parse_source_timecode(Rational::FPS_2997, "01:01:00;00"),
+            None
+        );
+        assert_eq!(parse_source_timecode(Rational::FPS_25, "01:00:00;00"), None);
+        assert_eq!(parse_source_timecode(Rational::FPS_25, "01:00:00:25"), None);
     }
 
     #[test]

@@ -15,7 +15,8 @@ use crate::{
     GpuColorFrameUploadPlan, GpuColorFrameUploader, GpuColorFrameWgpuResource,
     GpuColorFrameWgpuResourcePool, GpuColorFrameWgpuResourcePoolDiagnostics, GpuCompositeError,
     GpuCompositeLayer, GpuCompositeLayerSource, GpuCompositeRecord, GpuCompositeRequest,
-    GpuCompositingDiagnostics, GpuFrameCompositor, GpuSolidSourceRecord, LinearFloatSource,
+    GpuCompositeSpatialLayer, GpuCompositeSpatialRequest, GpuCompositingDiagnostics,
+    GpuFrameCompositor, GpuSolidSourceRecord, GpuSpatialAuxiliaryRaster, LinearFloatSource,
     OcioGpuShaderCache, OcioGpuShaderCacheDiagnostics, OcioGpuWgpuBackendObjectError,
     OcioGpuWgpuBackendObjectRuntime, OcioGpuWgpuBackendObjectRuntimeDiagnostics,
     OcioGpuWgpuBackendPrepError, OcioGpuWgpuBackendPrepRuntime,
@@ -35,6 +36,7 @@ use mondrian_core::{
     OcioColorSpaceIdentity, OutputTransformIntent, OutputTransformIntentResolutionError,
     WorkingColorSpace,
 };
+use mondrian_effects::CompiledEffectGpuPipeline;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -1132,6 +1134,13 @@ impl RenderGpuOutputBoundaryRuntime {
     /// The returned GPU working frame can be passed directly to
     /// [`Self::record_wgpu_output_boundary_gpu_frame_owned_backend`], avoiding
     /// the legacy CPU working-frame composite before preview output.
+    ///
+    /// `spatial_plans` is parallel to `request.layers`: entry `i` is the
+    /// admitted spatial chain the compositor must run on layer `i`'s own raster,
+    /// or `None` for a layer that composites exactly as before. An empty slice
+    /// means "no layer carries a chain", which is the plain [`Self::record_wgpu_working_composite`]
+    /// path.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_wgpu_working_composite(
         &mut self,
         compositor: &GpuFrameCompositor,
@@ -1139,17 +1148,118 @@ impl RenderGpuOutputBoundaryRuntime {
         queue: &wgpu::Queue,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         request: GpuCompositeRequest<'_>,
+        spatial_plans: &[Option<&CompiledEffectGpuPipeline>],
+    ) -> Result<GpuCompositeRecord, GpuCompositeError> {
+        self.record_wgpu_working_composite_with_auxiliary(
+            compositor,
+            device,
+            queue,
+            encoder,
+            request,
+            spatial_plans,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_wgpu_working_composite_with_auxiliary(
+        &mut self,
+        compositor: &GpuFrameCompositor,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        request: GpuCompositeRequest<'_>,
+        spatial_plans: &[Option<&CompiledEffectGpuPipeline>],
+        auxiliary: &[&[GpuSpatialAuxiliaryRaster<'_>]],
     ) -> Result<GpuCompositeRecord, GpuCompositeError> {
         let Self { frame_ids, frame_table, resource_pool, .. } = self;
-        compositor.record(
+        if !spatial_plans.iter().any(Option::is_some) && auxiliary.is_empty() {
+            return compositor.record(
+                device,
+                queue,
+                encoder,
+                frame_ids,
+                frame_table,
+                Some(resource_pool),
+                request,
+            );
+        }
+        let layers = request
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| GpuCompositeSpatialLayer {
+                layer: *layer,
+                spatial_plan: spatial_plans.get(index).copied().flatten(),
+            })
+            .collect::<Vec<_>>();
+        compositor.record_with_auxiliary_spatial_effect_chains(
             device,
             queue,
             encoder,
             frame_ids,
             frame_table,
             Some(resource_pool),
-            request,
+            GpuCompositeSpatialRequest {
+                width: request.width,
+                height: request.height,
+                working_color_space: request.working_color_space,
+                layers: &layers,
+            },
+            auxiliary,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_wgpu_spatial_effect_input(
+        &mut self,
+        compositor: &GpuFrameCompositor,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        input: &GpuColorFrameHandle,
+        pipeline: &CompiledEffectGpuPipeline,
+        frame_seed: i64,
+        auxiliary: &[GpuSpatialAuxiliaryRaster<'_>],
+    ) -> Result<GpuCompositeRecord, GpuCompositeError> {
+        compositor.record_spatial_effect_input(
+            device,
+            queue,
+            encoder,
+            &mut self.frame_ids,
+            &mut self.frame_table,
+            Some(&self.resource_pool),
+            input,
+            pipeline,
+            frame_seed,
+            auxiliary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_wgpu_point_effect_input(
+        &mut self,
+        compositor: &GpuFrameCompositor,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        input: &GpuColorFrameHandle,
+        plan: &mondrian_effects::CompiledEffectGpuPlan,
+        frame_seed: i64,
+    ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
+        compositor
+            .record_point_effect_pass(
+                device,
+                queue,
+                encoder,
+                &mut self.frame_ids,
+                &mut self.frame_table,
+                Some(&self.resource_pool),
+                input,
+                plan,
+                frame_seed,
+            )
+            .map(|record| record.output)
     }
 
     /// Materialize one unblended procedural solid into the shared working-frame table.
@@ -1443,6 +1553,10 @@ impl RenderGpuOutputBoundaryRuntime {
     /// adjustment's authored opacity/blend mode, and reused as the next base.
     /// External-domain media and solids must already be materialized as GPU
     /// working frames by the source scheduler.
+    ///
+    /// `spatial_plans` is parallel to `request.layers`; see
+    /// [`Self::record_wgpu_working_composite`]. Segments cut the layer slice, so
+    /// they cut the plan slice at exactly the same indices.
     #[allow(clippy::too_many_arguments)]
     pub fn record_wgpu_composite_graph(
         &mut self,
@@ -1451,6 +1565,33 @@ impl RenderGpuOutputBoundaryRuntime {
         queue: &wgpu::Queue,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         request: GpuCompositeRequest<'_>,
+        spatial_plans: &[Option<&CompiledEffectGpuPipeline>],
+        engine: ColorEngine,
+        gpu_options: RenderColorTransformGpuOptions,
+    ) -> Result<RenderGpuCompositeGraphRecord, RenderGpuCompositeGraphRecordError> {
+        self.record_wgpu_composite_graph_with_auxiliary(
+            compositor,
+            device,
+            queue,
+            encoder,
+            request,
+            spatial_plans,
+            &[],
+            engine,
+            gpu_options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_wgpu_composite_graph_with_auxiliary(
+        &mut self,
+        compositor: &GpuFrameCompositor,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        request: GpuCompositeRequest<'_>,
+        spatial_plans: &[Option<&CompiledEffectGpuPipeline>],
+        auxiliary: &[&[GpuSpatialAuxiliaryRaster<'_>]],
         engine: ColorEngine,
         gpu_options: RenderColorTransformGpuOptions,
     ) -> Result<RenderGpuCompositeGraphRecord, RenderGpuCompositeGraphRecordError> {
@@ -1484,6 +1625,8 @@ impl RenderGpuOutputBoundaryRuntime {
                 request.working_color_space,
                 current.as_ref(),
                 &request.layers[segment_start..index],
+                spatial_plans.get(segment_start..index).unwrap_or(&[]),
+                auxiliary.get(segment_start..index).unwrap_or(&[]),
             )?;
             compositing_diagnostics.accumulate(lower.diagnostics);
             let base = lower.output;
@@ -1542,6 +1685,8 @@ impl RenderGpuOutputBoundaryRuntime {
             request.working_color_space,
             current.as_ref(),
             &request.layers[segment_start..],
+            spatial_plans.get(segment_start..).unwrap_or(&[]),
+            auxiliary.get(segment_start..).unwrap_or(&[]),
         )?;
         compositing_diagnostics.accumulate(final_segment.diagnostics);
         Ok(RenderGpuCompositeGraphRecord {
@@ -1564,9 +1709,14 @@ impl RenderGpuOutputBoundaryRuntime {
         working_color_space: WorkingColorSpace,
         base: Option<&GpuColorFrameHandle>,
         layers: &[GpuCompositeLayer<'_>],
+        spatial_plans: &[Option<&CompiledEffectGpuPipeline>],
+        auxiliary: &[&[GpuSpatialAuxiliaryRaster<'_>]],
     ) -> Result<GpuCompositeRecord, RenderGpuCompositeGraphRecordError> {
         let mut scheduled =
             Vec::with_capacity(layers.len().saturating_add(usize::from(base.is_some())));
+        let mut scheduled_spatial =
+            Vec::with_capacity(spatial_plans.len().saturating_add(usize::from(base.is_some())));
+        let mut scheduled_auxiliary = Vec::new();
         if let Some(base) = base {
             scheduled.push(GpuCompositeLayer {
                 source: GpuCompositeLayerSource::GpuFrame(base),
@@ -1578,9 +1728,17 @@ impl RenderGpuOutputBoundaryRuntime {
                 effect_plan: None,
                 frame_seed: 0,
             });
+            // The accumulator base is a plain working frame, never an effect
+            // layer, so it can never carry a chain.
+            scheduled_spatial.push(None);
+            if !auxiliary.is_empty() {
+                scheduled_auxiliary.push(&[][..]);
+            }
         }
         scheduled.extend_from_slice(layers);
-        self.record_wgpu_working_composite(
+        scheduled_spatial.extend_from_slice(spatial_plans);
+        scheduled_auxiliary.extend_from_slice(auxiliary);
+        self.record_wgpu_working_composite_with_auxiliary(
             compositor,
             device,
             queue,
@@ -1591,6 +1749,8 @@ impl RenderGpuOutputBoundaryRuntime {
                 working_color_space,
                 layers: &scheduled,
             },
+            &scheduled_spatial,
+            &scheduled_auxiliary,
         )
         .map_err(RenderGpuCompositeGraphRecordError::Composite)
     }
@@ -7204,6 +7364,7 @@ mod tests {
                         working_color_space: WorkingColorSpace::LinearRec709,
                         layers: &layers,
                     },
+                    &[],
                 )
                 .expect("GPU input output should feed GPU compositor");
             context.queue.submit(std::iter::once(encoder.finish()));
@@ -7273,6 +7434,7 @@ mod tests {
                         working_color_space: WorkingColorSpace::LinearRec709,
                         layers: std::slice::from_ref(&layer),
                     },
+                    &[],
                 )
                 .expect("GPU solid composite should record");
             assert_eq!(
@@ -7305,6 +7467,7 @@ mod tests {
                     working_color_space: WorkingColorSpace::LinearRec709,
                     layers: std::slice::from_ref(&fallback_layer),
                 },
+                &[],
             )
             .expect("non-Normal composite should retain the ping-pong fallback");
         assert_eq!(
@@ -9562,6 +9725,238 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gpu_named_color_space_matches_cpu_with_pinned_lut() {
+        use crate::RenderNamedColorTransform;
+        use mondrian_core::{
+            OcioConfigSource, OcioCpuProcessorSession, OcioNamedColorSpaceTransform,
+        };
+
+        let Ok(context) = GpuContext::new().await else {
+            eprintln!("skipping named OCIO GPU parity: no GPU adapter available");
+            return;
+        };
+        if !context.device.features().contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            eprintln!("skipping named OCIO GPU parity: float32 filtering unavailable");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("OCIO fixture directory");
+        let path = directory.path().join("config.ocio");
+        std::fs::write(
+            &path,
+            r#"ocio_profile_version: 2.1
+search_path: .
+strictparsing: true
+roles:
+  default: Linear Rec.2020
+  scene_linear: Linear Rec.2020
+displays:
+  Test Display:
+    - !<View> {name: Test View, colorspace: Authored LUT}
+colorspaces:
+  - !<ColorSpace>
+    name: Linear Rec.2020
+    isdata: false
+  - !<ColorSpace>
+    name: Authored LUT
+    isdata: false
+    from_scene_reference: !<FileTransform> {src: test.cube, interpolation: tetrahedral}
+"#,
+        )
+        .expect("write OCIO config");
+        std::fs::write(
+            directory.path().join("test.cube"),
+            "LUT_3D_SIZE 2\n0 0 0\n0.5 0 0\n0 0.75 0\n0.5 0.75 0\n0 0 1\n0.5 0 1\n0 0.75 1\n0.5 0.75 1\n",
+        ).expect("write named LUT resource");
+        let engine = ColorEngine::custom_ocio(
+            OcioConfigSource::Path { path },
+            WorkingColorSpace::LinearRec2020,
+            ColorSpace::Rec709,
+            "Test Display",
+            "Test View",
+        )
+        .expect("pin named LUT configuration");
+        let working_space = WorkingColorSpace::LinearRec2020;
+        let mut routes = OcioNamedColorSpaceTransform::prepare_batch(
+            &engine,
+            &[
+                ("Linear Rec.2020", "Authored LUT"),
+                ("Authored LUT", "Linear Rec.2020"),
+            ],
+        )
+        .expect("prepare outward and return transforms in one snapshot")
+        .into_iter();
+        let transform = RenderNamedColorTransform::new(routes.next().unwrap(), working_space);
+        let return_transform =
+            RenderNamedColorTransform::new(routes.next().unwrap(), working_space);
+        let descriptor = ColorFrameDescriptor {
+            width: 4,
+            height: 1,
+            color_space: working_space.into(),
+            domain: ColorFrameDomain::Working,
+            encoding: ColorFrameEncoding::LinearFloat,
+            residency: ColorFrameResidency::Gpu,
+            alpha: crate::ColorFrameAlpha::StraightCoverage,
+        };
+        let mut shader_cache = OcioGpuShaderCache::default();
+        let mut planner = RenderColorTransformGpuPlanner::new(
+            &mut shader_cache,
+            RenderColorTransformGpuOptions::default(),
+        );
+        assert!(planner.plan_named_transform(descriptor, &return_transform).is_err());
+        let plan = planner
+            .plan_named_transform(descriptor, &transform)
+            .expect("plan named GPU stage");
+        assert!(plan.can_execute_in_place_on_gpu());
+        let intermediate = plan.diagnostics.output;
+        assert_eq!(intermediate.domain, ColorFrameDomain::Effect);
+        assert_eq!(intermediate.encoding, ColorFrameEncoding::OcioFloat);
+        assert!(GpuColorFrameHandle::new(
+            GpuColorFrameId::from_raw(2),
+            intermediate,
+            GpuColorFrameTextureFormat::Rgba8Unorm,
+            "invalid-named-color-space-destination",
+        )
+        .is_err());
+        let return_plan = planner
+            .plan_named_transform(intermediate, &return_transform)
+            .expect("named return stage");
+        assert_eq!(return_plan.diagnostics.output, descriptor);
+        let shader = Arc::clone(&plan.wgpu.shader_plan);
+        assert!(Arc::ptr_eq(
+            &shader,
+            &shader_cache.get_or_extract(plan.request.clone()).expect("reuse named shader")
+        ));
+        assert_eq!(shader.texture_3d_count, 1);
+        let format = OcioGpuWgpuColorTargetFormat::Rgba32Float;
+        let pipeline = OcioGpuWgpuBackendPrepRuntime::default()
+            .prepare_static_pipeline(&shader, format)
+            .expect("lower named Float32 shader");
+        let objects = OcioGpuWgpuBackendObjectRuntime::default()
+            .prepare_backend_objects(&context.device, &context.queue, &shader, &pipeline)
+            .expect("prepare named Float32 GPU objects");
+
+        let samples: [[f32; 4]; 4] = [
+            [0.25, 0.5, 0.875, 1.0],
+            [0.76, 0.33, 0.01, 0.25],
+            [1.0, 0.0, 0.5, 0.0],
+            [0.0, 1.0, 1.0, 0.75],
+        ];
+        let mut expected = samples;
+        let mut cpu = OcioCpuProcessorSession::default();
+        let cpu_input = descriptor.with_residency(ColorFrameResidency::Cpu);
+        let cpu_dst = transform
+            .execute_cpu(&mut cpu, cpu_input, &mut expected)
+            .expect("CPU named LUT reference");
+        assert_eq!(
+            cpu_dst,
+            intermediate.with_residency(ColorFrameResidency::Cpu)
+        );
+        assert!((expected[0][0] - 0.125).abs() <= 1e-6);
+        let mut roundtrip = expected;
+        assert_eq!(
+            return_transform
+                .execute_cpu(&mut cpu, cpu_dst, &mut roundtrip)
+                .expect("CPU named return to working"),
+            cpu_input
+        );
+        let input = GpuColorFrameHandle::new(
+            GpuColorFrameId::from_raw(1),
+            descriptor,
+            GpuColorFrameTextureFormat::Rgba32Float,
+            "named-color-space-source",
+        )
+        .expect("input frame");
+        let input = GpuColorFrameUploader::allocate(
+            &context.device,
+            &GpuColorFrameAllocationPlan::for_handle(input.clone()),
+        );
+        let size = wgpu::Extent3d { width: 4, height: 1, depth_or_array_layers: 1 };
+        context.queue.write_texture(
+            input.resource().texture.as_image_copy(),
+            bytemuck::cast_slice(&samples),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: Some(1),
+            },
+            size,
+        );
+        let destination = GpuColorFrameHandle::new(
+            GpuColorFrameId::from_raw(2),
+            intermediate,
+            GpuColorFrameTextureFormat::Rgba32Float,
+            "named-color-space-destination",
+        )
+        .expect("named intermediate frame");
+        let output = GpuColorFrameUploader::allocate(
+            &context.device,
+            &GpuColorFrameAllocationPlan::for_handle(destination.clone()),
+        );
+        let schedule = RenderGpuColorPassSchedule::new(
+            input.handle().clone(),
+            destination.clone(),
+            plan,
+            objects.pass_node,
+        )
+        .expect("schedule checked named pass");
+        let mut resources = GpuColorFrameResourceTable::new();
+        resources.insert(input).expect("bind typed source texture");
+        resources.insert(output).expect("bind typed destination texture");
+        let readback = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("named-color-space-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        schedule
+            .record_wgpu_from_resources(
+                &context.device,
+                &mut encoder,
+                &objects.render_pipeline,
+                &objects.ocio_bind_group,
+                &objects.wrapper_input_layout,
+                &resources,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            )
+            .expect("record named GPU pass");
+        encoder.copy_texture_to_buffer(
+            resources
+                .get(&destination)
+                .expect("rendered intermediate")
+                .resource()
+                .texture
+                .as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            size,
+        );
+        context.queue.submit(std::iter::once(encoder.finish()));
+        let mapped = map_readback_buffer(&context.device, &readback);
+        let actual = bytemuck::cast_slice::<u8, [f32; 4]>(&mapped[..64]);
+        assert!(actual.as_flattened().iter().all(|component| component.is_finite()));
+        let max_delta = expected
+            .as_flattened()
+            .iter()
+            .zip(actual.as_flattened())
+            .map(|(expected, actual)| (expected - actual).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!("named OCIO Float32 CPU/GPU max absolute difference: {max_delta:.9e}");
+        assert!(max_delta <= 1.0e-4, "{actual:?} vs {expected:?}");
+        for (actual, original) in actual.iter().zip(samples) {
+            assert_eq!(actual[3].to_bits(), original[3].to_bits());
+        }
+    }
+
+    #[tokio::test]
     async fn gpu_composite_graph_external_adjustment_matches_cpu_reference() {
         use mondrian_effects::{
             compile_reference_effect_graph_in_domain, lower_effect_graph_to_gpu_plan,
@@ -9702,6 +10097,7 @@ mod tests {
                     working_color_space: WorkingColorSpace::LinearRec709,
                     layers: &layers,
                 },
+                &[],
                 engine,
                 RenderColorTransformGpuOptions::default(),
             )
@@ -10453,6 +10849,7 @@ mod tests {
                     working_color_space: WorkingColorSpace::LinearRec709,
                     layers: &layers,
                 },
+                &[],
                 ColorEngine::mondrian_standard(),
                 RenderColorTransformGpuOptions::default(),
             )

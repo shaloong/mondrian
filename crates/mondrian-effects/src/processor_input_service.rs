@@ -836,14 +836,14 @@ impl<'a> EffectProcessorControl<'a> {
         &self,
         graph: &crate::CompiledEffectGraph,
         node: crate::EffectGraphNodeId,
-    ) -> Option<CompiledEffectStageBinding> {
+    ) -> Option<crate::graph::ProcessorInputStage> {
         self.input_service.as_ref()?;
-        graph.processor_input_stage(node).cloned()
+        graph.pin_processor_input_stage(node)
     }
 
     pub(crate) fn with_input_stage<T>(
         &mut self,
-        stage: Option<CompiledEffectStageBinding>,
+        stage: Option<crate::graph::ProcessorInputStage>,
         run: impl FnOnce(&mut Self) -> T,
     ) -> T {
         if self.input_service.is_none() && self.input_binding.is_none() {
@@ -914,7 +914,7 @@ impl<'a> EffectProcessorControl<'a> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match (binding, selection) {
                 (ProcessorInputBinding::Definition(stage), ProcessorInputSelection::Definition) => {
-                    service.prepare_input_plan(&stage, request, admit, self)
+                    service.prepare_input_plan(stage.binding(), request, admit, self)
                 }
                 (ProcessorInputBinding::Named(binding), ProcessorInputSelection::Named(slot)) => {
                     service.prepare_named_input_plan(&binding, slot, request, admit, self)

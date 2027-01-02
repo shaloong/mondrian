@@ -4,16 +4,19 @@
 //! sources into versioned bytes. Execution providers, scheduling state,
 //! Program Output, monitor transforms, and Viewer presentation are excluded.
 
-use mondrian_core::{ColorEngine, Resolution, WorkingColorSpace};
+use mondrian_core::timeline_data::{TimelineClipEndpointContext, TimelineClipExecutionRef};
+use mondrian_core::{ColorEngine, Resolution, VisualSourceReference, WorkingColorSpace};
 use mondrian_effects::{CompiledEffectGraph, EffectCachePolicy};
 use mondrian_media::{PreviewDecodeRepresentation, PreviewSourceColorContract};
 use mondrian_renderer::{
+    PreparedVisualInstanceStep, PreparedVisualNestedSample,
     ResolvedVisualNodeMaterializationIdentity, SourceFramePreparationIntent,
     TimelineSolidColorLayer,
 };
 use serde::Serialize;
 
 use super::preview_access_mode::{MediaPreviewKey, PreviewPictureSource};
+use super::preview_auxiliary::PreviewAuxiliaryEvidence;
 use super::preview_viewer_plan::{ResolvedPreviewElement, ResolvedPreviewTransitionInput};
 
 /// Canonical encoding failure. Supported semantic projections contain no maps
@@ -26,6 +29,10 @@ pub(crate) enum PreviewRenderCacheIdentityError {
     MissingMediaSource,
     #[error("registered Transition inputs are resolved inside the live invocation")]
     InvocationInputs,
+    #[error("Clean Plate requires a resolved window identity")]
+    UnresolvedCleanPlate,
+    #[error("Time displacement requires the resolved sparse inputs")]
+    UnresolvedTimeDisplacement,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -133,6 +140,126 @@ pub(crate) fn canonical_resolved_node_materialization(
     bytes.u64(elements.len() as u64);
     for element in elements {
         match element {
+            ResolvedPreviewElement::WithAuxiliary { element, inputs } => {
+                let projected = inputs.iter().any(|input| input.projection_context.is_some());
+                let visual = inputs
+                    .iter()
+                    .flat_map(|input| &input.sources)
+                    .any(|source| matches!(source.evidence, PreviewAuxiliaryEvidence::Visual(_)));
+                let scoped_notices = inputs
+                    .iter()
+                    .filter_map(|input| input.projection_context.as_ref())
+                    .any(|context| {
+                        context.notices.iter().any(|notice| {
+                            matches!(
+                                notice.fallback.reference(),
+                                VisualSourceReference::Clip { .. }
+                                    | VisualSourceReference::Sequence { .. }
+                            ) || notice.path.iter().any(|step| {
+                                matches!(step, PreparedVisualInstanceStep::Auxiliary(_))
+                            })
+                        })
+                    });
+                bytes.u8(match (visual, projected, scoped_notices) {
+                    (false, _, true) => 10,
+                    (true, _, true) => 11,
+                    (false, false, false) => 5,
+                    (false, true, false) => 7,
+                    (true, false, false) => 8,
+                    (true, true, false) => 9,
+                });
+                bytes.u64(inputs.len() as u64);
+                for input in inputs {
+                    if projected {
+                        bytes.u8(u8::from(input.projection_context.is_some()));
+                        if let Some(context) = &input.projection_context {
+                            bytes.u64(context.notices.len() as u64);
+                            for notice in &context.notices {
+                                bytes.json(&notice.sequence_id)?;
+                                bytes.json(&notice.time)?;
+                                canonical_auxiliary_placement(&mut bytes, notice.placement)?;
+                                if scoped_notices {
+                                    canonical_auxiliary_instance_path(&mut bytes, &notice.path)?;
+                                }
+                                bytes.u64(notice.stage_index as u64);
+                                bytes.json(&notice.location)?;
+                                bytes.json(&notice.fallback.effect_id())?;
+                                bytes.json(notice.fallback.parameter_id())?;
+                                bytes.json(&notice.fallback.reference())?;
+                                bytes.u8(match notice.fallback.cause() {
+                                    mondrian_effects::AuxiliaryPreviewFallbackCause::Unbound => 0,
+                                    mondrian_effects::AuxiliaryPreviewFallbackCause::Unavailable => 1,
+                                });
+                            }
+                            bytes.u64(context.unavailable_queries.len() as u64);
+                            for query in &context.unavailable_queries {
+                                bytes.json(&query.reference)?;
+                                bytes.json(&query.sequence_time)?;
+                                bytes.json(&query.target_resolution)?;
+                            }
+                        }
+                    }
+                    bytes.fixed(&input.graph.semantic_fingerprint());
+                    bytes.u32(input.primary_extent.width());
+                    bytes.u32(input.primary_extent.height());
+                    bytes.json(&input.primary_sampling)?;
+                    bytes.u64(input.sources.len() as u64);
+                    for source in &input.sources {
+                        bytes.u32(source.slot);
+                        let time = match &source.evidence {
+                            PreviewAuxiliaryEvidence::Asset(asset) => {
+                                if visual {
+                                    bytes.u8(0);
+                                }
+                                bytes.json(&asset.request.reference)?;
+                                bytes.json(&asset.request.sequence_time)?;
+                                bytes.json(&asset.request.target_resolution)?;
+                                bytes.fixed(&canonical_media_source_fingerprint(
+                                    &asset.plan.validated_key,
+                                )?);
+                                asset.plan.time
+                            }
+                            PreviewAuxiliaryEvidence::Visual(source) => {
+                                bytes.u8(1);
+                                match source.address {
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::Authored(reference) => bytes.json(&reference)?,
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::InputHistory(offset) => bytes.json(&("effect_input_history", offset))?,
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::GrainSample(picture) => encode_fixed_grain_picture(&mut bytes, picture)?,
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::TimeDisplacement => bytes.json("time_displacement")?,
+                mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => bytes.json("clean_plate_window")?,
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(kind) => encode_data_plane(&mut bytes, kind),
+                                }
+                                bytes.json(&source.sequence_id)?;
+                                bytes.u64(source.revision.get());
+                                bytes.u32(source.domain.0.width());
+                                bytes.u32(source.domain.0.height());
+                                bytes.json(&source.domain.1)?;
+                                bytes.json(&source.working_color_space)?;
+                                source.time
+                            }
+                        };
+                        bytes.json(&time.requested_time)?;
+                        bytes.json(&time.source_sample)?;
+                        bytes.u8(u8::from(time.out_of_range));
+                        if let Some(frame) = &source.frame {
+                            bytes.u8(1);
+                            bytes.fixed(
+                                &frame
+                                    .render_cache_source_fingerprint()
+                                    .ok_or(PreviewRenderCacheIdentityError::MissingMediaSource)?,
+                            );
+                            bytes.u32(frame.width());
+                            bytes.u32(frame.height());
+                        } else {
+                            bytes.u8(0);
+                        }
+                    }
+                }
+                bytes.fixed(
+                    &canonical_resolved_node_materialization(std::slice::from_ref(element))?
+                        .digest(),
+                );
+            }
             ResolvedPreviewElement::RegisteredTransition { .. } => {
                 return Err(PreviewRenderCacheIdentityError::InvocationInputs);
             }
@@ -183,6 +310,85 @@ pub(crate) fn canonical_resolved_node_materialization(
         }
     }
     Ok(ResolvedVisualNodeMaterializationIdentity::from_canonical_bytes(&bytes.finish()))
+}
+
+fn canonical_auxiliary_placement(
+    bytes: &mut CanonicalBytes,
+    placement: Option<TimelineClipExecutionRef>,
+) -> Result<(), PreviewRenderCacheIdentityError> {
+    let Some(placement) = placement else {
+        bytes.u8(0);
+        return Ok(());
+    };
+    bytes.u8(1);
+    bytes.json(&placement.sequence_id)?;
+    bytes.json(&placement.clip_id)?;
+    bytes.json(&placement.clip_time)?;
+    match placement.endpoint {
+        TimelineClipEndpointContext::Ordinary => bytes.u8(0),
+        TimelineClipEndpointContext::TransitionLeft { transition_id } => {
+            bytes.u8(1);
+            bytes.json(&transition_id)?;
+        }
+        TimelineClipEndpointContext::TransitionRight { transition_id } => {
+            bytes.u8(2);
+            bytes.json(&transition_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn canonical_auxiliary_instance_path(
+    bytes: &mut CanonicalBytes,
+    path: &[PreparedVisualInstanceStep],
+) -> Result<(), PreviewRenderCacheIdentityError> {
+    bytes.u64(path.len() as u64);
+    for step in path {
+        match step {
+            PreparedVisualInstanceStep::Nested(step) => {
+                bytes.u8(0);
+                canonical_auxiliary_placement(bytes, Some(step.placement))?;
+                match step.sample {
+                    PreparedVisualNestedSample::Current => bytes.u8(0),
+                    PreparedVisualNestedSample::Temporal(request) => {
+                        bytes.u8(1);
+                        bytes.json(&request.time())?;
+                        bytes.u32(request.frame_extent().width());
+                        bytes.u32(request.frame_extent().height());
+                        bytes.json(&request.sampling())?;
+                    }
+                    PreparedVisualNestedSample::ProcessorInput => bytes.u8(2),
+                }
+            }
+            PreparedVisualInstanceStep::Auxiliary(key) => {
+                bytes.u8(1);
+                canonical_auxiliary_placement(bytes, key.placement)?;
+                bytes.u64(key.stage_index as u64);
+                bytes.u32(key.slot);
+                match key.address {
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::Authored(reference) => {
+                        bytes.json(&reference)?;
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::InputHistory(offset) => {
+                        bytes.json(&("effect_input_history", offset))?;
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::GrainSample(picture) => {
+                        encode_fixed_grain_picture(bytes, picture)?;
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::DataPlane(kind) => {
+                        encode_data_plane(bytes, kind);
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::TimeDisplacement => {
+                        return Err(PreviewRenderCacheIdentityError::UnresolvedTimeDisplacement);
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => {
+                        return Err(PreviewRenderCacheIdentityError::UnresolvedCleanPlate);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn encode_transition(
@@ -259,6 +465,24 @@ fn encode_effect(
         bytes.i64(frame_seed);
     }
     Ok(())
+}
+
+fn encode_data_plane(bytes: &mut CanonicalBytes, kind: mondrian_effects::data_plane::PlaneKind) {
+    bytes.field(b"native-plane-v1");
+    for value in kind.identity_bytes() {
+        bytes.u8(value);
+    }
+}
+
+fn encode_fixed_grain_picture(
+    bytes: &mut CanonicalBytes,
+    picture: mondrian_effects::grain_calibration::GrainSamplePicture,
+) -> Result<(), PreviewRenderCacheIdentityError> {
+    bytes.json(&("fixed_grain_picture", picture.target, picture.fingerprint))?;
+    bytes.u32(picture.video_stream_index);
+    bytes.u32(picture.extent.width());
+    bytes.u32(picture.extent.height());
+    bytes.json(&picture.sampling)
 }
 
 struct CanonicalBytes(Vec<u8>);

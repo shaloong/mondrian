@@ -63,6 +63,10 @@ pub const TIMELINE_APPLY_RANGE_EDIT: &str = "apply_range_edit";
 pub const TIMELINE_EDIT_SELECTION: &str = "edit_selection";
 /// External action name for creating a generated Basic Title at the current edit range.
 pub const TIMELINE_CREATE_BASIC_TITLE: &str = "create_basic_title";
+pub const TIMELINE_CREATE_TIMECODE_TITLE: &str = "create_timecode_title";
+pub const TIMELINE_CREATE_NUMBERS_TITLE: &str = "create_numbers_title";
+pub const TIMELINE_CREATE_CLIP_INFO_TITLE: &str = "create_clip_info_title";
+pub const TIMELINE_CREATE_METADATA_BURN_IN: &str = "create_metadata_burn_in";
 /// External action name for placing one Asset on a stable Timeline Track.
 pub const TIMELINE_PLACE_ASSET: &str = "place_asset";
 pub const TIMELINE_PLACE_FILE: &str = "place_file";
@@ -204,6 +208,24 @@ pub const VISUAL_EFFECT_INSTALL_OPENFX_BUNDLE: &str = "install_openfx_bundle";
 pub const VISUAL_EFFECT_SELECT: &str = "select";
 /// External action name for changing one visual Effect enabled state.
 pub const VISUAL_EFFECT_SET_ENABLED: &str = "set_enabled";
+/// External action name for analyzing the Clip's original media for a Stabilizer.
+pub const VISUAL_EFFECT_ANALYZE_STABILIZATION: &str = "analyze_stabilization";
+/// External action name for cancelling a Stabilizer analysis.
+pub const VISUAL_EFFECT_CANCEL_STABILIZATION: &str = "cancel_stabilization";
+/// Measure the original Clip raster at the selected point tracker's exact samples.
+pub const VISUAL_EFFECT_ANALYZE_POINT_TRACKING: &str = "analyze_point_tracking";
+/// Cancel the specified point analysis.
+pub const VISUAL_EFFECT_CANCEL_POINT_TRACKING: &str = "cancel_point_tracking";
+/// Publish the measured motion to another layer in the same Sequence.
+pub const VISUAL_EFFECT_BAKE_POINT_TRACK: &str = "bake_point_track";
+/// Measure the motion requested by the effect using the original clip.
+pub const VISUAL_EFFECT_ANALYZE_MOTION: &str = "analyze_motion";
+/// Cancel a planar, rolling shutter or framing analysis.
+pub const VISUAL_EFFECT_CANCEL_MOTION: &str = "cancel_motion";
+/// Bake the verified, complete shot sequence into the active scene camera.
+pub const VISUAL_EFFECT_BAKE_CAMERA: &str = "bake_camera";
+/// Transfer one verified surface onto another clip.
+pub const VISUAL_EFFECT_BAKE_PLANAR_TRACK: &str = "bake_planar_track";
 /// Trigger one declared effect button.
 pub const VISUAL_EFFECT_PRESS_BUTTON: &str = "press_button";
 /// External action name for replacing one visual Effect's named image inputs.
@@ -218,6 +240,8 @@ pub const VISUAL_EFFECT_SET_PARAMETER_VALUE: &str = "set_parameter_value";
 pub const VISUAL_EFFECT_EDIT_NUMERIC_CURVE: &str = "edit_numeric_curve";
 /// External action name for toggling a key at the current Effect author time.
 pub const VISUAL_EFFECT_TOGGLE_CURRENT_KEY: &str = "toggle_current_key";
+/// External action name for resetting the twelve Channel Mixer weights to identity.
+pub const VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX: &str = "reset_channel_mixer_matrix";
 
 /// External custom-action namespace for Sequence grading hierarchy.
 pub const GRADE_NAMESPACE: &str = "ui.grade";
@@ -460,6 +484,24 @@ pub enum VisualEffectProductAction {
     Select(VisualEffectTargetPayload),
     /// Change whether one Effect instance participates in rendering.
     SetEnabled(VisualEffectSetEnabledPayload),
+    /// Analyze the Clip's original media for one Stabilizer instance.
+    AnalyzeStabilization(VisualEffectTargetPayload),
+    /// Cancel the matching running analysis, including queued publication.
+    CancelStabilization(VisualEffectTargetPayload),
+    /// Measure point tracks for one original video Clip.
+    AnalyzePointTracking(VisualEffectTargetPayload),
+    /// Cancel a point request before publication.
+    CancelPointTracking(VisualEffectTargetPayload),
+    /// Transfer a saved track into target transform animation.
+    BakePointTrack(VisualEffectBakeTrackPayload),
+    /// Start analysis, resolving the algorithm on the live effect.
+    AnalyzeMotion(VisualEffectTargetPayload),
+    /// Stop only the matching analysis.
+    CancelMotion(VisualEffectTargetPayload),
+    /// Replace the sequence camera with the verified clip observations.
+    BakeCamera(VisualEffectTargetPayload),
+    /// Bake surface measurements to a target in the same sequence.
+    BakePlanarTrack(VisualEffectBakeTrackPayload),
     /// Run a button on the currently presented instance.
     PressButton(VisualEffectPressButtonPayload),
     /// Replace the named image connections owned by one Clip effect.
@@ -474,6 +516,8 @@ pub enum VisualEffectProductAction {
     EditNumericCurve(Box<VisualEffectEditNumericCurvePayload>),
     /// Toggle a key at the current author time without lossy UI time quantization.
     ToggleCurrentKey(VisualEffectParameterTargetPayload),
+    /// Reset the twelve Channel Mixer weights to identity as one author transaction.
+    ResetChannelMixerMatrix(VisualEffectTargetPayload),
 }
 
 /// Closed Sequence grading hierarchy operations.
@@ -643,6 +687,10 @@ pub enum TimelineProductAction {
     EditSelection(TimelineSelectionEdit),
     /// Create one generated Basic Title using current edit state.
     CreateBasicTitle,
+    CreateTimecodeTitle,
+    CreateNumbersTitle,
+    CreateClipInfoTitle,
+    CreateMetadataBurnIn,
     /// Place one Asset on one stable Track at an explicit evaluation coordinate.
     PlaceAsset(TimelineDropAssetPayload),
     /// Probe and atomically place one external file on a Track.
@@ -829,6 +877,22 @@ impl ProductAction {
                     TIMELINE_CREATE_BASIC_TITLE => {
                         decode_payload::<()>(namespace, name, payload)?;
                         TimelineProductAction::CreateBasicTitle
+                    }
+                    TIMELINE_CREATE_TIMECODE_TITLE => {
+                        decode_payload::<()>(namespace, name, payload)?;
+                        TimelineProductAction::CreateTimecodeTitle
+                    }
+                    TIMELINE_CREATE_NUMBERS_TITLE => {
+                        decode_payload::<()>(namespace, name, payload)?;
+                        TimelineProductAction::CreateNumbersTitle
+                    }
+                    TIMELINE_CREATE_CLIP_INFO_TITLE => {
+                        decode_payload::<()>(namespace, name, payload)?;
+                        TimelineProductAction::CreateClipInfoTitle
+                    }
+                    TIMELINE_CREATE_METADATA_BURN_IN => {
+                        decode_payload::<()>(namespace, name, payload)?;
+                        TimelineProductAction::CreateMetadataBurnIn
                     }
                     TIMELINE_PLACE_ASSET => {
                         TimelineProductAction::PlaceAsset(decode_payload(namespace, name, payload)?)
@@ -1223,6 +1287,51 @@ impl ProductAction {
                         namespace, name, payload,
                     )?),
                 ))),
+                VISUAL_EFFECT_ANALYZE_STABILIZATION => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::AnalyzeStabilization(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_CANCEL_STABILIZATION => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::CancelStabilization(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_ANALYZE_POINT_TRACKING => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::AnalyzePointTracking(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_CANCEL_POINT_TRACKING => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::CancelPointTracking(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_BAKE_POINT_TRACK => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::BakePointTrack(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_ANALYZE_MOTION => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::AnalyzeMotion(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_CANCEL_MOTION => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::CancelMotion(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_BAKE_CAMERA => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::BakeCamera(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_BAKE_PLANAR_TRACK => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::BakePlanarTrack(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
                 VISUAL_EFFECT_PRESS_BUTTON => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::PressButton(decode_payload(
                         namespace, name, payload,
@@ -1251,6 +1360,11 @@ impl ProductAction {
                 ))),
                 VISUAL_EFFECT_TOGGLE_CURRENT_KEY => Ok(Some(Self::VisualEffect(
                     VisualEffectProductAction::ToggleCurrentKey(decode_payload(
+                        namespace, name, payload,
+                    )?),
+                ))),
+                VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX => Ok(Some(Self::VisualEffect(
+                    VisualEffectProductAction::ResetChannelMixerMatrix(decode_payload(
                         namespace, name, payload,
                     )?),
                 ))),
@@ -1319,6 +1433,11 @@ impl ProductAction {
                 )))),
                 VISUAL_MASK_SET_ENABLED => Ok(Some(Self::VisualMask(
                     VisualMaskProductAction::SetEnabled(decode_payload(namespace, name, payload)?),
+                ))),
+                VISUAL_MASK_SET_PARTICIPATION => Ok(Some(Self::VisualMask(
+                    VisualMaskProductAction::SetParticipation(decode_payload(
+                        namespace, name, payload,
+                    )?),
                 ))),
                 VISUAL_MASK_SET_LOCKED => Ok(Some(Self::VisualMask(
                     VisualMaskProductAction::SetLocked(decode_payload(namespace, name, payload)?),
@@ -1542,6 +1661,26 @@ impl ProductAction {
             Self::Timeline(TimelineProductAction::CreateBasicTitle) => (
                 TIMELINE_NAMESPACE,
                 TIMELINE_CREATE_BASIC_TITLE,
+                serde_json::Value::Null,
+            ),
+            Self::Timeline(TimelineProductAction::CreateTimecodeTitle) => (
+                TIMELINE_NAMESPACE,
+                TIMELINE_CREATE_TIMECODE_TITLE,
+                serde_json::Value::Null,
+            ),
+            Self::Timeline(TimelineProductAction::CreateNumbersTitle) => (
+                TIMELINE_NAMESPACE,
+                TIMELINE_CREATE_NUMBERS_TITLE,
+                serde_json::Value::Null,
+            ),
+            Self::Timeline(TimelineProductAction::CreateClipInfoTitle) => (
+                TIMELINE_NAMESPACE,
+                TIMELINE_CREATE_CLIP_INFO_TITLE,
+                serde_json::Value::Null,
+            ),
+            Self::Timeline(TimelineProductAction::CreateMetadataBurnIn) => (
+                TIMELINE_NAMESPACE,
+                TIMELINE_CREATE_METADATA_BURN_IN,
                 serde_json::Value::Null,
             ),
             Self::Timeline(TimelineProductAction::PlaceAsset(payload)) => (
@@ -1861,6 +2000,51 @@ impl ProductAction {
                 VISUAL_EFFECT_SET_ENABLED,
                 serde_json::json!(payload),
             ),
+            Self::VisualEffect(VisualEffectProductAction::AnalyzeStabilization(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_ANALYZE_STABILIZATION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::CancelStabilization(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_CANCEL_STABILIZATION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::AnalyzePointTracking(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_ANALYZE_POINT_TRACKING,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::CancelPointTracking(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_CANCEL_POINT_TRACKING,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::BakePointTrack(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_BAKE_POINT_TRACK,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::AnalyzeMotion(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_ANALYZE_MOTION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::CancelMotion(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_CANCEL_MOTION,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::BakeCamera(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_BAKE_CAMERA,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::BakePlanarTrack(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_BAKE_PLANAR_TRACK,
+                serde_json::json!(payload),
+            ),
             Self::VisualEffect(VisualEffectProductAction::PressButton(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_PRESS_BUTTON,
@@ -1894,6 +2078,11 @@ impl ProductAction {
             Self::VisualEffect(VisualEffectProductAction::ToggleCurrentKey(payload)) => (
                 VISUAL_EFFECT_NAMESPACE,
                 VISUAL_EFFECT_TOGGLE_CURRENT_KEY,
+                serde_json::json!(payload),
+            ),
+            Self::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(payload)) => (
+                VISUAL_EFFECT_NAMESPACE,
+                VISUAL_EFFECT_RESET_CHANNEL_MIXER_MATRIX,
                 serde_json::json!(payload),
             ),
             Self::Grade(GradeProductAction::CreateDefinition(payload)) => (
@@ -1972,6 +2161,11 @@ impl ProductAction {
             Self::VisualMask(VisualMaskProductAction::SetEnabled(payload)) => (
                 VISUAL_MASK_NAMESPACE,
                 VISUAL_MASK_SET_ENABLED,
+                serde_json::json!(payload),
+            ),
+            Self::VisualMask(VisualMaskProductAction::SetParticipation(payload)) => (
+                VISUAL_MASK_NAMESPACE,
+                VISUAL_MASK_SET_PARTICIPATION,
                 serde_json::json!(payload),
             ),
             Self::VisualMask(VisualMaskProductAction::SetLocked(payload)) => (
@@ -2782,6 +2976,23 @@ pub struct SequenceUpdateSettingsPayload {
     pub name: String,
     /// Complete Sequence settings after applying shell-local edits.
     pub settings: SequenceSettings,
+    /// Complete light list when the Lighting tab edited it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_lights:
+        Option<mondrian_core::AuthoringList<mondrian_timeline::scene_light::SceneLight>>,
+    /// Only replace camera data if explicitly edited in this draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_camera: Option<mondrian_timeline::scene_camera::SceneCamera>,
+}
+
+impl SequenceUpdateSettingsPayload {
+    /// Only a name-only edit may bypass render settings validation and refresh.
+    /// A draft omitting scene data preserves the current authored values.
+    pub(super) fn changes_render_settings(&self, current: &mondrian_timeline::Sequence) -> bool {
+        self.settings != current.settings
+            || self.scene_lights.as_ref().is_some_and(|lights| lights != &current.scene_lights)
+            || self.scene_camera.as_ref().is_some_and(|camera| camera != &current.scene_camera)
+    }
 }
 
 /// Replace the complete constant reference owned by one stable Sequence.
@@ -2867,6 +3078,18 @@ pub struct VisualEffectTargetPayload {
     pub clip_id: ClipId,
     /// Stable Effect instance identity owned by the Clip.
     pub effect_id: EffectId,
+}
+
+/// Stable source and destination identities for one atomic motion bake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VisualEffectBakeTrackPayload {
+    /// Original video Clip owning the measurement.
+    pub clip_id: ClipId,
+    /// Tracking effect instance to verify and replay.
+    pub effect_id: EffectId,
+    /// Existing destination Clip in the same Sequence.
+    pub target_clip_id: ClipId,
 }
 
 /// Trigger one button on the variant currently registered for the effect.
@@ -3608,7 +3831,11 @@ impl<'a> ProductActionAvailability<'a> {
             TimelineProductAction::EditSelection(edit) => {
                 self.state.can_apply_timeline_selection_edit(*edit)
             }
-            TimelineProductAction::CreateBasicTitle => true,
+            TimelineProductAction::CreateBasicTitle
+            | TimelineProductAction::CreateTimecodeTitle
+            | TimelineProductAction::CreateNumbersTitle
+            | TimelineProductAction::CreateClipInfoTitle
+            | TimelineProductAction::CreateMetadataBurnIn => true,
             TimelineProductAction::PlaceAsset(payload) => {
                 self.state.can_place_asset_on_timeline(*payload)
             }
@@ -3892,7 +4119,7 @@ impl<'a> ProductActionAvailability<'a> {
                 document.sequences.sequence(payload.sequence_id).is_some_and(|sequence| {
                     let name = payload.name.trim();
                     !name.is_empty()
-                        && (sequence.name != name || sequence.settings != payload.settings)
+                        && (sequence.name != name || payload.changes_render_settings(sequence))
                 })
             }
             SequenceProductAction::SetMusicalTimeReference(payload) => {
@@ -3975,6 +4202,9 @@ impl<'a> ProductActionAvailability<'a> {
                 visual_effect_clip(sequence, payload.clip_id).is_some_and(|target| {
                     target.track_unlocked
                         && target.is_video_track
+                        && (!payload.effect_type.requires_clip_media()
+                            || target.clip.media_asset_id().is_some())
+                        && target.clip.effect_insertion_index(&payload.effect_type).is_ok()
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|definition| definition.supports_visual_evaluation())
                 })
@@ -3988,9 +4218,61 @@ impl<'a> ProductActionAvailability<'a> {
             }
             VisualEffectProductAction::SetEnabled(payload) => {
                 visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
-                    |target| target.track_unlocked && target.effect.is_enabled != payload.enabled,
+                    |target| {
+                        target.track_unlocked
+                            && target.effect.is_enabled != payload.enabled
+                            && target
+                                .clip
+                                .validate_effect_enabled_change(payload.effect_id, payload.enabled)
+                                .is_ok()
+                    },
                 )
             }
+            VisualEffectProductAction::AnalyzeStabilization(payload) => {
+                self.state.can_analyze_clip_stabilization()
+                    && visual_effect_target(sequence, payload.clip_id, payload.effect_id)
+                        .is_some_and(|target| {
+                            target.track_unlocked
+                                && target.clip.media_asset_id().is_some()
+                                && target.effect.effect_type
+                                    == mondrian_effects::EffectType::Stabilizer
+                        })
+            }
+            VisualEffectProductAction::CancelStabilization(payload) => matches!(
+                self.state.clip_stabilization_status(payload.clip_id, payload.effect_id, false),
+                super::clip_analysis::ClipAnalysisStatus::Analyzing { .. }
+            ),
+            VisualEffectProductAction::AnalyzePointTracking(payload) => {
+                self.state.can_analyze_point_tracking()
+                    && visual_effect_target(sequence, payload.clip_id, payload.effect_id)
+                        .is_some_and(|target| {
+                            target.track_unlocked
+                                && target.clip.media_asset_id().is_some()
+                                && target.effect.effect_type
+                                    == mondrian_effects::EffectType::PointTracker
+                        })
+            }
+            VisualEffectProductAction::CancelPointTracking(payload) => matches!(
+                self.state.point_tracking_status(payload.clip_id, payload.effect_id, false),
+                super::clip_analysis::ClipAnalysisStatus::Analyzing { .. }
+            ),
+            VisualEffectProductAction::BakePointTrack(payload) => self.state.can_bake_point_track(
+                payload.clip_id,
+                payload.effect_id,
+                payload.target_clip_id,
+            ),
+            VisualEffectProductAction::AnalyzeMotion(payload) => {
+                self.state.can_analyze_motion(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelMotion(payload) => {
+                self.state.can_cancel_motion(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakeCamera(payload) => {
+                self.state.can_bake_camera(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakePlanarTrack(payload) => self
+                .state
+                .can_bake_planar_track(payload.clip_id, payload.effect_id, payload.target_clip_id),
             VisualEffectProductAction::PressButton(payload) => {
                 visual_effect_target(sequence, payload.target.clip_id, payload.target.effect_id)
                     .is_some_and(|target| {
@@ -4009,6 +4291,8 @@ impl<'a> ProductActionAvailability<'a> {
                 visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
                     |target| {
                         target.track_unlocked
+                            && (payload.inputs.is_none()
+                                || !target.effect.effect_type.requires_title_geometry())
                             && target.clip.image_inputs_for_effect(payload.effect_id)
                                 != payload.inputs.as_deref()
                     },
@@ -4073,6 +4357,18 @@ impl<'a> ProductActionAvailability<'a> {
                     &payload.parameter,
                 )
             }
+            VisualEffectProductAction::ResetChannelMixerMatrix(payload) => {
+                visual_effect_target(sequence, payload.clip_id, payload.effect_id).is_some_and(
+                    |target| {
+                        target.track_unlocked
+                            && target.effect.effect_type
+                                == mondrian_effects::EffectType::ChannelMixer
+                            && super::channel_mixer_matrix::channel_mixer_matrix_reset_would_change(
+                                target.effect,
+                            )
+                    },
+                )
+            }
         }
     }
 
@@ -4126,6 +4422,8 @@ impl<'a> ProductActionAvailability<'a> {
                 .and_then(|definition| definition.active())
                 .is_some_and(|version| {
                     version.graph.nodes.len() < mondrian_core::MAX_GRADE_GRAPH_NODES
+                        && !payload.effect_type.requires_clip_media()
+                        && !payload.effect_type.requires_title_geometry()
                         && mondrian_effects::effect_definition(&payload.effect_type)
                             .is_some_and(|effect| effect.supports_visual_evaluation())
                 }),
@@ -4345,6 +4643,10 @@ mod tests {
                 TimelineSelectionEdit::SetClipsEnabled { enabled: false },
             )),
             ProductAction::Timeline(TimelineProductAction::CreateBasicTitle),
+            ProductAction::Timeline(TimelineProductAction::CreateTimecodeTitle),
+            ProductAction::Timeline(TimelineProductAction::CreateNumbersTitle),
+            ProductAction::Timeline(TimelineProductAction::CreateClipInfoTitle),
+            ProductAction::Timeline(TimelineProductAction::CreateMetadataBurnIn),
             ProductAction::Timeline(TimelineProductAction::PlaceAsset(
                 TimelineDropAssetPayload {
                     asset_id: AssetId::new(),
@@ -4996,6 +5298,8 @@ mod tests {
                     sequence_id,
                     name: "Updated".to_owned(),
                     settings: SequenceSettings::default(),
+                    scene_lights: None,
+                    scene_camera: None,
                 },
             ))),
         ];
@@ -5118,6 +5422,33 @@ mod tests {
             ProductAction::VisualEffect(VisualEffectProductAction::SetEnabled(
                 VisualEffectSetEnabledPayload { clip_id, effect_id, enabled: false },
             )),
+            ProductAction::VisualEffect(VisualEffectProductAction::AnalyzeStabilization(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::CancelStabilization(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::AnalyzePointTracking(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::CancelPointTracking(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::BakePointTrack(
+                VisualEffectBakeTrackPayload { clip_id, effect_id, target_clip_id: ClipId::new() },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::AnalyzeMotion(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::CancelMotion(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::BakeCamera(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
+            ProductAction::VisualEffect(VisualEffectProductAction::BakePlanarTrack(
+                VisualEffectBakeTrackPayload { clip_id, effect_id, target_clip_id: ClipId::new() },
+            )),
             ProductAction::VisualEffect(VisualEffectProductAction::Remove(
                 VisualEffectTargetPayload { clip_id, effect_id },
             )),
@@ -5152,6 +5483,9 @@ mod tests {
             ProductAction::VisualEffect(VisualEffectProductAction::ToggleCurrentKey(
                 VisualEffectParameterTargetPayload { clip_id, effect_id, parameter },
             )),
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            )),
         ];
 
         for expected in actions {
@@ -5160,6 +5494,17 @@ mod tests {
                 .expect("recognized visual Effect product action");
             assert_eq!(decoded, expected);
         }
+        assert_eq!(
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            ))
+            .into_external_action(),
+            mondrian_editor_state::Action::Custom {
+                namespace: "ui.visual_effect".to_owned(),
+                name: "reset_channel_mixer_matrix".to_owned(),
+                payload: serde_json::json!({ "clip_id": clip_id, "effect_id": effect_id }),
+            }
+        );
     }
 
     #[test]
@@ -5217,6 +5562,13 @@ mod tests {
             })),
             ProductAction::VisualMask(VisualMaskProductAction::SetEnabled(
                 VisualMaskSetEnabledPayload { clip_id, mask_id, enabled: false },
+            )),
+            ProductAction::VisualMask(VisualMaskProductAction::SetParticipation(
+                VisualMaskSetParticipationPayload {
+                    clip_id,
+                    mask_id,
+                    participation: mondrian_core::mask_data::MaskParticipation::EffectOnly,
+                },
             )),
             ProductAction::VisualMask(VisualMaskProductAction::SetLocked(
                 VisualMaskSetLockedPayload { clip_id, mask_id, locked: true },
@@ -5832,7 +6184,14 @@ mod tests {
         let first = mondrian_effects::instantiate_effect_node(EffectType::GaussianBlur)
             .expect("registered Effect");
         let first_id = first.id;
-        let (_, first_property) = first.properties.iter().next().expect("Effect property");
+        // The fixture's original first property was Radius before the schema
+        // expanded with Direction/Repeat Edge Pixels; keep addressing the
+        // Float radius explicitly so the changed-value write stays typed.
+        let (_, first_property) = first
+            .properties
+            .iter()
+            .find(|(path, _)| path.ends_with(".radius"))
+            .expect("Gaussian Blur radius property");
         let parameter = AnimationParameterAddress {
             animation_track_id: first_property.track_id,
             parameter_id: first_property.descriptor.parameter_id().clone(),
@@ -6064,6 +6423,8 @@ mod tests {
                 sequence_id: second_id,
                 name: second.name.clone(),
                 settings: second.settings.clone(),
+                scene_lights: None,
+                scene_camera: None,
             },
         )));
         assert!(!state.product_action_availability().allows(&unchanged));
@@ -6072,6 +6433,8 @@ mod tests {
                 sequence_id: second_id,
                 name: "Renamed".to_owned(),
                 settings: second.settings.clone(),
+                scene_lights: None,
+                scene_camera: None,
             },
         )));
         assert!(state.product_action_availability().allows(&changed));

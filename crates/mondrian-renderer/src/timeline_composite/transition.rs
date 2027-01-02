@@ -27,20 +27,27 @@ pub struct TimelineCrossDissolveLayer<'a> {
 pub(super) fn composite_transition_input_f32(
     mut canvas: mondrian_effects::EffectFloatFrame,
     input: &TimelineTransitionInput<'_>,
+    element_index: usize,
+    side: TimelineAuxiliarySide,
     sampling: mondrian_core::ImageSampling,
     working_color_space: WorkingColorSpace,
     buffers: &mut FloatCompositeBuffers,
     cpu: &TimelineCpuVisualExecutionLease,
-    graphs: &mut FloatGraphExecution<'_, '_>,
+    graphs: &mut FloatGraphExecution<'_, '_, '_>,
     other_live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
+    graphs.at_occurrence(element_index, side);
     match input {
         TimelineTransitionInput::Transparent => {}
         TimelineTransitionInput::Media(layer) => {
             let frame = layer.frame.rgba_f32();
             let input = working_float_view(frame);
+            let transform = layer
+                .effect_graph
+                .output_raster_bounds(input.extent())?
+                .project_affine(layer.transform);
             let source = if layer.effect_graph.graph().is_identity() {
                 FloatLayerInput::View(input)
             } else {
@@ -55,6 +62,7 @@ pub(super) fn composite_transition_input_f32(
                             input,
                             &layer.effect_graph,
                             layer.frame_seed,
+                            layer.transform,
                             mondrian_effects::EffectProcessorInputRegion::FullFrame,
                             float_bytes([other_live_bytes, canvas.retained_bytes()])?,
                             buffers.retained_bytes()?,
@@ -70,7 +78,7 @@ pub(super) fn composite_transition_input_f32(
                 source,
                 layer.opacity,
                 layer.blend_mode,
-                layer.transform,
+                transform,
                 layer.frame_seed,
                 cpu,
                 graphs,
@@ -105,6 +113,10 @@ pub(super) fn composite_transition_input_f32(
                 sampling,
                 &buffers.solid_fill_f32,
             );
+            let transform = layer
+                .effect_graph
+                .output_raster_bounds(input.extent())?
+                .project_affine(layer.transform);
             let source = if layer.effect_graph.graph().is_identity() {
                 FloatLayerInput::View(input)
             } else {
@@ -119,6 +131,7 @@ pub(super) fn composite_transition_input_f32(
                             input,
                             &layer.effect_graph,
                             layer.frame_seed,
+                            layer.transform,
                             mondrian_effects::EffectProcessorInputRegion::FullFrame,
                             float_bytes([other_live_bytes, canvas.retained_bytes()])?,
                             buffers.retained_bytes()?,
@@ -134,7 +147,7 @@ pub(super) fn composite_transition_input_f32(
                 source,
                 layer.opacity,
                 layer.blend_mode,
-                layer.transform,
+                transform,
                 layer.frame_seed,
                 cpu,
                 graphs,

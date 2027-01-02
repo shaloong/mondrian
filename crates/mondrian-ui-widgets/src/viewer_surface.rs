@@ -5,22 +5,30 @@
 //! decoding/rendering and pass already-renderable frame references across this
 //! domain-light boundary.
 
+mod brush_input;
 mod clip_transform;
+pub mod correspondence;
+mod mask_selection;
 mod model;
 mod paint;
 mod power_window;
 
+use brush_input::BrushInput;
+pub use brush_input::{ViewerRepairGuide, ViewerRepairOverlay};
 use clip_transform::ClipTransformEditor;
 pub use clip_transform::{ViewerClipTransform, ViewerClipTransformEdit};
+pub use mask_selection::ViewerMaskSelectionMode;
 use power_window::PowerWindowEditor;
-pub use power_window::{ViewerPowerWindow, ViewerPowerWindowBezierPoint, ViewerPowerWindowShape};
+pub use power_window::{
+    ViewerMaskOverlayStyle, ViewerPowerWindow, ViewerPowerWindowBezierPoint, ViewerPowerWindowShape,
+};
 
 use mondrian_core::{Color, SampleAspectRatio};
 use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{
-    AccessibilityNode, AccessibilityRole, AccessibilityState, AccessibilityValue, EventContext,
-    PaintContext,
+    AccessibilityNode, AccessibilityRole, AccessibilityState, AccessibilityValue,
+    AccessibilityVirtualNode, EventContext, PaintContext,
 };
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_theme::{current_theme, Theme};
@@ -33,7 +41,7 @@ use crate::paint::{
     centered_text_origin_y, color_with_alpha, horizontal_stroke_rect, mix_color, paint_focus_ring,
     soft_border, vertical_stroke_rect,
 };
-use crate::text_metrics::measure_single_line;
+use crate::text_metrics::{measure_single_line, measure_text_box};
 use crate::{RasterImage, VectorIcon};
 
 use self::model as viewer_model;
@@ -324,8 +332,26 @@ pub type ViewerZoomAction = dyn Fn(Option<f32>) -> Action;
 /// Maps one completed Viewer Power Window gesture to an authoring action.
 pub type ViewerPowerWindowAction = dyn Fn(ViewerPowerWindowShape) -> Action;
 
+/// Endpoints on the source grid. The widget never reads display pixels.
+pub type ViewerSampleAction = dyn Fn([f32; 2], [f32; 2], Modifiers) -> Action;
+
+pub struct ViewerSamplePicker {
+    pub sequence_from_source: [f32; 6],
+    pub allow_segment: bool,
+    pub action: Box<ViewerSampleAction>,
+}
+
+struct SampleDrag {
+    canvas: Rect,
+    start: Point,
+    current: Point,
+    local: [f32; 2],
+    modifiers: Modifiers,
+}
+
 /// Maps one completed Clip transform gesture to an App authoring action.
 pub type ViewerClipTransformAction = dyn Fn(ViewerClipTransformEdit) -> Action;
+pub type ViewerPaintStrokeAction = dyn Fn(Vec<[f32; 2]>) -> Action;
 
 /// One selectable viewer zoom mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -363,6 +389,9 @@ pub struct ViewerSurface {
     title: String,
     status: String,
     status_tone: ViewerStatusTone,
+    status_detail: Option<String>,
+    status_detail_open: bool,
+    status_detail_scroll: f32,
     resolution_label: String,
     position_label: String,
     duration_label: String,
@@ -397,9 +426,16 @@ pub struct ViewerSurface {
     on_zoom: Option<Box<ViewerZoomAction>>,
     on_preview_quality: Option<Box<ViewerPreviewQualityAction>>,
     power_window_editor: Option<PowerWindowEditor>,
+    correspondence_editor: Option<correspondence::Editor>,
     on_power_window_edit: Option<Box<ViewerPowerWindowAction>>,
+    release_replaced_capture: bool,
     clip_transform_editor: Option<ClipTransformEditor>,
     on_clip_transform_edit: Option<Box<ViewerClipTransformAction>>,
+    brush_input: Option<BrushInput>,
+    on_paint_stroke: Option<Box<ViewerPaintStrokeAction>>,
+    on_pick_brush_source: Option<Box<ViewerPaintStrokeAction>>,
+    sample_picker: Option<ViewerSamplePicker>,
+    sample_drag: Option<SampleDrag>,
     overlay_viewport: Cell<Option<Rect>>,
     control_icons: Vec<(ViewerControl, VectorIcon)>,
     play_pause_icon: Option<VectorIcon>,
@@ -420,6 +456,9 @@ impl ViewerSurface {
             title: title.into(),
             status: "无信号".into(),
             status_tone: ViewerStatusTone::Neutral,
+            status_detail: None,
+            status_detail_open: false,
+            status_detail_scroll: 0.0,
             resolution_label: String::new(),
             position_label: "00:00:00:00".into(),
             duration_label: String::new(),
@@ -454,9 +493,16 @@ impl ViewerSurface {
             on_zoom: None,
             on_preview_quality: None,
             power_window_editor: None,
+            correspondence_editor: None,
             on_power_window_edit: None,
+            release_replaced_capture: false,
             clip_transform_editor: None,
             on_clip_transform_edit: None,
+            brush_input: None,
+            on_paint_stroke: None,
+            on_pick_brush_source: None,
+            sample_picker: None,
+            sample_drag: None,
             overlay_viewport: Cell::new(None),
             control_icons: Vec::new(),
             play_pause_icon: None,
@@ -629,6 +675,10 @@ impl ViewerSurface {
     ) {
         self.status = status.into();
         self.status_tone = status_tone;
+        if !self.shows_transport_status() {
+            self.status_detail_open = false;
+            self.status_detail_scroll = 0.0;
+        }
         self.position_label = position_label.into();
         self.playing = playing;
         self.frame_content = frame_content;
@@ -659,10 +709,62 @@ impl ViewerSurface {
         self
     }
 
-    /// Present one selected Power Window in normalized canvas coordinates.
+    /// Install an Alt-click probe for the selected effect's input.
+    pub fn replace_sample_picker(&mut self, picker: Option<ViewerSamplePicker>) {
+        self.release_replaced_capture |= self.sample_drag.take().is_some();
+        self.sample_picker = picker;
+    }
+
+    /// Present one selected Power Window in source coordinates with its sequence projection.
     pub fn with_power_window(mut self, window: ViewerPowerWindow) -> Self {
         self.power_window_editor = Some(PowerWindowEditor::new(window));
         self
+    }
+
+    /// Replace the mask projection and commit mapper together. Call when the
+    /// selected mask, author time, evaluated shape or editability changes.
+    pub fn replace_power_window_projection(
+        &mut self,
+        window: Option<(ViewerPowerWindow, Box<ViewerPowerWindowAction>)>,
+    ) {
+        self.release_replaced_capture |=
+            self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging);
+        (self.power_window_editor, self.on_power_window_edit) = window
+            .map_or((None, None), |(overlay, action)| {
+                (Some(PowerWindowEditor::new(overlay)), Some(action))
+            });
+    }
+
+    /// Completed anchor selection. Active gestures are deliberately not exported.
+    pub fn selected_power_window_anchors(&self) -> Option<&[usize]> {
+        self.power_window_editor.as_ref().map(PowerWindowEditor::selected_anchors)
+    }
+
+    /// Restore a completed selection after rebuilding an identical mask projection.
+    pub fn restore_power_window_anchors(&mut self, selection: Vec<usize>) {
+        if let Some(editor) = &mut self.power_window_editor {
+            editor.restore_selected_anchors(selection);
+        }
+    }
+
+    /// Choose the Viewer-only gesture for selecting mask anchors.
+    pub fn with_mask_selection_mode(mut self, mode: ViewerMaskSelectionMode) -> Self {
+        if let Some(editor) = &mut self.power_window_editor {
+            editor.set_selection_mode(mode);
+        }
+        self
+    }
+
+    /// Apply Viewer-only mask controls without changing geometry or selection.
+    pub fn set_mask_editor_presentation(
+        &mut self,
+        mode: ViewerMaskSelectionMode,
+        style: ViewerMaskOverlayStyle,
+    ) {
+        if let Some(editor) = &mut self.power_window_editor {
+            editor.set_selection_mode(mode);
+            editor.set_style(style);
+        }
     }
 
     /// Set the one-action commit mapper for completed Power Window gestures.
@@ -687,6 +789,43 @@ impl ViewerSurface {
     ) -> Self {
         self.on_clip_transform_edit = Some(Box::new(action));
         self
+    }
+
+    /// Replace the selected Paint projection, discarding any gesture for the previous target.
+    pub fn replace_paint_projection(
+        &mut self,
+        projection: Option<(ViewerClipTransform, Box<ViewerPaintStrokeAction>)>,
+    ) {
+        self.release_replaced_capture |=
+            self.brush_input.as_ref().is_some_and(BrushInput::is_drawing);
+        self.brush_input = None;
+        self.on_paint_stroke = None;
+        self.on_pick_brush_source = None;
+        if let Some((transform, action)) = projection {
+            self.brush_input = Some(BrushInput::new(transform));
+            self.on_paint_stroke = Some(action);
+        }
+    }
+
+    /// Projection-only distortion grid, physical brush outline and optional Alt-click picker.
+    pub fn set_distortion_brush(
+        &mut self,
+        grid: Vec<Vec<[f32; 2]>>,
+        ink: Color,
+        size: [f32; 2],
+        picker: Option<Box<ViewerPaintStrokeAction>>,
+    ) {
+        if let Some(input) = &mut self.brush_input {
+            input.set_mesh(grid, ink, size);
+            self.on_pick_brush_source = picker;
+        }
+    }
+
+    /// Replace repair overlays for the active brush input, if the viewer has one.
+    pub fn set_repair_guides(&mut self, guides: ViewerRepairOverlay) {
+        if let Some(input) = &mut self.brush_input {
+            input.set_guides(guides);
+        }
     }
 
     /// Set a vector icon used to paint one transport control.
@@ -773,13 +912,16 @@ impl ViewerSurface {
         self.position_label.clone()
     }
 
-    fn transport_readout(&self, width: f32, font: f32) -> String {
-        if self.status.is_empty()
-            || !matches!(
+    fn shows_transport_status(&self) -> bool {
+        !self.status.is_empty()
+            && matches!(
                 self.status_tone,
                 ViewerStatusTone::Progress | ViewerStatusTone::Warning | ViewerStatusTone::Error
             )
-        {
+    }
+
+    fn transport_readout(&self, width: f32, font: f32) -> String {
+        if !self.shows_transport_status() {
             return self.metadata_text();
         }
         // Keep the percentage readable even when the processor label doesn't fit.
@@ -791,6 +933,48 @@ impl ViewerSurface {
             return percent.to_owned();
         }
         crate::elide_text_to_width(&self.status, font, width)
+    }
+
+    /// Replace the optional detail opened from the transport readout.
+    pub fn set_status_detail(&mut self, detail: Option<String>) {
+        let detail = detail.filter(|text| !text.is_empty());
+        if self.status_detail != detail {
+            self.status_detail = detail;
+            self.status_detail_open &= self.status_detail.is_some();
+            self.status_detail_scroll = 0.0;
+        }
+    }
+
+    fn transport_readout_rect(&self) -> Rect {
+        Rect::new(
+            self.bounds.x + 14.0,
+            self.bounds.y + self.bounds.height - 24.0,
+            (self.control_strip_rect().x - self.bounds.x - 22.0).max(1.0),
+            24.0,
+        )
+    }
+
+    fn status_detail_layout(&self, theme: &Theme) -> Option<(Rect, f32)> {
+        let detail = self.status_detail.as_ref()?;
+        if !self.status_detail_open || !self.shows_transport_status() {
+            return None;
+        }
+        let anchor = self.transport_readout_rect();
+        let width = theme.spacing.tooltip_max_width.min(self.bounds.width - 32.0);
+        let available_height = anchor.y - self.bounds.y - 20.0;
+        if width <= 24.0 || available_height <= 24.0 {
+            return None;
+        }
+        let height =
+            measure_text_box(detail, theme.typography.small.font_size, width - 24.0).1 + 24.0;
+        let visible_height = height.min(available_height);
+        let rect = Rect::new(
+            anchor.x,
+            anchor.y - visible_height - 4.0,
+            width,
+            visible_height,
+        );
+        Some((rect, height - visible_height))
     }
 
     fn control_strip_rect(&self) -> Rect {
@@ -935,7 +1119,9 @@ impl ViewerSurface {
     }
 
     fn clear_interaction_state(&mut self) -> bool {
-        let changed = self.hovered_control.is_some()
+        let changed = self.sample_drag.take().is_some()
+            || self.hovered_control.is_some()
+            || self.status_detail_open
             || self.pressed_control.is_some()
             || self.hovered_zoom
             || self.pressed_zoom
@@ -945,9 +1131,15 @@ impl ViewerSurface {
             || self.hovered_dropdown_index.is_some()
             || self.pressed_dropdown_index.is_some()
             || self.focused
-            || self.focus_visible
-            || self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel)
-            || self.clip_transform_editor.as_mut().is_some_and(ClipTransformEditor::cancel);
+            || self.focus_visible;
+        // Clear every editor even when another interaction changed.
+        let correspondence_changed =
+            self.correspondence_editor.as_mut().is_some_and(correspondence::Editor::cancel);
+        let power_window_changed =
+            self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel);
+        let transform_changed =
+            self.clip_transform_editor.as_mut().is_some_and(ClipTransformEditor::cancel);
+        let paint_changed = self.brush_input.as_mut().is_some_and(BrushInput::cancel);
         self.hovered_control = None;
         self.pressed_control = None;
         self.hovered_zoom = false;
@@ -955,11 +1147,52 @@ impl ViewerSurface {
         self.hovered_preview_quality = false;
         self.pressed_preview_quality = false;
         self.open_dropdown = None;
+        self.status_detail_open = false;
         self.hovered_dropdown_index = None;
         self.pressed_dropdown_index = None;
         self.focused = false;
         self.focus_visible = false;
         changed
+            || power_window_changed
+            || transform_changed
+            || paint_changed
+            || correspondence_changed
+    }
+
+    fn cancel_pointer_interaction(&mut self, ctx: &mut EventContext) {
+        if self.sample_drag.is_some()
+            || self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging)
+            || self
+                .correspondence_editor
+                .as_ref()
+                .is_some_and(correspondence::Editor::dragging)
+            || self.brush_input.as_ref().is_some_and(BrushInput::is_drawing)
+            || self
+                .clip_transform_editor
+                .as_ref()
+                .is_some_and(ClipTransformEditor::is_dragging)
+        {
+            ctx.release_pointer_capture(self.id);
+        }
+        if self.clear_interaction_state() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Replace a Clip's correspondence overlay when its author projection changes.
+    pub fn replace_correspondence_projection(
+        &mut self,
+        model: Option<(
+            correspondence::ViewerCorrespondence,
+            Box<correspondence::CorrespondenceAction>,
+        )>,
+    ) {
+        self.release_replaced_capture |= self
+            .correspondence_editor
+            .as_ref()
+            .is_some_and(correspondence::Editor::dragging);
+        self.correspondence_editor =
+            model.and_then(|(model, edit)| correspondence::Editor::new(model, edit));
     }
 }
 
@@ -978,10 +1211,11 @@ impl Widget for ViewerSurface {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if std::mem::take(&mut self.release_replaced_capture) {
+            ctx.release_pointer_capture(self.id);
+        }
         if !self.enabled {
-            if self.clear_interaction_state() {
-                ctx.request_repaint();
-            }
+            self.cancel_pointer_interaction(ctx);
             return EventResult::Ignored;
         }
 
@@ -1030,6 +1264,39 @@ impl Widget for ViewerSurface {
             }
             UiEvent::MouseMove { position, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(drag) = &mut self.sample_drag {
+                    drag.current = *position;
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                if let Some(editor) = self.correspondence_editor.as_mut().filter(|e| e.dragging()) {
+                    editor.update(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    );
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                if let Some(brush) = self.brush_input.as_mut()
+                    && brush.hover(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    )
+                {
+                    ctx.request_repaint();
+                }
+                if let Some(paint) = self.brush_input.as_mut().filter(|paint| paint.is_drawing()) {
+                    if paint.extend(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    ) {
+                        ctx.request_repaint();
+                    }
+                    return EventResult::Handled;
+                }
                 if let Some(editor) = self.power_window_editor.as_mut()
                     && (editor.is_dragging() || canvas.contains(*position))
                     && editor.pointer_move(canvas, *position)
@@ -1038,6 +1305,7 @@ impl Widget for ViewerSurface {
                     return EventResult::Handled;
                 }
                 if let Some(editor) = self.clip_transform_editor.as_mut()
+                    && self.correspondence_editor.is_none()
                     && (editor.is_dragging() || canvas.contains(*position))
                     && editor.pointer_move(
                         canvas,
@@ -1076,6 +1344,25 @@ impl Widget for ViewerSurface {
                 }
             }
             UiEvent::MouseDown { position, button: MouseButton::Left, modifiers } => {
+                if self.status_detail.is_some()
+                    && self.shows_transport_status()
+                    && self.transport_readout_rect().contains(*position)
+                {
+                    self.focus_from_pointer(ctx);
+                    self.open_dropdown = None;
+                    self.status_detail_open = !self.status_detail_open;
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                if self
+                    .status_detail_layout(&current_theme())
+                    .is_some_and(|(rect, _)| rect.contains(*position))
+                {
+                    return EventResult::Handled;
+                }
+                if std::mem::take(&mut self.status_detail_open) {
+                    ctx.request_repaint();
+                }
                 if let Some((dropdown, index)) = self.dropdown_item_at(*position) {
                     self.open_dropdown = Some(dropdown);
                     self.hovered_dropdown_index = Some(index);
@@ -1095,6 +1382,67 @@ impl Widget for ViewerSurface {
                 self.focus_from_pointer(ctx);
                 let canvas = self.canvas_rect();
                 if modifiers.alt
+                    && canvas.contains(*position)
+                    && let Some(picker) = &self.sample_picker
+                {
+                    if let Some(local) =
+                        power_window::CanvasProjection::new(canvas, picker.sequence_from_source)
+                            .and_then(|projection| projection.source(*position))
+                            .filter(|p| p.iter().all(|v| (0.0..1.0).contains(v)))
+                    {
+                        if picker.allow_segment {
+                            self.sample_drag = Some(SampleDrag {
+                                canvas,
+                                start: *position,
+                                current: *position,
+                                local,
+                                modifiers: *modifiers,
+                            });
+                            ctx.request_pointer_capture(self.id);
+                            ctx.request_repaint();
+                        } else {
+                            (ctx.dispatch)((picker.action)(local, local, *modifiers));
+                        }
+                    }
+                    return EventResult::Handled;
+                }
+                if let Some(editor) = self.correspondence_editor.as_mut()
+                    && editor.begin(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                        modifiers.shift,
+                    )
+                {
+                    ctx.request_pointer_capture(self.id);
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                if let Some(paint) = self.brush_input.as_mut()
+                    && paint.begin(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    )
+                {
+                    if modifiers.alt
+                        && let Some(pick) = self.on_pick_brush_source.as_ref()
+                    {
+                        if let Some(path) = paint.finish(
+                            canvas,
+                            [self.source_width as f32, self.source_height as f32],
+                            *position,
+                        ) {
+                            (ctx.dispatch)(pick(path));
+                        }
+                        ctx.request_repaint();
+                        return EventResult::Handled;
+                    }
+                    ctx.request_pointer_capture(self.id);
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                if modifiers.alt
                     && self.on_power_window_edit.is_some()
                     && let Some(shape) = self
                         .power_window_editor
@@ -1107,6 +1455,17 @@ impl Widget for ViewerSurface {
                     ctx.request_repaint();
                     return EventResult::Handled;
                 }
+                if *modifiers == (Modifiers { shift: true, ..Modifiers::default() })
+                    && canvas.contains(*position)
+                    && self.canvas_viewport_rect().contains(*position)
+                    && let Some(editor) = self.power_window_editor.as_mut()
+                {
+                    if editor.start_anchor_selection(canvas, *position) {
+                        ctx.request_pointer_capture(self.id);
+                        ctx.request_repaint();
+                    }
+                    return EventResult::Handled;
+                }
                 if let Some(editor) = self.power_window_editor.as_mut()
                     && editor.pointer_down(canvas, *position)
                 {
@@ -1115,6 +1474,7 @@ impl Widget for ViewerSurface {
                     return EventResult::Handled;
                 }
                 if let Some(editor) = self.clip_transform_editor.as_mut()
+                    && self.correspondence_editor.is_none()
                     && editor.pointer_down(
                         canvas,
                         [self.source_width as f32, self.source_height as f32],
@@ -1167,6 +1527,47 @@ impl Widget for ViewerSurface {
             }
             UiEvent::MouseUp { position, button: MouseButton::Left, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(drag) = self.sample_drag.take() {
+                    ctx.release_pointer_capture(self.id);
+                    ctx.request_repaint();
+                    if let Some(picker) = &self.sample_picker
+                        && drag.canvas == canvas
+                        && canvas.contains(*position)
+                        && let Some(end) =
+                            power_window::CanvasProjection::new(canvas, picker.sequence_from_source)
+                                .and_then(|p| p.source(*position))
+                                .filter(|p| p.iter().all(|v| (0.0..1.0).contains(v)))
+                    {
+                        (ctx.dispatch)((picker.action)(drag.local, end, drag.modifiers));
+                    }
+                    return EventResult::Handled;
+                }
+                if let Some(editor) = self.correspondence_editor.as_mut().filter(|e| e.dragging()) {
+                    let action = editor.finish(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    );
+                    ctx.release_pointer_capture(self.id);
+                    if let Some(action) = action {
+                        (ctx.dispatch)(action);
+                    }
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
+                if let Some(paint) = self.brush_input.as_mut().filter(|paint| paint.is_drawing()) {
+                    let path = paint.finish(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    );
+                    ctx.release_pointer_capture(self.id);
+                    if let (Some(path), Some(action)) = (path, self.on_paint_stroke.as_ref()) {
+                        (ctx.dispatch)(action(path));
+                    }
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging) {
                     let committed = self
                         .power_window_editor
@@ -1257,22 +1658,30 @@ impl Widget for ViewerSurface {
                 EventResult::Ignored
             }
             UiEvent::FocusLost => {
-                if self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging)
-                    || self
-                        .clip_transform_editor
-                        .as_ref()
-                        .is_some_and(ClipTransformEditor::is_dragging)
-                {
-                    ctx.release_pointer_capture(self.id);
-                }
-                if self.clear_interaction_state() {
-                    ctx.request_repaint();
-                }
+                self.cancel_pointer_interaction(ctx);
+                EventResult::Handled
+            }
+            UiEvent::MouseWheel { delta, position, .. }
+                if let Some((rect, maximum)) = self.status_detail_layout(&current_theme())
+                    && rect.contains(*position) =>
+            {
+                self.status_detail_scroll =
+                    (self.status_detail_scroll - *delta * 24.0).clamp(0.0, maximum);
+                ctx.request_repaint();
                 EventResult::Handled
             }
             UiEvent::KeyDown { key, modifiers } if self.focused => {
+                if *key == KeyCode::Escape && std::mem::take(&mut self.status_detail_open) {
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if *key == KeyCode::Escape
-                    && (self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel)
+                    && (self.sample_drag.take().is_some()
+                        || self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel)
+                        || self
+                            .correspondence_editor
+                            .as_mut()
+                            .is_some_and(correspondence::Editor::cancel)
                         || self
                             .clip_transform_editor
                             .as_mut()
@@ -1441,21 +1850,41 @@ impl Widget for ViewerSurface {
         if let Some(editor) = &self.power_window_editor {
             editor.paint(ctx, canvas);
         }
-        if let Some(editor) = &self.clip_transform_editor {
+        if let Some(editor) = &self.correspondence_editor {
             editor.paint(
                 ctx,
                 canvas,
                 [self.source_width as f32, self.source_height as f32],
             );
         }
+        if let Some(editor) = &self.clip_transform_editor
+            && self.correspondence_editor.is_none()
+            && self.brush_input.is_none()
+        {
+            editor.paint(
+                ctx,
+                canvas,
+                [self.source_width as f32, self.source_height as f32],
+            );
+        }
+        if let Some(paint) = &self.brush_input {
+            paint.paint(
+                ctx,
+                canvas,
+                [self.source_width as f32, self.source_height as f32],
+            );
+        }
+        if let Some(drag) = &self.sample_drag {
+            ctx.encoder.draw_line(drag.start, drag.current, 3., colors.viewer_panel);
+            ctx.encoder.draw_line(drag.start, drag.current, 1., colors.popover_foreground);
+        }
         ctx.pop_clip();
         ctx.pop_clip();
 
         self.paint_transport_controls(ctx);
 
-        let control_strip = self.control_strip_rect();
-        let width = (control_strip.x - self.bounds.x - 22.0).max(1.0);
-        let readout = self.transport_readout(width, typography.small.font_size);
+        let anchor = self.transport_readout_rect();
+        let readout = self.transport_readout(anchor.width, typography.small.font_size);
         let tone = match self.status_tone {
             ViewerStatusTone::Warning => colors.warning,
             ViewerStatusTone::Error => colors.error,
@@ -1465,11 +1894,8 @@ impl Widget for ViewerSurface {
         ctx.encoder.draw_text_box(
             &readout,
             typography.small.font_size,
-            Point::new(
-                self.bounds.x + 14.0,
-                self.bounds.y + self.bounds.height - 24.0,
-            ),
-            width,
+            Point::new(anchor.x, anchor.y),
+            anchor.width,
             tone,
         );
 
@@ -1492,6 +1918,26 @@ impl Widget for ViewerSurface {
     }
 
     fn paint_overlay(&self, ctx: &mut PaintContext) {
+        if let Some((rect, max_scroll)) = self.status_detail_layout(ctx.theme)
+            && let Some(detail) = &self.status_detail
+        {
+            let colors = &ctx.theme.colors;
+            let radius = ctx.theme.spacing.radius_md;
+            ctx.encoder.draw_rect(rect, colors.border, radius);
+            ctx.encoder.draw_rect(rect.inset(1.0, 1.0), colors.popover, radius);
+            ctx.push_clip(rect.inset(8.0, 8.0));
+            ctx.encoder.draw_text_box(
+                detail,
+                ctx.theme.typography.small.font_size,
+                Point::new(
+                    rect.x + 12.0,
+                    rect.y + 12.0 - self.status_detail_scroll.min(max_scroll),
+                ),
+                rect.width - 24.0,
+                colors.popover_foreground,
+            );
+            ctx.pop_clip();
+        }
         if self.open_dropdown.is_none() {
             self.overlay_viewport.set(None);
             return;
@@ -1552,6 +1998,21 @@ impl Widget for ViewerSurface {
 
     fn accessibility_bounds(&self) -> Option<Rect> {
         Some(self.bounds)
+    }
+
+    fn accessibility_virtual_children(&self) -> Vec<AccessibilityVirtualNode> {
+        if let Some(detail) = &self.status_detail
+            && self.shows_transport_status()
+        {
+            return vec![AccessibilityVirtualNode {
+                key: 1,
+                role: AccessibilityRole::Button,
+                name: format!("{}. {}", self.status, detail),
+                bounds: self.transport_readout_rect(),
+                enabled: self.enabled,
+            }];
+        }
+        Vec::new()
     }
 }
 
@@ -2164,6 +2625,33 @@ mod tests {
     }
 
     #[test]
+    fn transport_details_share_the_readout_anchor_and_retire_with_the_warning() {
+        let mut viewer = ViewerSurface::new("Viewer", 16, 9)
+            .with_status("Offline")
+            .with_status_tone(ViewerStatusTone::Warning);
+        viewer.layout(Rect::new(50., 70., 640., 320.));
+        viewer.set_status_detail(Some("Missing map".into()));
+        let anchor = viewer.accessibility_virtual_children()[0].bounds;
+        assert_eq!(anchor, viewer.transport_readout_rect());
+        assert_eq!(anchor.y + anchor.height, 390.);
+        assert!(anchor.x + anchor.width < viewer.control_strip_rect().x);
+        viewer.status_detail_open = true;
+        let (panel, _) = viewer.status_detail_layout(&ThemePreset::Dark.build()).unwrap();
+        assert_eq!(panel.x, anchor.x);
+        assert!(panel.y >= 70. && panel.y + panel.height < anchor.y);
+        viewer.set_playback_frame_content_state(
+            "",
+            ViewerStatusTone::Neutral,
+            "",
+            false,
+            None,
+            None,
+        );
+        assert!(!viewer.status_detail_open);
+        assert!(viewer.accessibility_virtual_children().is_empty());
+    }
+
+    #[test]
     fn active_progress_stays_below_picture_and_collapses_to_percent() {
         let progress = "Processing effect · 38%";
         let bounds = Rect::new(0.0, 0.0, 900.0, 320.0);
@@ -2422,9 +2910,157 @@ mod tests {
     }
 
     #[test]
+    fn qualifier_picker_maps_the_pointer_back_to_source_and_rejects_outside_clicks() {
+        let mut viewer = ViewerSurface::new("Sample", 1920, 1080);
+        viewer.replace_sample_picker(Some(ViewerSamplePicker {
+            sequence_from_source: [0., -0.5, 0.75, 0.5, 0., 0.25],
+            allow_segment: false,
+            action: Box::new(|position, end, modifiers| {
+                assert_eq!(position, end);
+                assert!(modifiers.alt && modifiers.shift);
+                assert!((position[0] - 0.25).abs() < 1e-6);
+                assert!((position[1] - 0.75).abs() < 1e-6);
+                Action::DeselectAll
+            }),
+        }));
+        viewer.layout(Rect::new(20., 40., 640., 480.));
+        let canvas = viewer.canvas_rect();
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        for u in [0.125, 0.375] {
+            viewer.event(
+                &UiEvent::MouseDown {
+                    position: Point::new(canvas.x + u * canvas.width, canvas.y + u * canvas.height),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers { alt: true, shift: true, ..Modifiers::none() },
+                },
+                &mut ctx,
+            );
+        }
+        assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
+        assert!(ctx.requests.pointer_capture.is_none());
+    }
+
+    #[test]
+    fn qualifier_picker_captures_a_segment_until_release_and_cancels_on_focus_loss() {
+        let mut viewer = ViewerSurface::new("Sample", 1920, 1080);
+        viewer.replace_sample_picker(Some(ViewerSamplePicker {
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
+            allow_segment: true,
+            action: Box::new(|start, end, modifiers| {
+                assert!(modifiers.alt && modifiers.ctrl);
+                assert!((start[0] - 0.25).abs() < 1e-5 && (end[0] - 0.75).abs() < 1e-5);
+                Action::DeselectAll
+            }),
+        }));
+        viewer.layout(Rect::new(20., 40., 640., 480.));
+        let canvas = viewer.canvas_rect();
+        let point =
+            |x: f32| Point::new(canvas.x + x * canvas.width, canvas.y + 0.5 * canvas.height);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let down = UiEvent::MouseDown {
+            position: point(0.25),
+            button: MouseButton::Left,
+            modifiers: Modifiers { alt: true, ctrl: true, ..Modifiers::none() },
+        };
+        let up = UiEvent::MouseUp {
+            position: point(0.75),
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        viewer.event(&down, &mut ctx);
+        viewer.event(&UiEvent::FocusLost, &mut ctx);
+        viewer.event(&up, &mut ctx);
+        assert!(actions.borrow().is_empty());
+        viewer.event(&down, &mut ctx);
+        assert!(viewer.sample_drag.is_some());
+        assert!(actions.borrow().is_empty());
+        viewer.event(&up, &mut ctx);
+        assert!(viewer.sample_drag.is_none());
+        assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
+    }
+
+    #[test]
+    fn power_window_rotated_reflection_drags_the_original_rectangle_corner() {
+        use std::rc::Rc;
+        let edits = Rc::new(RefCell::new(Vec::new()));
+        let captured = edits.clone();
+        let mut viewer = ViewerSurface::new("Reflected", 1920, 1080)
+            .with_power_window(ViewerPowerWindow {
+                sequence_from_source: [0., -0.4, 0.8, -0.5, 0., 0.75],
+                shape: ViewerPowerWindowShape::Rectangle {
+                    x: 0.25,
+                    y: 0.25,
+                    width: 0.25,
+                    height: 0.25,
+                    corner_radius: 0.03,
+                },
+                editable: true,
+            })
+            .on_power_window_edit(move |shape| {
+                captured.borrow_mut().push(shape);
+                Action::DeselectAll
+            });
+        viewer.layout(Rect::new(30., 70., 800., 520.));
+        let canvas = viewer.canvas_rect();
+        let screen = |x, y| Point::new(canvas.x + x * canvas.width, canvas.y + y * canvas.height);
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let down = |position| UiEvent::MouseDown {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        viewer.event(&down(screen(0.25, 0.25)), &mut ctx);
+        assert!(ctx.requests.pointer_capture.is_none());
+        viewer.event(&down(screen(0.7, 0.625)), &mut ctx);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Capture(viewer.id()))
+        );
+        let end = screen(0.75, 0.6875);
+        viewer.event(
+            &UiEvent::MouseMove { position: end, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert!(edits.borrow().is_empty());
+        viewer.event(
+            &UiEvent::MouseUp {
+                position: end,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
+        let ViewerPowerWindowShape::Rectangle { x, y, width, height, corner_radius } =
+            edits.borrow()[0].clone()
+        else {
+            panic!("must preserve the source shape type")
+        };
+        assert!((x - 0.125).abs() < 1e-6 && (y - 0.125).abs() < 1e-6);
+        assert!((width - 0.375).abs() < 1e-6 && (height - 0.375).abs() < 1e-6);
+        assert_eq!(corner_radius, 0.03);
+    }
+
+    #[test]
     fn power_window_drag_captures_pointer_and_dispatches_once_on_release() {
         let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
             .with_power_window(ViewerPowerWindow {
+                sequence_from_source: [1., 0., 0., 0., 1., 0.],
                 shape: ViewerPowerWindowShape::Rectangle {
                     x: 0.2,
                     y: 0.2,
@@ -2495,6 +3131,116 @@ mod tests {
     }
 
     #[test]
+    fn power_window_selection_moves_only_selected_anchors_and_drops_stale_capture() {
+        use std::rc::Rc;
+
+        let anchor = |position| ViewerPowerWindowBezierPoint {
+            position,
+            control_in: [0.0, 0.0],
+            control_out: [0.01, 0.01],
+        };
+        let initial = vec![anchor([0.2, 0.2]), anchor([0.5, 0.3]), anchor([0.8, 0.8])];
+        let window = ViewerPowerWindow {
+            sequence_from_source: [1., 0., 0., 0., 1., 0.],
+            shape: ViewerPowerWindowShape::Bezier { points: initial.clone(), closed: true },
+            editable: true,
+        };
+        for mode in [
+            ViewerMaskSelectionMode::Rectangle,
+            ViewerMaskSelectionMode::Lasso,
+        ] {
+            let commits = Rc::new(RefCell::new(Vec::new()));
+            let committed_shapes = Rc::clone(&commits);
+            let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
+                .with_power_window(window.clone())
+                .with_mask_selection_mode(mode)
+                .on_power_window_edit(move |shape| {
+                    committed_shapes.borrow_mut().push(shape);
+                    Action::DeselectAll
+                });
+            viewer.layout(Rect::new(0.0, 0.0, 500.0, 320.0));
+            let canvas = viewer.canvas_rect();
+            let at = |x, y| Point::new(canvas.x + canvas.width * x, canvas.y + canvas.height * y);
+            let actions = RefCell::new(Vec::new());
+            let dispatch = |action| actions.borrow_mut().push(action);
+            let mut focus = DummyFocus;
+            let mut shortcut = DummyShortcut;
+            let mut tooltip = DummyTooltip;
+            let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+            let shift = Modifiers { shift: true, ..Modifiers::none() };
+            let down = |position, modifiers| UiEvent::MouseDown {
+                position,
+                modifiers,
+                button: MouseButton::Left,
+            };
+            let movement = |position, modifiers| UiEvent::MouseMove { position, modifiers };
+            let up = |position, modifiers| UiEvent::MouseUp {
+                position,
+                modifiers,
+                button: MouseButton::Left,
+            };
+            let none = Modifiers::none();
+
+            viewer.event(&down(at(0.12, 0.12), shift), &mut ctx);
+            assert_eq!(
+                ctx.requests.pointer_capture,
+                Some(PointerCaptureRequest::Capture(viewer.id()))
+            );
+            if mode == ViewerMaskSelectionMode::Lasso {
+                for position in [at(0.65, 0.12), at(0.65, 0.42), at(0.12, 0.42)] {
+                    viewer.event(&movement(position, shift), &mut ctx);
+                }
+                viewer.event(&up(at(0.12, 0.12), shift), &mut ctx);
+            } else {
+                viewer.event(&up(at(0.65, 0.42), shift), &mut ctx);
+            }
+            assert_eq!(
+                ctx.requests.pointer_capture,
+                Some(PointerCaptureRequest::Release(viewer.id()))
+            );
+            assert_eq!(viewer.selected_power_window_anchors(), Some(&[0, 1][..]));
+            assert!(actions.borrow().is_empty());
+
+            viewer.event(&down(at(0.2, 0.2), none), &mut ctx);
+            viewer.event(&movement(at(0.25, 0.26), none), &mut ctx);
+            assert!(actions.borrow().is_empty());
+            viewer.event(&up(at(0.3, 0.28), none), &mut ctx);
+            assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
+            let shapes = commits.borrow();
+            let [ViewerPowerWindowShape::Bezier { points, closed: true }] = shapes.as_slice()
+            else {
+                panic!("expected a single closed path edit");
+            };
+            for (point, original) in points[..2].iter().zip(&initial) {
+                assert!((point.position[0] - original.position[0] - 0.1).abs() < 1.0e-6);
+                assert!((point.position[1] - original.position[1] - 0.08).abs() < 1.0e-6);
+                assert_eq!(point.control_in, original.control_in);
+                assert_eq!(point.control_out, original.control_out);
+            }
+            assert_eq!(points[2], initial[2]);
+            drop(shapes);
+
+            viewer.event(&down(at(0.3, 0.28), none), &mut ctx);
+            assert_eq!(
+                ctx.requests.pointer_capture,
+                Some(PointerCaptureRequest::Capture(viewer.id()))
+            );
+            viewer.replace_power_window_projection(Some((
+                ViewerPowerWindow { editable: false, ..window.clone() },
+                Box::new(|_| Action::DeselectAll),
+            )));
+            ctx.requests.pointer_capture = None;
+            viewer.event(&up(at(0.4, 0.4), none), &mut ctx);
+            assert_eq!(
+                ctx.requests.pointer_capture,
+                Some(PointerCaptureRequest::Release(viewer.id()))
+            );
+            assert_eq!(viewer.selected_power_window_anchors(), Some(&[][..]));
+            assert_eq!(actions.borrow().len(), 1);
+        }
+    }
+
+    #[test]
     fn alt_click_on_bezier_segment_commits_one_insert_without_pointer_capture() {
         let point = |x| ViewerPowerWindowBezierPoint {
             position: [x, 0.5],
@@ -2503,6 +3249,7 @@ mod tests {
         };
         let mut viewer = ViewerSurface::new("Scene 01", 1920, 1080)
             .with_power_window(ViewerPowerWindow {
+                sequence_from_source: [1., 0., 0., 0., 1., 0.],
                 shape: ViewerPowerWindowShape::Bezier {
                     points: vec![point(0.2), point(0.8)],
                     closed: false,
@@ -2536,6 +3283,99 @@ mod tests {
         );
         assert_eq!(actions.borrow().as_slice(), &[Action::DeselectAll]);
         assert_eq!(ctx.requests.pointer_capture, None);
+    }
+
+    #[test]
+    fn reshape_correspondence_insert_shift_drag_and_cancel_use_projected_arcs() {
+        use correspondence::{ViewerContourVertex, ViewerCorrespondence};
+        use mondrian_core::MaskCorrespondencePoints;
+        use std::rc::Rc;
+
+        let transform = ViewerClipTransform {
+            frame_extent: [100.; 2],
+            position: [50.; 2],
+            scale: [1.; 2],
+            rotation_degrees: 90.,
+            anchor: [50.; 2],
+            editable: true,
+        };
+        let path: Arc<[_]> = [[10., 10.], [90., 10.], [90., 90.], [10., 90.], [10., 10.]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, local)| ViewerContourVertex { local, arc: i as f64 / 4. })
+            .collect();
+        let mut viewer = ViewerSurface::new("Pairs", 100, 100)
+            .with_clip_transform(transform)
+            .on_clip_transform_edit(|_| panic!("unexpected transform gesture"));
+        viewer.layout(Rect::new(0., 0., 500., 420.));
+        let edits = Rc::new(RefCell::new(Vec::<MaskCorrespondencePoints>::new()));
+        let project = |viewer: &mut ViewerSurface, points| {
+            let recorded = edits.clone();
+            let model = ViewerCorrespondence {
+                transform,
+                paths: [path.clone(), path.clone()],
+                points,
+            };
+            viewer.replace_correspondence_projection(Some((
+                model,
+                Box::new(move |value| {
+                    recorded.borrow_mut().push(value);
+                    Action::DeselectAll
+                }),
+            )));
+        };
+        project(&mut viewer, MaskCorrespondencePoints::default());
+        let canvas = viewer.canvas_rect();
+        let start = Point::new(canvas.x + 0.9 * canvas.width, canvas.center().y);
+        let end = Point::new(canvas.center().x, canvas.y + 0.9 * canvas.height);
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut ctx = make_event_ctx(&mut focus, &mut shortcut, &mut tooltip, &dispatch);
+        let down = UiEvent::MouseDown {
+            position: start,
+            button: MouseButton::Left,
+            modifiers: Modifiers { shift: true, ..Modifiers::none() },
+        };
+        let up = |position| UiEvent::MouseUp {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        };
+        assert_eq!(viewer.event(&down, &mut ctx), EventResult::Handled);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Capture(viewer.id()))
+        );
+        assert!(actions.borrow().is_empty());
+        viewer.event(&up(start), &mut ctx);
+        let initial = edits.borrow()[0].clone();
+        assert!((initial.points()[0].source - 0.125).abs() < 1e-6);
+        project(&mut viewer, initial.clone());
+        viewer.event(&down, &mut ctx);
+        viewer.event(
+            &UiEvent::MouseMove { position: end, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        viewer.event(
+            &UiEvent::KeyDown { key: KeyCode::Escape, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Release(viewer.id()))
+        );
+        viewer.event(&up(end), &mut ctx);
+        assert_eq!(actions.borrow().len(), 1);
+        viewer.event(&down, &mut ctx);
+        viewer.event(&up(end), &mut ctx);
+        assert_eq!(actions.borrow().len(), 2);
+        let point = edits.borrow()[1].points()[0];
+        assert_eq!(point.id, initial.points()[0].id);
+        assert_eq!(point.source, initial.points()[0].source);
+        assert!((point.destination - 0.375).abs() < 1e-6);
     }
 
     #[test]

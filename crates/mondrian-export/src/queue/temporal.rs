@@ -9,60 +9,19 @@ pub(super) fn resolve_export_temporal_batches(
     use mondrian_effects::EffectProcessorControl;
 
     let node = inputs.node();
-    let materialization = node.materialization_contract();
     let color_context = node.color_context().clone();
     let resolution = node.execution_resolution();
+    let working_color_space = color_context.working_color_space();
     let mut layers = HashMap::with_capacity(batches.len());
     for batch in batches {
         if context.cancellation.is_canceled() {
             return Err("export temporal dependency preparation was canceled".to_owned());
         }
-        let mut source_resolution = None;
-        let mut source_to_display_affine = None;
-        let mut resolved = Vec::with_capacity(batch.source_demands().len());
-        for demand in batch.source_demands() {
-            let (frame, current_source_resolution, current_source_to_display_affine) =
-                resolve_export_temporal_source(
-                    context,
-                    inputs,
-                    materialization,
-                    &color_context,
-                    resolution,
-                    batch,
-                    demand,
-                    decode_cache,
-                )?;
-            if source_resolution
-                .replace(current_source_resolution)
-                .is_some_and(|previous| previous != current_source_resolution)
-            {
-                return Err(format!(
-                    "Clip {} temporal requests resolved with inconsistent authoring extents",
-                    batch.placement().clip_id
-                ));
-            }
-            if source_to_display_affine
-                .replace(current_source_to_display_affine)
-                .is_some_and(|previous| previous != current_source_to_display_affine)
-            {
-                return Err(format!(
-                    "Clip {} temporal requests resolved with inconsistent picture geometry",
-                    batch.placement().clip_id
-                ));
-            }
-            resolved.push((
-                demand.effect_request,
-                export_temporal_tile(&frame, demand.effect_request, context.cancellation)?,
-            ));
-        }
-        let source_identity =
-            export_temporal_source_identity(context, inputs, batch, &color_context)?;
-        let mut prepared = PreparedTemporalFrameSet::prepare(
-            source_identity,
-            batch.effect_demands().clone(),
-            resolved,
-        )
-        .map_err(|error| format!("export temporal frame set is invalid: {error}"))?;
+        let PreparedExportTemporalSources {
+            frames: mut prepared,
+            mut source_resolution,
+            mut source_to_display_affine,
+        } = prepare_export_temporal_sources(context, inputs, batch, decode_cache)?;
         let owner = node.evaluation().execution_request();
         let plan = processor_sources::clip_input_plan(
             node.program(),
@@ -89,65 +48,97 @@ pub(super) fn resolve_export_temporal_batches(
                 .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
         };
         let mut control = EffectProcessorControl::new(&mut checkpoint);
+        let mut auxiliary = auxiliary::prepare_temporal_rasters(
+            inputs,
+            batch,
+            context,
+            decode_cache,
+            &mut control,
+            |picture| {
+                if batch.source_demands().is_empty() {
+                    source_resolution = Some(picture.source_resolution);
+                    source_to_display_affine =
+                        Some(picture.picture_geometry.source_to_display_affine());
+                }
+            },
+            None,
+        )?;
         control.bind_observation(context.visual_session.composite_scratch.processor_observation());
-        let session = &mut context.visual_session;
-        let cpu = session.composite_scratch.cpu_visual_execution_lease();
-        let scratch = &mut session.composite_scratch;
-        let mut run = |control: &mut EffectProcessorControl<'_>| {
-            scratch.execute_prepared_temporal_batch_with_control(batch, &mut prepared, control)
-        };
-        let output = if let Some(plan) = plan {
-            let mut sources = ExportProcessorSources::new(
-                owner,
-                &cpu,
-                context.media,
-                &color_context,
-                decode_cache,
-                context.input_color_counts.as_deref_mut(),
-                context.stage_diagnostics.as_deref_mut(),
-            );
-            sources.retain_temporal_working_sources(&mut session.temporal_working_sources);
-            let authority = sources.authority.clone();
-            let mut sources = processor_sources::ExportTimelineProcessorSources {
-                sources: &mut sources,
-                visual: &session.prepared_visual,
-                decode: &mut session.decode_context,
-                titles: &mut session.title_rasterizer,
-                node,
-                cpu,
-            };
-            let mut inputs = mondrian_renderer::TimelineProcessorInputExecution::with_sources(
-                authority,
-                &mut sources,
-            );
-            inputs
-                .with_clip_inputs(
-                    &plan,
-                    None,
-                    color_context.working_color_space(),
-                    &mut control,
-                    run,
-                )
-                .map_err(|error| format!("export temporal input service failed: {error}"))?
+        let device_output = if context.visual_session.scheduling_displacement_map
+            || !context.visual_session.resource_policy.opportunistic_gpu_acceleration
+        {
+            // A Map is a scheduling input, never a failed device attempt.
+            None
+        } else if plan.is_some() {
+            // A batch that resolves its upstream input lazily during execution
+            // has no frozen source set to upload; keep the scalar route.
+            record_temporal_cpu_fallback(context);
+            None
         } else {
-            run(&mut control)
-        }
-        .map_err(|error| format!("export temporal Effect execution failed: {error}"))?;
-        let tile = output.tile();
-        if tile.roi() != tile.frame_extent().full_frame_roi() {
-            return Err(
-                "export temporal execution did not produce the required full-frame result"
-                    .to_owned(),
-            );
-        }
-        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-            sampling: tile.sampling(),
-            width: tile.frame_extent().width(),
-            height: tile.frame_extent().height(),
-            data: tile.pixels().to_vec(),
-            color_space: color_context.working_color_space(),
-        });
+            try_export_temporal_device_schedule(
+                context,
+                batch,
+                &mut prepared,
+                auxiliary.as_mut(),
+                working_color_space,
+            )
+        };
+        let output = if let Some(output) = device_output {
+            output
+        } else {
+            let session = &mut context.visual_session;
+            let cpu = session.composite_scratch.cpu_visual_execution_lease();
+            let scratch = &mut session.composite_scratch;
+            let mut run = |control: &mut EffectProcessorControl<'_>| {
+                if let Some(auxiliary) = auxiliary.as_mut() {
+                    scratch.execute_temporal_batch_with_auxiliary(
+                        batch,
+                        &mut prepared,
+                        auxiliary,
+                        control,
+                    )
+                } else {
+                    scratch.execute_prepared_temporal_batch_with_control(
+                        batch,
+                        &mut prepared,
+                        control,
+                    )
+                }
+            };
+            if let Some(plan) = plan {
+                let mut sources = ExportProcessorSources::new(
+                    owner,
+                    &cpu,
+                    context.media,
+                    &color_context,
+                    decode_cache,
+                    context.input_color_counts.as_deref_mut(),
+                    context.stage_diagnostics.as_deref_mut(),
+                );
+                sources.retain_temporal_working_sources(&mut session.temporal_working_sources);
+                let authority = sources.authority.clone();
+                let mut sources = processor_sources::ExportTimelineProcessorSources {
+                    sources: &mut sources,
+                    visual: &session.prepared_visual,
+                    decode: &mut session.decode_context,
+                    titles: &mut session.title_rasterizer,
+                    node,
+                    cpu,
+                };
+                let mut inputs = mondrian_renderer::TimelineProcessorInputExecution::with_sources(
+                    authority,
+                    &mut sources,
+                );
+                inputs
+                    .with_clip_inputs(&plan, None, working_color_space, &mut control, run)
+                    .map_err(|error| format!("export temporal input service failed: {error}"))?
+            } else {
+                run(&mut control)
+            }
+            .map_err(|error| format!("export temporal Effect execution failed: {error}"))?
+        };
+        let frame = CpuColorFrame::from_temporal_tile(output.into_tile(), working_color_space)
+            .map_err(|reason| format!("export {reason}"))?;
         let layer = PreparedExportTemporalLayer {
             frame,
             source_resolution: source_resolution.unwrap_or(resolution),
@@ -162,6 +153,152 @@ pub(super) fn resolve_export_temporal_batches(
         }
     }
     Ok(layers)
+}
+
+pub(super) struct PreparedExportTemporalSources {
+    pub(super) frames: PreparedTemporalFrameSet,
+    pub(super) source_resolution: Option<Resolution>,
+    pub(super) source_to_display_affine: Option<[f32; 6]>,
+}
+
+pub(super) fn prepare_export_temporal_sources(
+    context: &mut ExportFrameRenderContext<'_>,
+    inputs: &ExportNodeInputs<'_>,
+    batch: &TimelineTemporalDemandBatch,
+    decode_cache: &mut HashMap<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>,
+) -> Result<PreparedExportTemporalSources, String> {
+    let node = inputs.node();
+    let materialization = node.materialization_contract();
+    let color_context = node.color_context();
+    let resolution = node.execution_resolution();
+    let mut source_resolution = None;
+    let mut source_to_display_affine = None;
+    let mut resolved = Vec::with_capacity(batch.source_demands().len());
+    for demand in batch.source_demands() {
+        let (frame, current_source_resolution, current_source_to_display_affine) =
+            resolve_export_temporal_source(
+                context,
+                inputs,
+                materialization,
+                color_context,
+                resolution,
+                batch,
+                demand,
+                decode_cache,
+            )?;
+        if source_resolution
+            .replace(current_source_resolution)
+            .is_some_and(|previous| previous != current_source_resolution)
+        {
+            return Err(format!(
+                "Clip {} temporal requests resolved with inconsistent authoring extents",
+                batch.placement().clip_id
+            ));
+        }
+        if source_to_display_affine
+            .replace(current_source_to_display_affine)
+            .is_some_and(|previous| previous != current_source_to_display_affine)
+        {
+            return Err(format!(
+                "Clip {} temporal requests resolved with inconsistent picture geometry",
+                batch.placement().clip_id
+            ));
+        }
+        resolved.push((
+            demand.effect_request,
+            export_temporal_tile(&frame, demand.effect_request, context.cancellation)?,
+        ));
+    }
+    let source_identity = export_temporal_source_identity(context, inputs, batch, color_context)?;
+    let frames = PreparedTemporalFrameSet::prepare(
+        source_identity,
+        batch.effect_demands().clone(),
+        resolved,
+    )
+    .map_err(|error| format!("export temporal frame set is invalid: {error}"))?;
+    Ok(PreparedExportTemporalSources {
+        frames,
+        source_resolution,
+        source_to_display_affine,
+    })
+}
+
+/// Device attempt for one frozen temporal demand batch.
+///
+/// The host keeps the scalar executor whenever this refuses. Nothing is
+/// published from a partially recorded schedule, so a device refusal and a
+/// missing auxiliary raster both degrade to the exact CPU route.
+fn try_export_temporal_device_schedule(
+    context: &mut ExportFrameRenderContext<'_>,
+    batch: &TimelineTemporalDemandBatch,
+    frames: &mut PreparedTemporalFrameSet,
+    auxiliary: Option<&mut mondrian_effects::PreparedTemporalAuxiliarySet>,
+    working_color_space: mondrian_core::WorkingColorSpace,
+) -> Option<mondrian_effects::EffectTemporalExecutionOutput> {
+    use mondrian_effects::{EffectTemporalFrameProvider, PreparedTemporalAuxiliarySet};
+
+    let schedule = match batch.execution().plan_gpu_execution() {
+        Ok(schedule) => schedule,
+        Err(blocker) => {
+            tracing::debug!(reason = %blocker, "Export temporal batch keeps the scalar executor");
+            record_temporal_cpu_fallback(context);
+            return None;
+        }
+    };
+    let mut empty_auxiliary;
+    let auxiliary = match auxiliary {
+        Some(auxiliary) => auxiliary,
+        None => {
+            let identity = match frames.source_identity() {
+                Ok(identity) => identity,
+                Err(error) => {
+                    tracing::debug!(reason = %error, "Export temporal batch has no source identity");
+                    record_temporal_cpu_fallback(context);
+                    return None;
+                }
+            };
+            match PreparedTemporalAuxiliarySet::prepare(
+                identity,
+                schedule.request().generation(),
+                std::iter::empty(),
+            ) {
+                Ok(empty) => {
+                    empty_auxiliary = empty;
+                    &mut empty_auxiliary
+                }
+                Err(error) => {
+                    tracing::debug!(reason = %error, "Export temporal batch has no auxiliary set");
+                    record_temporal_cpu_fallback(context);
+                    return None;
+                }
+            }
+        }
+    };
+    match context.visual_session.gpu_output.execute_temporal_schedule(
+        &schedule,
+        frames,
+        auxiliary,
+        working_color_space,
+        context.cancellation,
+    ) {
+        Ok(executed) => {
+            let dispatches = executed.dispatches() as u64;
+            let readbacks = executed.readbacks() as u64;
+            let diagnostics = &mut context.visual_session.visual_diagnostics;
+            diagnostics.temporal_gpu_schedules =
+                diagnostics.temporal_gpu_schedules.saturating_add(1);
+            diagnostics.temporal_gpu_dispatches =
+                diagnostics.temporal_gpu_dispatches.saturating_add(dispatches);
+            diagnostics.temporal_gpu_readbacks =
+                diagnostics.temporal_gpu_readbacks.saturating_add(readbacks);
+            Some(executed.into_output())
+        }
+        Err(reason) => {
+            tracing::debug!(?reason, "Export temporal batch keeps the scalar executor");
+            record_temporal_cpu_fallback(context);
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,6 +362,7 @@ fn resolve_export_temporal_source(
             )
         }
         TimelineTemporalSource::Media {
+            analysis,
             asset_id,
             source_sample,
             color_space_override,
@@ -233,6 +371,7 @@ fn resolve_export_temporal_source(
             auto_tone_map,
         } => {
             let plan = TimelineMediaPlan {
+                analysis: analysis.clone(),
                 placement: demand.placement,
                 asset_id: *asset_id,
                 color_space_override: *color_space_override,
@@ -468,6 +607,7 @@ fn export_temporal_source_identity(
                 picture_overrides,
                 alpha_interpretation,
                 auto_tone_map,
+                ..
             } => {
                 hasher.update([0]);
                 hasher.update(asset_id.0.as_bytes());

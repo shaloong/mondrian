@@ -181,6 +181,7 @@ pub(super) fn node_layout(
     uses: &mut HashMap<EffectGraphNodeId, usize>,
     scope: &mut FloatProcessorExecution<'_>,
     peak: &mut usize,
+    auxiliary: &[crate::AuxiliaryFloatLayout],
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<Layout, EffectFloatExecutionError> {
     match &node.kind {
@@ -219,10 +220,11 @@ pub(super) fn node_layout(
                 )
             } else {
                 let source = image_values::tightened_layout(source)?;
-                image_values::with_format(
+                let layout = image_values::with_format(
                     source,
                     source.format().with_alpha(mondrian_core::ColorFrameAlpha::StraightCoverage),
-                )
+                )?;
+                super::spatial::output_layout(node, layout, extent)
             }
         }
         EffectGraphNodeKind::MaskSource { .. } => {
@@ -289,10 +291,61 @@ pub(super) fn node_layout(
                 EffectGraphNodeKind::MaskCombine { mask_op, .. } => {
                     ScalarImageJoin::Masks(*mask_op)
                 }
-                EffectGraphNodeKind::MatteMix { .. } => ScalarImageJoin::Matte,
+                EffectGraphNodeKind::MatteMix { amount, .. } => {
+                    ScalarImageJoin::Matte { amount: *amount }
+                }
                 _ => unreachable!(),
             };
             image_values::join_layout(inputs[0], inputs[1..].iter().copied(), &kind, control)
+        }
+        EffectGraphNodeKind::ExternalInput { slot, .. } => {
+            let binding = auxiliary.iter().find(|binding| binding.slot == *slot).ok_or(
+                EffectFloatExecutionError::AuxiliaryInput(
+                    crate::EffectExecutionError::AuxiliaryFrameMissing { slot: *slot },
+                ),
+            )?;
+            Ok(Layout::new(
+                Some((binding.extent, [0, 0])),
+                binding.format,
+                binding.sampling,
+            )?)
+        }
+        EffectGraphNodeKind::PreviewWindow { original, processed, .. } => {
+            let mut image = buffers.take_layout(uses, *original, scope, peak, control)?;
+            let _ = buffers.take_layout(uses, *processed, scope, peak, control)?;
+            if image_domain_transition_reads_pixels(compiled, Some(node.id), *original) {
+                image = image_values::tightened_layout(image)?;
+                image = transition(compiled, Some(node.id), *original, image)?;
+            }
+            let image = image_values::tightened_layout(image)?;
+            image_values::coverage_layout(image)
+        }
+        EffectGraphNodeKind::GrainSampleBoxes { input, .. } => {
+            let mut image = buffers.take_layout(uses, *input, scope, peak, control)?;
+            if image_domain_transition_reads_pixels(compiled, Some(node.id), *input) {
+                image = image_values::tightened_layout(image)?;
+                image = transition(compiled, Some(node.id), *input, image)?;
+            }
+            let image = image_values::tightened_layout(image)?;
+            image_values::coverage_layout(image)
+        }
+        EffectGraphNodeKind::AuxiliaryEffect { input, op, output_matte, .. } => {
+            let mut image = buffers.take_layout(uses, *input, scope, peak, control)?;
+            if image_domain_transition_reads_pixels(compiled, Some(node.id), *input) {
+                image = image_values::tightened_layout(image)?;
+                image = transition(compiled, Some(node.id), *input, image)?;
+            }
+            let image = image_values::tightened_layout(image)?;
+            super::spatial::auxiliary_layout(node, image, extent, op, *output_matte)
+        }
+        EffectGraphNodeKind::MultiSource { input, .. } => {
+            let mut image = buffers.take_layout(uses, *input, scope, peak, control)?;
+            if image_domain_transition_reads_pixels(compiled, Some(node.id), *input) {
+                image = image_values::tightened_layout(image)?;
+                image = transition(compiled, Some(node.id), *input, image)?;
+            }
+            let image = image_values::tightened_layout(image)?;
+            image_values::coverage_layout(image)
         }
     }
 }

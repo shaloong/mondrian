@@ -16,8 +16,8 @@ use crate::automation::PropertyBag;
 use crate::effect_data::EffectNode;
 use crate::mask_data::MaskComponent;
 use crate::types::{
-    AssetId, BlendMode, ClipId, Color, ColorSpace, Rational, SequenceId, VideoTransitionId,
-    WorkingColorSpace,
+    AssetId, BlendMode, ClipId, Color, ColorSpace, Rational, SequenceId, TrackId,
+    VideoTransitionId, WorkingColorSpace,
 };
 use crate::{
     BasicTitle, Result, SequenceRevision, SmpteTimecodeReference, SourceSampleTarget, TimelineTime,
@@ -829,6 +829,43 @@ pub trait RenderPlanSource {
 
     /// Time base of the sequence.
     fn source_time_base(&self) -> Rational;
+
+    /// Author raster of the owning Sequence.
+    fn source_resolution(&self) -> crate::Resolution;
+
+    /// Editable metadata from the selected video track at the current editorial cut.
+    fn title_clip_info_at<'a>(
+        &'a self,
+        time: TimelineTime,
+        info: crate::TitleClipInfo,
+        title_assets: Option<&'a crate::TitleAssetMetadata>,
+    ) -> Result<Option<&'a str>>;
+
+    /// Find the editorial clock of the first eligible active video Clip.
+    fn metadata_source_timecode_at(
+        &self,
+        time: TimelineTime,
+        track: Option<TrackId>,
+    ) -> Result<Option<crate::TitleMediaTimecodeSample>>;
+
+    /// Find the recording clock of the first eligible active audio Component.
+    fn metadata_sound_timecode_at(
+        &self,
+        time: TimelineTime,
+        track: Option<TrackId>,
+        title_assets: &crate::TitleAssetMetadata,
+    ) -> Result<Option<crate::TitleSoundTimecodeSample>>;
+
+    /// Timecode origin and counting convention of the owner Sequence.
+    fn source_timeline_display(&self) -> crate::TimelineDisplaySettings;
+
+    /// Sample a media Clip's editorial timecode without materializing its pixels.
+    fn sample_title_media_timecode(
+        &self,
+        clip_id: ClipId,
+        sequence_time: TimelineTime,
+        retime: crate::VisualSourceRetime,
+    ) -> Result<Option<crate::TitleMediaTimecodeSample>>;
 
     /// Linear-light working color space in which clip effects execute.
     fn source_working_color_space(&self) -> WorkingColorSpace;

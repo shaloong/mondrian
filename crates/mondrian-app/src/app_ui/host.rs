@@ -1736,8 +1736,9 @@ impl AppUiHost {
             media_asset_mutations_changed,
             proxy_generation_changed,
             visual_tracking_changed,
+            clip_analysis_changed,
         ) = if project_execution_frozen {
-            (false, false, false, false)
+            (false, false, false, false, false)
         } else {
             let mut state = self.app_state.borrow_mut();
             (
@@ -1745,6 +1746,7 @@ impl AppUiHost {
                 state.poll_media_asset_mutations(),
                 state.poll_proxy_generation(),
                 state.poll_visual_tracking(),
+                state.poll_clip_analysis(),
             )
         };
         let export_queue_changed = self.app_state.borrow_mut().poll_export_queue();
@@ -1801,6 +1803,7 @@ impl AppUiHost {
             || media_asset_mutations_changed
             || proxy_generation_changed
             || visual_tracking_changed
+            || clip_analysis_changed
             || portable_package_changed
             || thumbnails_changed
             || waveform_changed;
@@ -1816,15 +1819,26 @@ impl AppUiHost {
         outcome.repaint_required |= self.parametric_backgrounds.poll();
         outcome.repaint_required |= self.root.expire_notifications(Instant::now());
         outcome.quit_requested = quit_requested;
-        if !full_model_changed {
-            if preview_outcome.visible_change {
-                self.refresh_if_dirty(bounds);
-            }
+        if full_model_changed {
+            self.mark_dirty();
+        }
+        // A Late receipt closes this presentation opportunity. An unrelated
+        // catalog or thumbnail completion must not synchronously request its
+        // successor. Keep the dirty flags for the scheduled redraw.
+        if preview_outcome
+            .accepted_delivery
+            .is_some_and(|delivery| delivery.kind() == mondrian_playback::FrameDeliveryKind::Late)
+            && self.app_state.borrow().is_playing()
+        {
+            outcome.repaint_required |= self.needs_ui_redraw();
             return outcome;
         }
-        self.mark_dirty();
-        self.refresh_if_dirty(bounds);
-        self.sync_playback_feedback_from_viewer();
+        if full_model_changed || preview_outcome.visible_change {
+            self.refresh_if_dirty(bounds);
+        }
+        if full_model_changed {
+            self.sync_playback_feedback_from_viewer();
+        }
         outcome
     }
 
@@ -2304,6 +2318,22 @@ impl AppUiHost {
                 action => action,
             };
 
+            // Resolve the gesture against the current selection before testing
+            // authoring permissions. Local overlay changes only need layout.
+            if self.app_state.borrow_mut().try_set_repair_preference(&action) {
+                self.mark_dirty();
+                needs_layout = true;
+                continue;
+            }
+            let action =
+                match self.root.try_handle_mask_editor_action(&action, &self.app_state.borrow()) {
+                    None => action,
+                    Some(Some(author_action)) => author_action,
+                    Some(None) => {
+                        needs_layout = true;
+                        continue;
+                    }
+                };
             let action = match self.root.try_handle_resource_action(
                 &action,
                 &self.app_state.borrow(),
@@ -2348,6 +2378,24 @@ impl AppUiHost {
                 continue;
             }
 
+            if let Action::Custom { namespace, name, payload } = &action
+                && namespace == APP_SHELL_NAMESPACE
+                && name == crate::app::clip_analysis::qualifier_pick::ACTION
+            {
+                let mut state = self.app_state.borrow_mut();
+                if let Ok(pick) = serde_json::from_value(payload.clone())
+                    && let Err(error) = state.start_qualifier_pick(pick)
+                {
+                    state.set_status_hint(
+                        AppMessage::new("viewer-qualifier-failed")
+                            .with_text("err", error.to_string()),
+                        true,
+                    );
+                }
+                self.mark_dirty();
+                needs_layout = true;
+                continue;
+            }
             let action = match action {
                 Action::Custom { namespace, name, .. }
                     if namespace == APP_SHELL_NAMESPACE

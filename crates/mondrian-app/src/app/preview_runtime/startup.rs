@@ -286,7 +286,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             visual_terminal_candidates: RefCell::new(Vec::new()),
             visual_program_authoring_session: Cell::new(None),
             last_committed_relink: Cell::new(None),
-            visual_programs: RefCell::new(mondrian_renderer::PreparedVisualProgramCache::default()),
+            visual_programs: RefCell::new(
+                mondrian_renderer::PreparedVisualProgramCache::for_auxiliary_preview(),
+            ),
+            grain_calibration: RefCell::default(),
+            title_assets: RefCell::default(),
             future_media_window: RefCell::new(request_scheduler::FutureMediaWindowCache::default()),
             still_affinity: RefCell::default(),
             visual_dependencies: PreviewVisualDependencyObserver::prepare(
@@ -296,6 +300,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             scratch: RefCell::new(TimelineCompositeScratch::default()),
             evaluation_working_set: RefCell::new(EvaluationWorkingSet::new()),
             evaluation_working_set_clock: Cell::new(0),
+            current_auxiliary_advisory: RefCell::new(None),
             last_color_rejection: RefCell::new(None),
             unavailability_evidence: RefCell::new(PreviewUnavailabilityEvidence::default()),
             display_snapshot: RefCell::new(None),

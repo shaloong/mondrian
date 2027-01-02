@@ -22,8 +22,8 @@ use mondrian_effects::{
     identity_compiled_effect_graph, CompiledEffectGraph, EffectExecutionContinuity,
     EffectExecutionSession, EffectFrameExtent, EffectPixelRoi, EffectTemporalExecutionError,
     EffectTemporalExecutionOutput, EffectTemporalExecutionRequest, EffectTemporalFrameDemandBatch,
-    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, EffectTemporalSpan,
-    PreparedEffectTemporalExecution, PreparedTemporalFrameSet,
+    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, PreparedEffectTemporalExecution,
+    PreparedTemporalFrameSet,
 };
 use std::sync::Arc;
 
@@ -64,6 +64,8 @@ pub struct TimelineTemporalSourceDemand {
 pub enum TimelineTemporalSource {
     /// File-backed media at one exact interpreted decode target.
     Media {
+        /// Frozen analysis constraints of the owning media clip.
+        analysis: Option<Arc<crate::clip_motion::AnalysisEvidence>>,
         /// Stable project asset identity.
         asset_id: AssetId,
         /// Exact source time after the Clip retime and optional interpretation
@@ -514,6 +516,24 @@ impl PreparedTimelineTemporalMediaInput {
         &self.media
     }
 
+    pub(crate) fn visit_auxiliary_demands<E>(
+        &self,
+        visit: impl FnMut(
+            crate::PreparedVisualAuxiliaryKey,
+            &Arc<CompiledEffectGraph>,
+            mondrian_effects::EffectTemporalAuxiliaryDemand,
+        ) -> Result<(), E>,
+        missing: impl Fn(mondrian_effects::EffectTemporalAuxiliaryDemand) -> E,
+    ) -> Result<(), E> {
+        visit_temporal_auxiliary_demands(
+            self.media.placement,
+            self.input.program.auxiliary_demands(),
+            |time| self.input.program.graph_at(time),
+            visit,
+            missing,
+        )
+    }
+
     /// Exact Clip instants and original mapped source samples, in DSP order.
     pub fn source_samples(
         &self,
@@ -550,6 +570,8 @@ pub struct TimelineFrameExecutionRequest {
     authority: TimelineFrameExecutionAuthority,
     frame_extent: EffectFrameExtent,
     output_roi: EffectPixelRoi,
+    auxiliary_clip: Option<TimelineClipExecutionRef>,
+    title_assets: Option<Arc<mondrian_core::TitleAssetMetadata>>,
 }
 
 /// One actual job's authority, separate from reusable semantic frame plans.
@@ -598,12 +620,27 @@ impl TimelineFrameExecutionRequest {
             authority: TimelineFrameExecutionAuthority::new(generation, continuity, cancellation),
             frame_extent,
             output_roi,
+            auxiliary_clip: None,
+            title_assets: None,
         }
     }
 
     /// Exact prepared-Sequence evaluation request.
     pub const fn evaluation(&self) -> &crate::TimelineEvaluationRequest {
         &self.evaluation
+    }
+
+    /// Bind file labels from the same host snapshot as this execution request.
+    pub fn with_title_assets(
+        mut self,
+        assets: Option<Arc<mondrian_core::TitleAssetMetadata>>,
+    ) -> Self {
+        self.title_assets = assets;
+        self
+    }
+
+    pub(crate) fn title_assets(&self) -> Option<&mondrian_core::TitleAssetMetadata> {
+        self.title_assets.as_deref()
     }
 
     /// Scheduler generation owning all prepared and executed work.
@@ -630,6 +667,16 @@ impl TimelineFrameExecutionRequest {
     pub const fn cancellation(&self) -> &ExecutionCancellationToken {
         self.authority.cancellation()
     }
+
+    /// Exact Clip-local input if this request prepares a standalone source.
+    pub const fn auxiliary_clip(&self) -> Option<TimelineClipExecutionRef> {
+        self.auxiliary_clip
+    }
+
+    pub(crate) fn with_auxiliary_clip(mut self, placement: TimelineClipExecutionRef) -> Self {
+        self.auxiliary_clip = Some(placement);
+        self
+    }
 }
 
 /// Immutable Clip input semantics carried through a resolved frame and into
@@ -652,6 +699,8 @@ pub struct PreparedTimelineClipInputPlan {
     // The actual entering title plane, which may be a finite-history union.
     // It is not the owner canvas or a rounded source-to-display transform.
     title_domain: Option<TimelineTemporalTitleImageDomain>,
+    auxiliary_clip: Option<TimelineClipExecutionRef>,
+    title_assets: Option<Arc<mondrian_core::TitleAssetMetadata>>,
 }
 
 mod clip_inputs;
@@ -807,6 +856,8 @@ impl PreparedTimelineClipInputPlan {
             && self.evaluation == other.evaluation
             && self.frame_extent == other.frame_extent
             && self.output_roi == other.output_roi
+            && self.auxiliary_clip == other.auxiliary_clip
+            && self.title_assets == other.title_assets
     }
 
     /// Test semantic membership in an existing prepared frame. Scheduling
@@ -1115,6 +1166,8 @@ impl PreparedTimelineClipInputPlan {
             authority: authority.clone(),
             frame_extent: self.frame_extent,
             output_roi: self.output_roi,
+            auxiliary_clip: self.auxiliary_clip,
+            title_assets: self.title_assets.clone(),
         }
     }
 
@@ -1152,6 +1205,21 @@ impl PreparedTimelineClipInputPlan {
 }
 
 impl PreparedTimelineFrameExecution {
+    pub(crate) fn for_clip_effect_input(
+        request: TimelineFrameExecutionRequest,
+        execution_plan: TimelineRenderPlan,
+    ) -> Self {
+        Self {
+            request,
+            execution_plan,
+            batches: Vec::new(),
+            temporal_media_inputs: Vec::new(),
+            temporal_nested_inputs: Vec::new(),
+            temporal_title_inputs: Vec::new(),
+            source_coverage_bytes: 0,
+        }
+    }
+
     /// Original title values and their exact source instants, before raster work.
     pub fn temporal_title_inputs(&self) -> &[PreparedTimelineTemporalTitleInput] {
         &self.temporal_title_inputs
@@ -1269,6 +1337,23 @@ impl PreparedTimelineFrameExecution {
         &self.batches
     }
 
+    /// Replace only the execution of each frozen batch. Keep the placement,
+    /// role, source requests, domain and frame-attempt authority intact.
+    pub(crate) fn try_bind_simulation_history<E>(
+        &mut self,
+        mut bind: impl FnMut(
+            TimelineClipExecutionRef,
+            &PreparedEffectTemporalExecution,
+        ) -> Result<PreparedEffectTemporalExecution, E>,
+    ) -> Result<(), E> {
+        for batch in &mut self.batches {
+            if batch.execution.needs_simulation_history() {
+                batch.execution = bind(batch.placement, &batch.execution)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Float32 coverage of bound batches. Media coverage is unknown until its
     /// producer-selected domain is bound; unbound frames cannot execute.
     pub const fn source_coverage_bytes(&self) -> u64 {
@@ -1365,6 +1450,73 @@ impl TimelineTemporalDemandBatch {
     pub fn source_demands(&self) -> &[TimelineTemporalSourceDemand] {
         &self.source_demands
     }
+
+    /// Visit only the auxiliaries used by the expanded graph, preserving author time.
+    pub fn visit_auxiliary_demands<E>(
+        &self,
+        visit: impl FnMut(
+            crate::PreparedVisualAuxiliaryKey,
+            &Arc<CompiledEffectGraph>,
+            mondrian_effects::EffectTemporalAuxiliaryDemand,
+        ) -> Result<(), E>,
+        missing: impl Fn(mondrian_effects::EffectTemporalAuxiliaryDemand) -> E,
+    ) -> Result<(), E> {
+        visit_temporal_auxiliary_demands(
+            self.placement,
+            self.execution.auxiliary_demands(),
+            |time| self.execution.graph_at(time),
+            visit,
+            missing,
+        )
+    }
+
+    /// Generation shared by the prepared main and auxiliary rasters.
+    pub const fn auxiliary_demands(&self) -> &mondrian_effects::EffectTemporalAuxiliaryDemandBatch {
+        self.execution.auxiliary_demands()
+    }
+
+    /// Exact frozen temporal execution these demands were prepared from.
+    pub const fn execution(&self) -> &mondrian_effects::PreparedEffectTemporalExecution {
+        &self.execution
+    }
+
+    /// Execute this batch with both already resolved source sets.
+    pub(crate) fn execute_with_auxiliary(
+        &self,
+        session: &mut EffectExecutionSession,
+        source: &mut PreparedTemporalFrameSet,
+        auxiliary: &mut mondrian_effects::PreparedTemporalAuxiliarySet,
+        control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
+        session.execute_prepared_temporal_f32_with_auxiliary(
+            &self.execution,
+            source,
+            auxiliary,
+            control,
+        )
+    }
+}
+
+fn visit_temporal_auxiliary_demands<'a, E>(
+    placement: TimelineClipExecutionRef,
+    demands: &mondrian_effects::EffectTemporalAuxiliaryDemandBatch,
+    graph_at: impl Fn(TimelineTime) -> Option<&'a Arc<CompiledEffectGraph>>,
+    mut visit: impl FnMut(
+        crate::PreparedVisualAuxiliaryKey,
+        &Arc<CompiledEffectGraph>,
+        mondrian_effects::EffectTemporalAuxiliaryDemand,
+    ) -> Result<(), E>,
+    missing: impl Fn(mondrian_effects::EffectTemporalAuxiliaryDemand) -> E,
+) -> Result<(), E> {
+    for &demand in demands.demands() {
+        let placement = TimelineClipExecutionRef { clip_time: demand.context_time(), ..placement };
+        let graph = graph_at(demand.context_time()).ok_or_else(|| missing(demand))?;
+        let key =
+            crate::PreparedVisualAuxiliaryKey::for_slot(graph, Some(placement), demand.slot())
+                .ok_or_else(|| missing(demand))?;
+        visit(key, graph, demand)?;
+    }
+    Ok(())
 }
 
 impl PreparedVisualProgram {
@@ -1405,6 +1557,8 @@ impl PreparedVisualProgram {
             source_context: None,
             composite_background: crate::TimelineCompositeBackground::default(),
             title_domain: None,
+            auxiliary_clip: owner.auxiliary_clip(),
+            title_assets: owner.title_assets.clone(),
         })
     }
 
@@ -1489,6 +1643,16 @@ impl PreparedVisualProgram {
             clip_id: placement.clip_id,
             reason: e.to_string(),
         };
+        if let Some(target) = owner.auxiliary_clip() {
+            if placement == target {
+                self.schedule().clip_content(placement).map_err(sampling_error)?;
+                return Ok(());
+            }
+            return Err(TimelineTemporalPreparationError::SourceSampling {
+                clip_id: placement.clip_id,
+                reason: "input service belongs to a different auxiliary Clip occurrence".into(),
+            });
+        }
         let actual = crate::timeline_render_plan::validate_timeline_evaluation_position(
             self.schedule(),
             owner.evaluation().position,
@@ -1601,6 +1765,7 @@ impl PreparedVisualProgram {
                     .resolve_source_sample(sample)
                     .map_err(|e| sampling_error(placement.clip_id, e))?;
                 TimelineTemporalSource::Media {
+                    analysis: self.clip_analysis_evidence(placement.clip_id),
                     asset_id: *asset_id,
                     source_sample,
                     color_space_override: interpretation.color_space_override,
@@ -1621,16 +1786,50 @@ impl PreparedVisualProgram {
             ClipContent::SolidColor { color, .. } => {
                 TimelineTemporalSource::SolidColor { color: *color }
             }
-            ClipContent::BasicTitle { title } => TimelineTemporalSource::BasicTitle {
-                title: Arc::new(
-                    title.evaluate(time).map_err(|e| sampling_error(placement.clip_id, e))?,
-                ),
-            },
+            ClipContent::BasicTitle { title } => {
+                let mut title =
+                    title.evaluate(time).map_err(|e| sampling_error(placement.clip_id, e))?;
+                title.vector_transform = self
+                    .title_geometry(placement, time)
+                    .map_err(|e| sampling_error(placement.clip_id, e))?;
+                TimelineTemporalSource::BasicTitle { title: Arc::new(title) }
+            }
             ClipContent::AdjustmentLayer { .. } => {
                 return Err(TimelineTemporalPreparationError::AdjustmentUnsupported {
                     clip_id: placement.clip_id,
                 })
             }
+        })
+    }
+
+    /// Check a neighbor after the same retime and media interpretation used
+    /// to lower its eventual decode. Hidden trim handles remain eligible.
+    pub fn admits_media_grain_neighbor(
+        &self,
+        placement: TimelineClipExecutionRef,
+        time: TimelineTime,
+        available: mondrian_timeline::PictureSourceExtent,
+    ) -> Result<bool, TimelineTemporalPreparationError> {
+        use mondrian_core::SourceSamplingBoundary;
+        use mondrian_timeline::PictureSourceExtent;
+
+        let TimelineTemporalSource::Media { source_sample, .. } =
+            self.temporal_source_at(placement, time)?
+        else {
+            return Ok(false);
+        };
+        let PictureSourceExtent::TimelineRange(range) = available else {
+            return Ok(true);
+        };
+        let end =
+            range.end().map_err(|error| TimelineTemporalPreparationError::SourceSampling {
+                clip_id: placement.clip_id,
+                reason: error.to_string(),
+            })?;
+        let time = source_sample.time();
+        Ok(match source_sample.boundary() {
+            SourceSamplingBoundary::Covering => range.start <= time && time < end,
+            SourceSamplingBoundary::StrictPredecessor => range.start < time && time <= end,
         })
     }
 }
@@ -1727,8 +1926,10 @@ pub fn prepare_timeline_frame_execution_uncached(
 ) -> Result<PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
     let plan = crate::evaluate_prepared_visual_program(program, *request.evaluation())
         .map_err(crate::TimelineFramePreparationError::Evaluation)?;
-    prepare_timeline_temporal_execution_inner(program, &plan, request, None)
-        .map_err(crate::TimelineFramePreparationError::Temporal)
+    prepare_timeline_temporal_execution_inner(program, &plan, request, None, &mut |_, _, graph| {
+        Ok(graph)
+    })
+    .map_err(crate::TimelineFramePreparationError::Temporal)
 }
 
 /// Collect finite temporal demands for scalar tests.
@@ -1759,7 +1960,161 @@ pub(crate) fn prepare_timeline_temporal_execution(
             cancellation,
         ),
         None,
+        &mut |_, _, graph| Ok(graph),
     )
+}
+
+pub(crate) type MediaEffectGraphBinder<'a> = dyn FnMut(
+        &TimelineMediaPlan,
+        TimelineTime,
+        Arc<CompiledEffectGraph>,
+    ) -> Result<Arc<CompiledEffectGraph>, String>
+    + 'a;
+
+pub(crate) fn prepare_clip_effect_input_execution(
+    program: &PreparedVisualProgram,
+    plan: TimelineRenderPlan,
+    request: TimelineFrameExecutionRequest,
+    input: &crate::PreparedClipEffectInputSample,
+    bind_media_graph: &mut MediaEffectGraphBinder<'_>,
+) -> Result<PreparedTimelineFrameExecution, TimelineTemporalPreparationError> {
+    let placement = input.sample().placement();
+    let effect_error = |reason| TimelineTemporalPreparationError::EffectDemand {
+        clip_id: placement.clip_id,
+        reason,
+    };
+    let mut prepared = PreparedTimelineFrameExecution::for_clip_effect_input(request, plan);
+    let [TimelineRenderPlanElement::Media(media)] = prepared.execution_plan.elements.as_mut_slice()
+    else {
+        if graph_requires_temporal(input.graph()) {
+            return Err(effect_error(
+                "historical Clip input with primary history requires a file-backed picture".into(),
+            ));
+        }
+        return Ok(prepared);
+    };
+    let bind = |time, graph| bind_media_grain_graph(media, time, graph, bind_media_graph);
+    if !graph_requires_temporal(&media.effect_graph)
+        && !media.effect_graph.uses_source_grid_observation()
+    {
+        let mut bind = bind;
+        media.effect_graph =
+            bind(placement.clip_time, Arc::clone(&media.effect_graph)).map_err(effect_error)?;
+        return Ok(prepared);
+    }
+    let context = media_temporal_context(program, &prepared.request, media)?;
+    let frozen = input
+        .prepare_temporal_program(
+            program,
+            &context,
+            prepared.execution_plan.position.time_base,
+            bind,
+        )
+        .map_err(|error| effect_error(error.to_string()))?;
+    let sources = frozen
+        .source_times()
+        .iter()
+        .map(|&time| program.temporal_source_at(placement, time))
+        .collect::<Result<Vec<_>, _>>()?;
+    if sources.is_empty() {
+        let domain = fixed_grain_image_domain(&frozen)
+            .map_err(effect_error)?
+            .ok_or_else(|| effect_error("historical Media prefix has no source picture".into()))?;
+        let execution = frozen
+            .bind_image_domain(&context_for_fixed_grain(&context, domain))
+            .map_err(|error| effect_error(error.to_string()))?;
+        prepared.batches.push(program.bind_temporal_sources(
+            placement,
+            execution,
+            TemporalBatchRole::CompleteClip,
+        )?);
+        media.effect_graph = identity_compiled_effect_graph()
+            .ok_or(TimelineTemporalPreparationError::IdentityGraphUnavailable)?;
+        return Ok(prepared);
+    }
+    let identity = identity_compiled_effect_graph()
+        .ok_or(TimelineTemporalPreparationError::IdentityGraphUnavailable)?;
+    prepared.temporal_media_inputs.push(PreparedTimelineTemporalMediaInput {
+        media: media.clone(),
+        input: FrozenTimelineTemporalInput { program: frozen, sources: sources.into() },
+    });
+    media.effect_graph = identity;
+    Ok(prepared)
+}
+
+fn bind_media_grain_graph(
+    media: &TimelineMediaPlan,
+    time: TimelineTime,
+    graph: Arc<CompiledEffectGraph>,
+    bind: &mut MediaEffectGraphBinder<'_>,
+) -> Result<Arc<CompiledEffectGraph>, String> {
+    if graph.grain_calibration_requests().next().is_none() {
+        return Ok(graph);
+    }
+    let bound = bind(media, time, graph)?;
+    if bound.grain_calibration_requests().next().is_some() {
+        return Err("media grain calibration was not bound".to_owned());
+    }
+    Ok(bound)
+}
+
+fn fixed_grain_image_domain(
+    program: &mondrian_effects::PreparedEffectTemporalProgram,
+) -> Result<Option<(EffectFrameExtent, mondrian_core::ImageSampling)>, String> {
+    let mut domain = None;
+    for demand in program.auxiliary_demands().demands() {
+        let Some((_, picture)) = program
+            .graph_at(demand.context_time())
+            .and_then(|graph| graph.grain_sample_picture(demand.slot()))
+        else {
+            continue;
+        };
+        if domain
+            .replace((picture.extent, picture.sampling))
+            .is_some_and(|previous| previous != (picture.extent, picture.sampling))
+        {
+            return Err("fixed grain samples require one original decoded grid".to_owned());
+        }
+    }
+    Ok(domain)
+}
+
+fn context_for_fixed_grain(
+    context: &EffectTemporalExecutionRequest,
+    (extent, sampling): (EffectFrameExtent, mondrian_core::ImageSampling),
+) -> EffectTemporalExecutionRequest {
+    EffectTemporalExecutionRequest::new(
+        context.generation(),
+        context.continuity(),
+        context.output_time(),
+        extent,
+        sampling,
+        extent.full_frame_roi(),
+        context.cancellation().clone(),
+    )
+    .with_output_frame_seed(context.output_frame_seed())
+}
+
+// The output context only supplies time, seed and authority here. Media extent
+// and ROI depend on the actual decoded plane and are bound separately.
+fn media_temporal_context(
+    program: &PreparedVisualProgram,
+    request: &TimelineFrameExecutionRequest,
+    media: &TimelineMediaPlan,
+) -> Result<EffectTemporalExecutionRequest, TimelineTemporalPreparationError> {
+    Ok(EffectTemporalExecutionRequest::new(
+        request.generation(),
+        request.continuity(),
+        media.placement.clip_time,
+        request.frame_extent(),
+        program.materialization_contract().image_sampling(mondrian_core::Resolution {
+            width: request.frame_extent().width(),
+            height: request.frame_extent().height(),
+        })?,
+        request.output_roi(),
+        request.cancellation().clone(),
+    )
+    .with_output_frame_seed(media.frame_seed))
 }
 
 pub(crate) fn prepare_timeline_temporal_execution_with_session(
@@ -1767,8 +2122,15 @@ pub(crate) fn prepare_timeline_temporal_execution_with_session(
     plan: &TimelineRenderPlan,
     request: TimelineFrameExecutionRequest,
     session: &mut EffectExecutionSession,
+    bind_media_graph: &mut MediaEffectGraphBinder<'_>,
 ) -> Result<PreparedTimelineFrameExecution, TimelineTemporalPreparationError> {
-    prepare_timeline_temporal_execution_inner(program, plan, request, Some(session))
+    prepare_timeline_temporal_execution_inner(
+        program,
+        plan,
+        request,
+        Some(session),
+        bind_media_graph,
+    )
 }
 
 fn prepare_timeline_temporal_execution_inner(
@@ -1776,7 +2138,13 @@ fn prepare_timeline_temporal_execution_inner(
     plan: &TimelineRenderPlan,
     request: TimelineFrameExecutionRequest,
     mut session: Option<&mut EffectExecutionSession>,
+    bind_media_graph: &mut MediaEffectGraphBinder<'_>,
 ) -> Result<PreparedTimelineFrameExecution, TimelineTemporalPreparationError> {
+    let needs_preparation = |graph: &CompiledEffectGraph| {
+        graph_requires_temporal(graph)
+            || graph.uses_source_grid_observation()
+            || graph.grain_calibration_requests().next().is_some()
+    };
     let mut execution_plan = plan.clone();
     let mut media_plans = Vec::new();
     let mut nested_plans = Vec::new();
@@ -1784,7 +2152,7 @@ fn prepare_timeline_temporal_execution_inner(
     for element in &plan.elements {
         match element {
             TimelineRenderPlanElement::Media(media) => {
-                if graph_requires_temporal(&media.effect_graph) {
+                if needs_preparation(&media.effect_graph) {
                     media_plans.push(media.clone());
                 }
             }
@@ -1802,7 +2170,7 @@ fn prepare_timeline_temporal_execution_inner(
                 for input in [&transition.left, &transition.right] {
                     match input {
                         TimelineTransitionInputPlan::Media(media)
-                            if graph_requires_temporal(&media.effect_graph) =>
+                            if needs_preparation(&media.effect_graph) =>
                         {
                             media_plans.push(media.clone())
                         }
@@ -1845,18 +2213,63 @@ fn prepare_timeline_temporal_execution_inner(
     let mut temporal_title_inputs = Vec::with_capacity(title_plans.len());
     let mut no_source_batches = Vec::new();
     for media in media_plans {
-        let (input, context) = FrozenTimelineTemporalInput::prepare(
-            program,
-            media.placement,
-            media.frame_seed,
-            &request,
-            plan.position.time_base,
-            session.as_deref_mut(),
-        )?;
-        if input.sources.is_empty() {
-            no_source_batches.push(input.bind(media.placement, &context)?);
+        let observes_source_grid = media.effect_graph.uses_source_grid_observation();
+        let mut bind = |time, graph| bind_media_grain_graph(&media, time, graph, bind_media_graph);
+        if !graph_requires_temporal(&media.effect_graph) && !observes_source_grid {
+            let graph = bind(media.placement.clip_time, Arc::clone(&media.effect_graph)).map_err(
+                |reason| TimelineTemporalPreparationError::EffectDemand {
+                    clip_id: media.placement.clip_id,
+                    reason,
+                },
+            )?;
+            replace_effect_graph(&mut execution_plan.elements, media.placement, graph)?;
+            continue;
+        }
+        let context = media_temporal_context(program, &request, &media)?;
+        let frozen = program
+            .prepare_clip_media_frame_program(
+                media.placement,
+                &context,
+                plan.position.time_base,
+                session.as_deref_mut(),
+                observes_source_grid,
+                bind,
+            )
+            .map_err(|error| TimelineTemporalPreparationError::EffectDemand {
+                clip_id: media.placement.clip_id,
+                reason: error.to_string(),
+            })?;
+        let sources = frozen
+            .source_times()
+            .iter()
+            .map(|&time| program.temporal_source_at(media.placement, time))
+            .collect::<Result<Vec<_>, _>>()?;
+        if sources.is_empty() {
+            let fixed_domain = fixed_grain_image_domain(&frozen).map_err(|reason| {
+                TimelineTemporalPreparationError::EffectDemand {
+                    clip_id: media.placement.clip_id,
+                    reason,
+                }
+            })?;
+            let context = fixed_domain.map_or(context.clone(), |domain| {
+                context_for_fixed_grain(&context, domain)
+            });
+            let execution = frozen.bind_image_domain(&context).map_err(|error| {
+                TimelineTemporalPreparationError::EffectDemand {
+                    clip_id: media.placement.clip_id,
+                    reason: error.to_string(),
+                }
+            })?;
+            no_source_batches.push(program.bind_temporal_sources(
+                media.placement,
+                execution,
+                TemporalBatchRole::CompleteClip,
+            )?);
         } else {
-            temporal_media_inputs.push(PreparedTimelineTemporalMediaInput { media, input });
+            temporal_media_inputs.push(PreparedTimelineTemporalMediaInput {
+                media,
+                input: FrozenTimelineTemporalInput { program: frozen, sources: sources.into() },
+            });
         }
     }
     for nested in nested_plans {
@@ -2343,9 +2756,7 @@ fn reject_temporal_title(
 }
 
 fn graph_requires_temporal(graph: &CompiledEffectGraph) -> bool {
-    let temporal = graph.execution_envelope().aggregate().temporal_input;
-    !matches!(temporal.past, EffectTemporalSpan::None)
-        || !matches!(temporal.future, EffectTemporalSpan::None)
+    graph.requires_primary_temporal_execution()
 }
 
 pub(crate) fn replace_effect_graph(
@@ -2448,7 +2859,7 @@ mod tests {
         EffectExecutionContract, EffectExecutionModes, EffectExecutionSessionConfig,
         EffectFrameTileF32, EffectGraphTopology, EffectNode, EffectNodeExt, EffectRenderOp,
         EffectResourceLifetime, EffectRoiPropagation, EffectStateModel, EffectTemporalInputExtent,
-        EffectTemporalSourceIdentity, EffectType,
+        EffectTemporalSourceIdentity, EffectTemporalSpan, EffectType,
     };
     use mondrian_timeline::{Clip, Sequence, Track};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2611,6 +3022,201 @@ mod tests {
     }
 
     #[test]
+    fn environment_map_freezes_each_camera_sample_in_sequence_time() {
+        use mondrian_timeline::scene_camera::CameraPose;
+        let mut sequence = Sequence::new("Animated environment");
+        sequence.settings.frame_rate = Rational::new(30, 1);
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            Color::WHITE,
+            TimelineTime::ONE,
+            TimelineTime::new(4, 1).unwrap(),
+        )
+        .unwrap();
+        clip.add_effect_node(EffectNode::with_defaults(EffectType::EnvironmentMap));
+        clip.add_effect_node(temporal_effect(TimelineTime::new(1, 2).unwrap()));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        sequence
+            .scene_camera
+            .set_manual_pose(Some(TimelineTime::ONE), CameraPose::default())
+            .unwrap();
+        sequence
+            .scene_camera
+            .set_manual_pose(
+                Some(TimelineTime::new(2, 1).unwrap()),
+                CameraPose { yaw: 90., ..Default::default() },
+            )
+            .unwrap();
+        let fingerprint =
+            crate::prepared_visual_program::prepared_visual_author_fingerprint(&sequence).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        sequence.scene_camera = Default::default();
+        assert_ne!(
+            fingerprint,
+            crate::prepared_visual_program::prepared_visual_author_fingerprint(&sequence).unwrap()
+        );
+        let grid = sequence.time_base();
+        let snapshot = |request| {
+            let plan = evaluate_prepared_visual_program(&program, request).unwrap();
+            let [TimelineRenderPlanElement::SolidColor(solid)] = plan.elements.as_slice() else {
+                panic!("expected solid")
+            };
+            assert!(solid.effect_graph.requires_scene_camera());
+            solid.clone()
+        };
+        let current = snapshot(crate::TimelineEvaluationRequest::export(
+            FramePosition::new(60, grid),
+        ));
+        let previous = snapshot(crate::TimelineEvaluationRequest::preview(
+            FramePosition::new(45, grid),
+            0.5,
+        ));
+        assert_ne!(
+            current.effect_graph.semantic_fingerprint(),
+            previous.effect_graph.semantic_fingerprint()
+        );
+        let target = mondrian_core::Resolution { width: 16, height: 9 };
+        let sampling = program.materialization_contract().image_sampling(target).unwrap();
+        let extent = EffectFrameExtent::new(target.width, target.height);
+        let request = EffectTemporalExecutionRequest::new(
+            66,
+            EffectExecutionContinuity::Continuous,
+            current.placement.clip_time,
+            extent,
+            sampling,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        )
+        .with_output_frame_seed(current.frame_seed);
+        let mut session = EffectExecutionSession::default();
+        for owner in [None, Some(&mut session)] {
+            let prepared = program
+                .prepare_clip_temporal_program(current.placement, &request, grid, owner)
+                .unwrap();
+            for solid in [&current, &previous] {
+                let graph = prepared.graph_at(solid.placement.clip_time).unwrap();
+                assert_eq!(
+                    graph.semantic_fingerprint(),
+                    solid.effect_graph.semantic_fingerprint()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scene_lighting_freezes_temporal_caustics_per_tap_with_or_without_residency() {
+        use mondrian_core::automation::PropertyValue;
+        use mondrian_core::{
+            ExactAutomationCurve, ExactAutomationKeyframe, Resolution, SceneLightSource,
+        };
+        use mondrian_effects::{instantiate_effect_node, SceneProjection};
+        use mondrian_timeline::scene_light::{SceneLight, SceneLightParameter, SceneLightSample};
+
+        let mut sequence = Sequence::new("Temporal scene lighting");
+        sequence.settings.frame_rate = Rational::new(30, 1);
+        let half = TimelineTime::new(1, 2).unwrap();
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            Color::WHITE,
+            TimelineTime::ONE,
+            TimelineTime::new(4, 1).unwrap(),
+        )
+        .unwrap();
+        let mut node = instantiate_effect_node(EffectType::Caustics).unwrap();
+        node.set_static_value_by_parameter(
+            &EffectType::Caustics.parameter_id("light_type").unwrap(),
+            PropertyValue::Enum("first_sequence".into()),
+        )
+        .unwrap();
+        clip.add_effect_node(node);
+        clip.add_effect_node(temporal_effect(half));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+
+        let mut key = SceneLight::new(
+            "Key",
+            SceneLightSample {
+                source: SceneLightSource::Point {
+                    position: [4., 2., 3.],
+                    falloff: mondrian_core::SceneLightFalloff::None,
+                },
+                ..Default::default()
+            },
+        );
+        let intensity = SceneLightParameter::Intensity;
+        let mut curve = ExactAutomationCurve::new(intensity.parameter_id(), 100.0).unwrap();
+        curve
+            .set_keyframe(ExactAutomationKeyframe::linear(TimelineTime::ONE, 10.))
+            .unwrap();
+        curve
+            .set_keyframe(ExactAutomationKeyframe::linear(
+                TimelineTime::new(2, 1).unwrap(),
+                90.,
+            ))
+            .unwrap();
+        key.automation.insert(intensity, curve);
+        sequence.scene_lights.push(key);
+        sequence
+            .scene_lights
+            .push(SceneLight::new("Ambient", SceneLightSample::default()));
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let grid = sequence.time_base();
+        let snapshot = |frame| {
+            let plan = evaluate_prepared_visual_program(
+                &program,
+                crate::TimelineEvaluationRequest::export(FramePosition::new(frame, grid)),
+            )
+            .unwrap();
+            let [TimelineRenderPlanElement::SolidColor(solid)] = plan.elements.as_slice() else {
+                panic!("expected the procedural layer")
+            };
+            solid.clone()
+        };
+        let current = snapshot(60);
+        let previous = snapshot(45);
+        let author = program.materialization_contract().author_resolution();
+        let target = Resolution { width: 16, height: 9 };
+        let sampling = program.materialization_contract().image_sampling(target).unwrap();
+        let expected = |solid: &TimelineSolidColorPlan| {
+            assert!(solid.effect_graph.requires_scene_projection());
+            let transform = crate::project_affine_to_sampled_extents(
+                solid.transform,
+                author,
+                target,
+                author,
+                target,
+            )
+            .unwrap();
+            let projection = SceneProjection::from_layer(transform, sampling).unwrap();
+            solid
+                .effect_graph
+                .bind_scene_lighting(None, Some(projection))
+                .semantic_fingerprint()
+        };
+        assert_ne!(expected(&current), expected(&previous));
+        let extent = EffectFrameExtent::new(target.width, target.height);
+        let request = EffectTemporalExecutionRequest::new(
+            66,
+            EffectExecutionContinuity::Continuous,
+            current.placement.clip_time,
+            extent,
+            sampling,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        )
+        .with_output_frame_seed(current.frame_seed);
+        let mut session = EffectExecutionSession::default();
+        for owner in [None, Some(&mut session)] {
+            let prepared = program
+                .prepare_clip_temporal_program(current.placement, &request, grid, owner)
+                .unwrap();
+            for solid in [&current, &previous] {
+                let graph = prepared.graph_at(solid.placement.clip_time).unwrap();
+                assert_eq!(graph.semantic_fingerprint(), expected(solid));
+            }
+        }
+    }
+
+    #[test]
     fn media_demands_preserve_retime_color_alpha_and_generation() {
         let rate = Rational::new(30, 1);
         let offset = TimelineTime::new(1, 2).expect("offset");
@@ -2748,6 +3354,78 @@ mod tests {
         for (_, tile) in prepare(&[[0.125, 0.25, 0.5, 0.5]], associated).unwrap().into_frames() {
             assert!(tile.pixels().iter().all(|p| *p == [0.25, 0.5, 1.0, 0.5]));
         }
+    }
+
+    #[test]
+    fn timewarp_maps_only_the_two_selected_owner_frames_through_a_reverse_clip() {
+        use mondrian_core::PropertyValue;
+
+        let mut sequence = Sequence::new("Timewarp over reverse source");
+        sequence.settings.frame_rate = Rational::FPS_25;
+        let asset_id = AssetId::new();
+        let mut clip = Clip::new(asset_id, TimelineTime::ZERO, TimelineTime::ONE).unwrap();
+        clip.set_constant_source_time_map(
+            TimelineTime::new(10, 1).unwrap(),
+            TimeScale::new(-2, 1).unwrap(),
+        )
+        .unwrap();
+        let mut effect = mondrian_effects::instantiate_effect_node(EffectType::Timewarp).unwrap();
+        for (key, value) in [
+            ("adjust_by", PropertyValue::Enum("source_frame".into())),
+            ("source_frame", PropertyValue::Float(1.25)),
+        ] {
+            effect
+                .set_static_value_by_parameter(
+                    &EffectType::Timewarp.parameter_id(key).unwrap(),
+                    value,
+                )
+                .unwrap();
+        }
+        clip.add_effect_node(effect);
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let plan = evaluate_prepared_visual_program(
+            &program,
+            crate::TimelineEvaluationRequest::export(FramePosition::new(8, sequence.time_base())),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(4, 2);
+        let batches = collect_timeline_temporal_demands(
+            &program,
+            &plan,
+            42,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        )
+        .unwrap();
+        let [batch] = batches.as_slice() else {
+            panic!("expected one authored Timewarp batch");
+        };
+        assert_eq!(batch.source_demands().len(), 2);
+        for (demand, index) in batch.source_demands().iter().zip([1, 2]) {
+            assert_eq!(
+                demand.effect_request.time(),
+                TimelineTime::new(index, 25).unwrap()
+            );
+            let TimelineTemporalSource::Media { asset_id: source, source_sample, .. } =
+                &demand.source
+            else {
+                panic!("Timewarp must sample this Clip's original media");
+            };
+            assert_eq!(*source, asset_id);
+            assert_eq!(
+                *source_sample,
+                SourceSampleTarget::strict_predecessor(
+                    TimelineTime::new(250 - 2 * index, 25).unwrap()
+                ),
+            );
+        }
+        assert_eq!(
+            batch.execution().plan_gpu_execution().unwrap().step_count(),
+            1
+        );
     }
 
     #[test]
@@ -3246,6 +3924,58 @@ mod tests {
             .prepare_timeline_frame_execution(&program, owner.clone())
             .expect("finite title history freezes before actual image binding");
         (program, owner, prepared)
+    }
+
+    #[test]
+    fn vector_motion_samples_the_geometry_of_each_temporal_title_tap() {
+        use mondrian_core::automation::{Keyframe, PropertyHost, PropertyMutation, PropertyValue};
+        let mut sequence = Sequence::new("Vector source history");
+        sequence.settings.frame_rate = Rational::new(4, 1);
+        sequence.settings.resolution = mondrian_core::Resolution { width: 320, height: 180 };
+        let mut clip = Clip::new_basic_title(
+            "History",
+            title_test_font_family(),
+            TimelineTime::new(5, 1).unwrap(),
+            TimelineTime::new(3, 1).unwrap(),
+        )
+        .unwrap();
+        let mut motion = EffectNode::with_defaults(EffectType::VectorMotion);
+        for (time, scale) in [(TimelineTime::ZERO, 100.), (TimelineTime::ONE, 200.)] {
+            motion
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: EffectType::VectorMotion.property_path("scale"),
+                    keyframe: Keyframe::linear(time, PropertyValue::Float(scale)),
+                })
+                .unwrap();
+        }
+        clip.add_effect_node(motion);
+        clip.add_effect_node(temporal_effect(TimelineTime::new(3, 8).unwrap()));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let program = Arc::new(PreparedVisualProgram::prepare(&sequence).unwrap());
+        let extent = EffectFrameExtent::new(160, 90);
+        let owner = TimelineFrameExecutionRequest::new(
+            crate::TimelineEvaluationRequest::export(FramePosition::new(24, sequence.time_base())),
+            602,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = crate::TimelineCompositeScratch::default()
+            .prepare_timeline_frame_execution(&program, owner)
+            .unwrap();
+        let [input] = prepared.temporal_title_inputs() else {
+            panic!("expected one title history")
+        };
+        assert_eq!(input.title().title.vector_transform.coefficients()[0], 2.);
+        let (_, past) = input
+            .source_samples()
+            .find(|(time, _)| *time == TimelineTime::new(5, 8).unwrap())
+            .expect("clip-local subframe tap");
+        assert_eq!(
+            past.vector_transform.coefficients(),
+            [1.625, 0., -100., 0., 1.625, -56.25]
+        );
     }
 
     #[test]

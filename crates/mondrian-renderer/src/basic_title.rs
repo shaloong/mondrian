@@ -7,17 +7,14 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use cosmic_text::{
-    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Stretch, Style, SwashCache, Weight,
-    Wrap,
-};
+use cosmic_text::{Align, Family, FontSystem, Stretch, Style, SwashCache, Weight};
 use fontdb::{Query, Source as FontSource, ID as FontFaceId};
 use lru::LruCache;
 use mondrian_core::{
-    BasicTitleFontStyle, BasicTitleHorizontalAlign, BasicTitleVerticalAlign, EvaluatedBasicTitle,
-    Resolution, WorkingColorSpace, WorkingRgbaF32Frame,
+    BasicTitleFontStyle, BasicTitleHorizontalAlign, EvaluatedBasicTitle, Resolution,
+    WorkingColorSpace,
 };
 use sha2::{Digest, Sha256};
 
@@ -25,10 +22,36 @@ use crate::CpuColorFrame;
 
 mod image_domain;
 pub use image_domain::BasicTitleImageDomain;
+mod layout;
+mod title_decoration;
 
 const DEFAULT_CACHE_ENTRIES: usize = 64;
 const DEFAULT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+
+type FontDiscovery = OnceLock<(String, fontdb::Database)>;
+
+// Only join an unfinished scan. Even if an earlier caller is still building
+// its session, a catalog refresh after publication must see a fresh database.
+fn join_font_discovery(slot: &Mutex<Weak<FontDiscovery>>) -> Arc<FontDiscovery> {
+    let mut active = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(scan) = active.upgrade().filter(|scan| scan.get().is_none()) {
+        return scan;
+    }
+    let scan = Arc::new(FontDiscovery::new());
+    *active = Arc::downgrade(&scan);
+    scan
+}
+
+fn discover_title_fonts() -> FontSystem {
+    static ACTIVE: Mutex<Weak<FontDiscovery>> = Mutex::new(Weak::new());
+    let scan = join_font_discovery(&ACTIVE);
+    // Neither filesystem access nor waiting on the scan holds the slot lock.
+    // Shaping caches, face selection and glyphs remain private to each owner.
+    scan.get_or_init(|| FontSystem::new().into_locale_and_db());
+    let (locale, db) = Arc::unwrap_or_clone(scan).into_inner().expect("initialized font scan");
+    FontSystem::new_with_locale_and_db(locale, db)
+}
 
 /// Immutable Basic Title font-selection query.
 ///
@@ -300,11 +323,6 @@ impl BasicTitleRasterMetadata {
     }
 }
 
-enum TitleProduction {
-    Metadata(BasicTitleRasterMetadata),
-    Pixels(BasicTitleRasterFrame),
-}
-
 /// Complete strong identity of one font-independent Basic Title raster request.
 ///
 /// The full 32-byte value is cache authority. A compact projection must never
@@ -474,9 +492,41 @@ pub enum BasicTitleRasterError {
         height: u32,
         max_pixels: u64,
     },
+    /// The selected glyph has no scalable contour. Never magnify a bitmap substitute.
+    #[error("Basic Title requires a vector outline for glyph {glyph_id}")]
+    MissingVectorOutline { glyph_id: u16 },
+    /// Geometry complexity is bounded separately from raster area.
+    #[error("Basic Title vector {resource} exceeds the generation limit {limit}")]
+    VectorBudgetExceeded {
+        resource: &'static str,
+        limit: usize,
+    },
     /// Pixel allocation arithmetic overflowed.
     #[error("Basic Title raster dimensions overflowed addressable memory")]
     RasterSizeOverflow,
+    /// Expanded title output and filter scratch exceed the per-job grant.
+    #[error("Basic Title decoration requires {required} bytes, exceeding the {limit}-byte budget")]
+    DecorationByteBudgetExceeded { required: usize, limit: usize },
+    /// The allocator could not reserve an admitted decoration raster.
+    #[error("Basic Title decoration raster allocation failed")]
+    DecorationAllocationFailed,
+}
+
+impl From<title_decoration::Error> for BasicTitleRasterError {
+    fn from(error: title_decoration::Error) -> Self {
+        match error {
+            title_decoration::Error::Overflow => Self::RasterSizeOverflow,
+            title_decoration::Error::Pixels { width, height } => Self::RasterBudgetExceeded {
+                width,
+                height,
+                max_pixels: title_decoration::MAX_PIXELS,
+            },
+            title_decoration::Error::Bytes { required, limit } => {
+                Self::DecorationByteBudgetExceeded { required, limit }
+            }
+            title_decoration::Error::Allocation => Self::DecorationAllocationFailed,
+        }
+    }
 }
 
 /// Session-owned Basic Title generator with a bounded pixel cache.
@@ -516,7 +566,7 @@ impl BasicTitleRasterizer {
     /// database. Call on the font owner thread; the first call discovers its
     /// normal platform font set once, shared with subsequent title shaping.
     pub fn available_font_families(&mut self) -> Vec<String> {
-        let system = self.font_system.get_or_insert_with(FontSystem::new);
+        let system = self.font_system.get_or_insert_with(discover_title_fonts);
         system
             .db()
             .faces()
@@ -659,19 +709,17 @@ impl BasicTitleRasterizer {
         owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
         admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<BasicTitleRasterFrame, E> {
-        match self.produce_with_admission(
+        self.paint_title(
             title,
-            author_resolution,
-            title_safe_margin,
-            sampled_resolution,
-            working_color_space,
-            owner_sample_aspect_ratio,
-            true,
+            layout::TitleCanvas {
+                author_resolution,
+                title_safe_margin,
+                sampled_resolution,
+                working_color_space,
+                owner_sample_aspect_ratio,
+            },
             admit,
-        )? {
-            TitleProduction::Pixels(frame) => Ok(frame),
-            TitleProduction::Metadata(_) => unreachable!("pixel production returns pixels"),
-        }
+        )
     }
 
     /// Measure exact ink geometry without allocating, copying or lending a
@@ -686,248 +734,21 @@ impl BasicTitleRasterizer {
         sampled_resolution: Resolution,
         working_color_space: WorkingColorSpace,
         owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
-        admit: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<BasicTitleRasterMetadata, E> {
-        match self.produce_with_admission(
-            title,
-            author_resolution,
-            title_safe_margin,
-            sampled_resolution,
-            working_color_space,
-            owner_sample_aspect_ratio,
-            false,
-            admit,
-        )? {
-            TitleProduction::Metadata(metadata) => Ok(metadata),
-            TitleProduction::Pixels(_) => unreachable!("metadata production retains no pixels"),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn produce_with_admission<E: From<BasicTitleRasterError>>(
-        &mut self,
-        title: &EvaluatedBasicTitle,
-        author_resolution: Resolution,
-        title_safe_margin: f32,
-        sampled_resolution: Resolution,
-        working_color_space: WorkingColorSpace,
-        owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
-        with_pixels: bool,
         mut admit: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<TitleProduction, E> {
-        if !with_pixels {
-            admit(0)?;
-        }
-        validate_canvas(author_resolution, sampled_resolution)?;
-        validate_title_safe_margin(title_safe_margin)?;
-        let font_system = self.font_system.get_or_insert_with(FontSystem::new);
-        let requested_style = cosmic_style(title.font_style);
-        let requested_weight = Weight(title.font_weight);
-        let face_query = BasicTitleFontQuery::from_title(title);
-        let resolved_face = resolve_font_face(font_system, &face_query)?;
-        let primary_id = resolved_face.id;
-        let resolved_postscript_name = resolved_face.postscript_name;
-        let resolved_weight = resolved_face.resolved_weight;
-        let face_fingerprint = resolved_face.fingerprint;
-        bind_face_fingerprint(
-            &mut self.face_bindings,
-            face_query,
-            &resolved_postscript_name,
-            face_fingerprint,
-        )?;
-        let request_identity = basic_title_raster_request_identity(
+    ) -> Result<BasicTitleRasterMetadata, E> {
+        admit(0)?;
+        let metadata = self.measure_title(
             title,
-            author_resolution,
-            title_safe_margin,
-            sampled_resolution,
-            working_color_space,
-            owner_sample_aspect_ratio,
-        );
-        let identity = title_raster_identity(request_identity, face_fingerprint);
-        if let Some(cached) = self.cache.get(&identity) {
-            if !with_pixels {
-                admit(0)?;
-                return Ok(TitleProduction::Metadata(cached.metadata()));
-            }
-            admit(cached.retained_bytes())?;
-            let mut cached = cached.clone();
-            cached.diagnostics.cache_hit = true;
-            return Ok(TitleProduction::Pixels(cached));
-        }
-
-        let uniform_scale = (sampled_resolution.width as f32 / author_resolution.width as f32)
-            .min(sampled_resolution.height as f32 / author_resolution.height as f32);
-        let sampling = mondrian_core::ImageSampling::from_uniform_f32(
-            owner_sample_aspect_ratio,
-            uniform_scale,
-        )
-        .map_err(BasicTitleRasterError::from)?;
-        let sampled_font_size = title.font_size * uniform_scale;
-        let sampled_line_height = sampled_font_size * title.line_height;
-        let safe_margin_per_side = title_safe_margin * 0.5;
-        let safe_width = author_resolution.width as f32 * (1.0 - title_safe_margin) * uniform_scale;
-        let safe_height =
-            author_resolution.height as f32 * (1.0 - title_safe_margin) * uniform_scale;
-        let safe_left = author_resolution.width as f32 * safe_margin_per_side * uniform_scale;
-        let safe_top = author_resolution.height as f32 * safe_margin_per_side * uniform_scale;
-
-        let mut buffer = Buffer::new(
-            font_system,
-            Metrics::new(sampled_font_size, sampled_line_height),
-        );
-        buffer.set_size(Some(safe_width.max(1.0)), None);
-        buffer.set_wrap(Wrap::None);
-        let attrs = Attrs::new()
-            .family(Family::Name(title.font_family.as_str()))
-            .weight(requested_weight)
-            .style(requested_style)
-            .letter_spacing(title.tracking_em);
-        buffer.set_text(
-            title.text.as_str(),
-            &attrs,
-            Shaping::Advanced,
-            Some(cosmic_align(title.horizontal_align)),
-        );
-        buffer.shape_until_scroll(font_system, true);
-
-        let mut glyphs = 0u32;
-        let mut block_height = 0.0f32;
-        for run in buffer.layout_runs() {
-            block_height = block_height.max(run.line_top + run.line_height);
-            for glyph in run.glyphs {
-                glyphs = glyphs.saturating_add(1);
-                if glyph.font_id != primary_id {
-                    let fallback = font_system
-                        .db()
-                        .face(glyph.font_id)
-                        .map(|face| face.post_script_name.clone())
-                        .unwrap_or_else(|| format!("{:?}", glyph.font_id));
-                    return Err(BasicTitleRasterError::UndeclaredFontFallback {
-                        requested_family: title.font_family.clone(),
-                        fallback_postscript_name: fallback,
-                    }
-                    .into());
-                }
-            }
-        }
-        let vertical_offset = match title.vertical_align {
-            BasicTitleVerticalAlign::Top => safe_top,
-            BasicTitleVerticalAlign::Center => {
-                safe_top + ((safe_height - block_height).max(0.0) * 0.5)
-            }
-            BasicTitleVerticalAlign::Bottom => safe_top + (safe_height - block_height).max(0.0),
-        };
-        let offset_x = safe_left.round() as i32;
-        let offset_y = vertical_offset.round() as i32;
-
-        let mut bounds = PixelBounds::default();
-        buffer.draw(
-            font_system,
-            &mut self.swash_cache,
-            cosmic_text::Color::rgb(255, 255, 255),
-            |x, y, width, height, color| {
-                if color.a() > 0 {
-                    bounds.include(
-                        x.saturating_add(offset_x),
-                        y.saturating_add(offset_y),
-                        width,
-                        height,
-                    );
-                }
-            },
-        );
-        trim_swash_cache_to_aggregate_budget(
-            &mut self.swash_cache,
-            self.cache_bytes,
-            self.max_cache_bytes,
-            self.max_glyph_cache_entries,
-        );
-
-        let (crop_x, crop_y, width, height) = bounds.extent()?.unwrap_or((0, 0, 1, 1));
-        if !with_pixels {
-            validate_face_binding(
-                font_system,
-                primary_id,
-                &resolved_postscript_name,
-                face_fingerprint,
-            )?;
-            admit(0)?;
-            return Ok(TitleProduction::Metadata(BasicTitleRasterMetadata {
-                extent: mondrian_effects::EffectFrameExtent::new(width, height),
-                sampled_origin: [crop_x, crop_y],
-                sampled_scale: uniform_scale,
-                sampling,
+            layout::TitleCanvas {
+                author_resolution,
+                title_safe_margin,
+                sampled_resolution,
                 working_color_space,
-                identity,
-                face_fingerprint,
-            }));
-        }
-        admit_raster(width, height)?;
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(BasicTitleRasterError::RasterSizeOverflow)?;
-        let pixel_bytes = pixel_count
-            .checked_mul(std::mem::size_of::<[f32; 4]>())
-            .ok_or(BasicTitleRasterError::RasterSizeOverflow)?;
-        admit(pixel_bytes)?;
-        let mut pixels = vec![[0.0f32; 4]; pixel_count];
-        buffer.draw(
-            font_system,
-            &mut self.swash_cache,
-            cosmic_text::Color::rgb(255, 255, 255),
-            |x, y, draw_width, draw_height, color| {
-                if color.a() == 0 {
-                    return;
-                }
-                paint_coverage(
-                    &mut pixels,
-                    width,
-                    height,
-                    x.saturating_add(offset_x).saturating_sub(crop_x),
-                    y.saturating_add(offset_y).saturating_sub(crop_y),
-                    draw_width,
-                    draw_height,
-                    color.a() as f32 / 255.0,
-                    title.fill,
-                );
+                owner_sample_aspect_ratio,
             },
-        );
-        trim_swash_cache_to_aggregate_budget(
-            &mut self.swash_cache,
-            self.cache_bytes,
-            self.max_cache_bytes,
-            self.max_glyph_cache_entries,
-        );
-        validate_face_binding(
-            font_system,
-            primary_id,
-            &resolved_postscript_name,
-            face_fingerprint,
         )?;
-
-        let frame = BasicTitleRasterFrame {
-            frame: CpuColorFrame::working(WorkingRgbaF32Frame {
-                sampling,
-                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                width,
-                height,
-                data: pixels,
-                color_space: working_color_space,
-            }),
-            sampled_origin: [crop_x, crop_y],
-            sampled_scale: uniform_scale,
-            identity,
-            diagnostics: BasicTitleRasterDiagnostics {
-                requested_family: title.font_family.clone(),
-                resolved_postscript_name,
-                resolved_weight,
-                face_fingerprint,
-                glyphs,
-                cache_hit: false,
-            },
-        };
-        self.insert_cache(identity, frame.clone());
-        Ok(TitleProduction::Pixels(frame))
+        admit(0)?;
+        Ok(metadata)
     }
 
     fn insert_cache(&mut self, key: BasicTitleRasterIdentity, frame: BasicTitleRasterFrame) {
@@ -935,7 +756,9 @@ impl BasicTitleRasterizer {
         if frame_bytes > self.max_cache_bytes {
             return;
         }
-        if let Some(replaced) = self.cache.put(key, frame) {
+        // Account for both same-key replacement and capacity eviction.
+        // LruCache::put reports only the former.
+        if let Some((_, replaced)) = self.cache.push(key, frame) {
             self.cache_bytes = self.cache_bytes.saturating_sub(replaced.retained_bytes());
         }
         self.cache_bytes = self.cache_bytes.saturating_add(frame_bytes);
@@ -1038,7 +861,7 @@ pub fn basic_title_raster_request_identity(
     owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
 ) -> BasicTitleRasterRequestIdentity {
     let mut hasher =
-        BasicTitleIdentityHasher::new(b"mondrian.renderer.basic-title-raster-request.v1");
+        BasicTitleIdentityHasher::new(b"mondrian.renderer.basic-title-raster-request.v2");
     hash_title_raster_request(
         &mut hasher,
         title,
@@ -1293,22 +1116,43 @@ fn hash_title_raster_request(
     sampled: Resolution,
     working: WorkingColorSpace,
 ) {
-    // Revision tag prevents an implementation contract change from reusing
-    // an earlier session key.
-    1u8.hash(hasher);
+    title.vector_transform.hash(hasher);
     title.text.hash(hasher);
     title.font_family.hash(hasher);
     title.font_weight.hash(hasher);
     title.font_style.hash(hasher);
     title.font_size.to_bits().hash(hasher);
-    title.fill.r.to_bits().hash(hasher);
-    title.fill.g.to_bits().hash(hasher);
-    title.fill.b.to_bits().hash(hasher);
-    title.fill.a.to_bits().hash(hasher);
+    let appearance = title.appearance;
+    for color in [
+        title.fill,
+        appearance.stroke_color,
+        appearance.shadow_color,
+        appearance.background_color,
+    ] {
+        color_channels(color).map(f32::to_bits).hash(hasher);
+    }
+    for value in [
+        appearance.stroke_width,
+        appearance.shadow_distance,
+        appearance.shadow_angle,
+        appearance.shadow_softness,
+        appearance.background_opacity,
+        appearance.opacity,
+    ] {
+        value.to_bits().hash(hasher);
+    }
     title.tracking_em.to_bits().hash(hasher);
+    title.reveal.to_bits().hash(hasher);
     title.line_height.to_bits().hash(hasher);
     title.horizontal_align.hash(hasher);
     title.vertical_align.hash(hasher);
+    title.layout_anchor.map(|anchor| anchor.map(f32::to_bits)).hash(hasher);
+    title.positioned_lines.len().hash(hasher);
+    for line in &title.positioned_lines {
+        line.text.hash(hasher);
+        line.anchor.map(f32::to_bits).hash(hasher);
+        line.font_size.to_bits().hash(hasher);
+    }
     author.width.hash(hasher);
     author.height.hash(hasher);
     title_safe_margin.to_bits().hash(hasher);
@@ -1405,16 +1249,60 @@ fn paint_coverage(
     }
 }
 
+fn color_channels(color: mondrian_core::Color) -> [f32; 4] {
+    [color.r, color.g, color.b, color.a]
+}
+
+fn title_metadata_rect(metadata: BasicTitleRasterMetadata) -> title_decoration::Rect {
+    let origin = metadata.sampled_origin();
+    let extent = metadata.extent();
+    title_decoration_rect(origin, extent.width(), extent.height())
+}
+
+fn title_decoration_rect(origin: [i32; 2], width: u32, height: u32) -> title_decoration::Rect {
+    let x0 = i64::from(origin[0]);
+    let y0 = i64::from(origin[1]);
+    title_decoration::Rect {
+        x0,
+        y0,
+        x1: x0 + i64::from(width),
+        y1: y0 + i64::from(height),
+    }
+}
+
+fn title_rect_origin(rect: title_decoration::Rect) -> Result<[i32; 2], BasicTitleRasterError> {
+    let x = i32::try_from(rect.x0).map_err(|_| BasicTitleRasterError::RasterSizeOverflow)?;
+    let y = i32::try_from(rect.y0).map_err(|_| BasicTitleRasterError::RasterSizeOverflow)?;
+    Ok([x, y])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mondrian_core::{default_basic_title_font_family, BasicTitle, TimelineTime};
+    use mondrian_core::{
+        default_basic_title_font_family, BasicTitle, BasicTitleVerticalAlign, TimelineTime,
+    };
 
-    fn evaluated(text: &str) -> EvaluatedBasicTitle {
+    pub(super) fn evaluated(text: &str) -> EvaluatedBasicTitle {
         BasicTitle::new(text, default_basic_title_font_family())
             .expect("title")
             .evaluate(TimelineTime::ZERO)
             .expect("evaluate")
+    }
+
+    #[test]
+    fn title_font_discovery_only_coalesces_overlapping_scans() {
+        let slot = Mutex::new(Weak::new());
+        let first = join_font_discovery(&slot);
+        let second = join_font_discovery(&slot);
+        assert!(Arc::ptr_eq(&first, &second));
+        first.get_or_init(|| ("en-US".to_owned(), fontdb::Database::new()));
+        assert_eq!(second.get_or_init(|| panic!("rescan")).0, "en-US");
+        let refresh = join_font_discovery(&slot);
+        assert!(!Arc::ptr_eq(&refresh, &first));
+        assert!(refresh.get().is_none());
+        drop(refresh);
+        assert!(slot.lock().expect("discovery slot").upgrade().is_none());
     }
 
     #[test]
@@ -1525,6 +1413,346 @@ mod tests {
             )
             .expect("the default title must use its declared font");
         assert!(output.frame.rgba_f32().data.iter().any(|pixel| pixel[3] > 0.0));
+    }
+
+    #[test]
+    fn clip_info_title_aligns_about_the_requested_anchor() {
+        use mondrian_core::automation::{PropertyMutation, PropertyValue};
+
+        let resolution = Resolution { width: 400, height: 200 };
+        let mut title = BasicTitle::new_clip_info(default_basic_title_font_family()).unwrap();
+        title
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: BasicTitle::FONT_SIZE_PATH.to_owned(),
+                value: PropertyValue::Float(34.0),
+            })
+            .unwrap();
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let positions: Vec<_> = ["left", "center", "right"]
+            .into_iter()
+            .map(|alignment| {
+                title
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: BasicTitle::HORIZONTAL_ALIGN_PATH.to_owned(),
+                        value: PropertyValue::Enum(alignment.to_owned()),
+                    })
+                    .unwrap();
+                let info = title.clip_info().unwrap().unwrap();
+                let evaluated = title
+                    .evaluate_clip_info_for_render(TimelineTime::ZERO, info, "Shot 12", resolution)
+                    .unwrap();
+                let frame = rasterizer
+                    .rasterize(
+                        &evaluated,
+                        resolution,
+                        0.2,
+                        resolution,
+                        WorkingColorSpace::LinearRec709,
+                        mondrian_core::SampleAspectRatio::SQUARE,
+                    )
+                    .unwrap();
+                let x = frame.sampled_source_to_author()[2];
+                (x, frame.frame().rgba_f32().width as f32)
+            })
+            .collect();
+        let [left, center, right] = positions.as_slice() else {
+            unreachable!()
+        };
+        assert!((left.0 - 200.0).abs() <= 5.0);
+        assert!((center.0 + center.1 * 0.5 - 200.0).abs() <= 5.0);
+        assert!((right.0 + right.1 - 200.0).abs() <= 5.0);
+    }
+
+    #[test]
+    fn timecode_title_raster_identity_includes_label_and_anchor() {
+        use mondrian_core::{Rational, TimelineDisplaySettings, TitleTimecode};
+
+        let clock = TitleTimecode::default();
+        let evaluate = |clock, sequence_time| {
+            BasicTitle::new_timecode(clock, default_basic_title_font_family())
+                .unwrap()
+                .evaluate_for_render(
+                    TimelineTime::ZERO,
+                    sequence_time,
+                    Rational::FPS_30,
+                    TimelineDisplaySettings::frames(0),
+                    None,
+                )
+                .unwrap()
+        };
+        let resolution = Resolution { width: 320, height: 180 };
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let mut render = |title: &EvaluatedBasicTitle| {
+            rasterizer
+                .rasterize(
+                    title,
+                    resolution,
+                    0.20,
+                    resolution,
+                    WorkingColorSpace::LinearRec709,
+                    mondrian_core::SampleAspectRatio::SQUARE,
+                )
+                .unwrap()
+        };
+        let at_origin = evaluate(clock, TimelineTime::ZERO);
+        let first = render(&at_origin);
+        assert!(render(&at_origin).diagnostics.cache_hit);
+        assert!(first.frame().rgba_f32().data.iter().any(|pixel| pixel[3] > 0.0));
+
+        let next = evaluate(clock, TimelineTime::new(1, 30).unwrap());
+        assert_eq!(next.text, "00:00:00:01");
+        assert_ne!(render(&next).identity(), first.identity());
+
+        let moved = evaluate(
+            TitleTimecode { position: [45.6, 31.6], ..clock },
+            TimelineTime::ZERO,
+        );
+        let moved = render(&moved);
+        assert_ne!(moved.identity(), first.identity());
+        let a = first.sampled_source_to_author();
+        let b = moved.sampled_source_to_author();
+        assert_eq!([b[2] - a[2], b[5] - a[5]], [20.0, 6.0]);
+        assert_eq!(first.frame().rgba_f32().data, moved.frame().rgba_f32().data);
+
+        let mut transparent = at_origin;
+        transparent.appearance.background_opacity = 0.0;
+        assert!(render(&transparent).frame().uses_bilinear_composite_projection());
+    }
+
+    pub(super) fn positioned_title() -> EvaluatedBasicTitle {
+        let mut title = evaluated("");
+        title.appearance.opacity = 0.6;
+        title.positioned_lines = vec![
+            mondrian_core::PositionedTitleLine {
+                text: "Left".into(),
+                anchor: [-74.0, 23.0],
+                font_size: 28.0,
+            },
+            mondrian_core::PositionedTitleLine {
+                text: "Right".into(),
+                anchor: [158.0, 60.0],
+                font_size: 41.0,
+            },
+        ];
+        title
+    }
+
+    #[test]
+    fn positioned_layout_admits_only_the_union_and_retains_nothing_on_refusal() {
+        let title = positioned_title();
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let author = Resolution::FHD;
+        let sampled = Resolution::HD;
+        let space = WorkingColorSpace::LinearRec2020;
+        let par = mondrian_core::SampleAspectRatio::new(4, 3).unwrap();
+        let metadata = rasterizer
+            .metadata_with_admission(&title, author, 0.1, sampled, space, par, |bytes| {
+                assert_eq!(bytes, 0);
+                Ok::<_, BasicTitleRasterError>(())
+            })
+            .unwrap();
+        assert!(metadata.sampled_origin()[0] < 0);
+        assert_eq!(metadata.sampling().sample_aspect_ratio(), par);
+        assert!(rasterizer.cache.is_empty());
+        let expected = metadata.extent().width() as usize
+            * metadata.extent().height() as usize
+            * std::mem::size_of::<[f32; 4]>();
+        let refusal =
+            BasicTitleRasterError::InvalidImageDomain { reason: "consumer refused union" };
+        let mut requests = Vec::new();
+        let error = rasterizer
+            .rasterize_with_admission(&title, author, 0.1, sampled, space, par, |bytes| {
+                requests.push(bytes);
+                Err(refusal.clone())
+            })
+            .unwrap_err();
+        assert_eq!(error, refusal);
+        assert_eq!(requests, [expected]);
+        assert!(rasterizer.cache.is_empty());
+        assert_eq!(rasterizer.cache_bytes, 0);
+        let mut first = None;
+        for warm in [false, true] {
+            requests.clear();
+            let raster = rasterizer
+                .rasterize_with_admission(&title, author, 0.1, sampled, space, par, |bytes| {
+                    requests.push(bytes);
+                    Ok::<_, BasicTitleRasterError>(())
+                })
+                .unwrap();
+            assert_eq!(requests, [expected]);
+            assert_eq!(raster.metadata(), metadata);
+            assert_eq!(raster.diagnostics().cache_hit, warm);
+            if let Some(original) = &first {
+                assert!(raster.frame().shares_storage_with(original));
+            }
+            first = Some(raster.into_frame());
+        }
+    }
+
+    #[test]
+    fn oversized_positioned_union_fails_before_consumer_admission() {
+        let mut title = positioned_title();
+        title.positioned_lines[1].anchor = [9000.0, 9000.0];
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let error = rasterizer
+            .rasterize_with_admission(
+                &title,
+                Resolution::FHD,
+                0.1,
+                Resolution::FHD,
+                WorkingColorSpace::LinearRec709,
+                mondrian_core::SampleAspectRatio::SQUARE,
+                |_| -> Result<(), BasicTitleRasterError> {
+                    panic!("oversized crop must be refused by the producer")
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BasicTitleRasterError::RasterBudgetExceeded { .. }
+        ));
+        assert!(rasterizer.cache.is_empty());
+    }
+
+    #[test]
+    fn positioned_lines_survive_partial_cache_hits_and_capacity_eviction() {
+        let mut rasterizer = BasicTitleRasterizer::with_cache_budget(2, DEFAULT_CACHE_BYTES);
+        let mut title = positioned_title();
+        let render = |r: &mut BasicTitleRasterizer, t: &EvaluatedBasicTitle| {
+            r.rasterize(
+                t,
+                Resolution::FHD,
+                0.1,
+                Resolution::HD,
+                WorkingColorSpace::LinearRec709,
+                mondrian_core::SampleAspectRatio::SQUARE,
+            )
+            .unwrap()
+        };
+        let check = |r: &BasicTitleRasterizer| {
+            let actual: usize = r.cache.iter().map(|(_, frame)| frame.retained_bytes()).sum();
+            assert_eq!(r.cache_bytes, actual);
+            assert_eq!(r.retained_cache_bytes(), actual + r.glyph_cache_bytes());
+        };
+        let original = render(&mut rasterizer, &title);
+        assert_eq!(rasterizer.cache.len(), 2);
+        check(&rasterizer);
+        // Line two is still cached. A miss on the new first line must not
+        // evict the second before the union has actually consumed it.
+        title.positioned_lines[0].text = "A longer label".into();
+        let mixed = render(&mut rasterizer, &title);
+        assert_ne!(original.identity(), mixed.identity());
+        let cold = render(&mut BasicTitleRasterizer::new(), &title);
+        assert_eq!(mixed.metadata(), cold.metadata());
+        assert_eq!(mixed.frame(), cold.frame());
+        assert!(render(&mut rasterizer, &title).diagnostics().cache_hit);
+        check(&rasterizer);
+        rasterizer.insert_cache(mixed.identity(), mixed);
+        check(&rasterizer);
+    }
+
+    #[test]
+    fn metadata_burn_in_applies_global_opacity_once_after_line_overlap() {
+        let mut title = evaluated("");
+        let line = mondrian_core::PositionedTitleLine {
+            text: "Overlap".into(),
+            anchor: [320.0, 160.0],
+            font_size: 36.0,
+        };
+        title.appearance.opacity = 0.4;
+        title.positioned_lines = vec![line.clone(), line];
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let mut render = |title: &EvaluatedBasicTitle| {
+            rasterizer
+                .rasterize(
+                    title,
+                    Resolution::FHD,
+                    0.15,
+                    Resolution::FHD,
+                    WorkingColorSpace::LinearRec709,
+                    mondrian_core::SampleAspectRatio::SQUARE,
+                )
+                .unwrap()
+        };
+        let combined = render(&title);
+        let max_alpha = combined
+            .frame()
+            .rgba_f32()
+            .data
+            .iter()
+            .map(|pixel| pixel[3])
+            .fold(0.0, f32::max);
+        assert!((max_alpha - 0.4).abs() < 1e-6);
+        assert!(render(&title).diagnostics().cache_hit);
+        title.positioned_lines[1].anchor[1] += 20.0;
+        assert_ne!(combined.identity(), render(&title).identity());
+    }
+
+    #[test]
+    fn decorated_title_keeps_the_glyph_anchor_and_applies_opacity_to_the_group() {
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let mut title = evaluated("Mondrian\nTitle");
+        title.font_size = 34.0;
+        title.horizontal_align = BasicTitleHorizontalAlign::Left;
+        title.vertical_align = BasicTitleVerticalAlign::Top;
+        let mut rasterize = |title: &EvaluatedBasicTitle| {
+            rasterizer
+                .rasterize(
+                    title,
+                    Resolution { width: 320, height: 180 },
+                    0.0,
+                    Resolution { width: 250, height: 119 },
+                    WorkingColorSpace::LinearRec709,
+                    mondrian_core::SampleAspectRatio::new(4, 3).unwrap(),
+                )
+                .unwrap()
+        };
+        let plain = rasterize(&title);
+        let same = rasterize(&title);
+        assert!(same.diagnostics.cache_hit);
+        assert_eq!(plain.frame.rgba_f32().data, same.frame.rgba_f32().data);
+        title.appearance.opacity = 0.25;
+        let dim = rasterize(&title);
+        assert_eq!(
+            dim.sampled_source_to_author(),
+            plain.sampled_source_to_author()
+        );
+        for (source, dimmed) in plain.frame.rgba_f32().data.iter().zip(&dim.frame.rgba_f32().data) {
+            assert_eq!(&source[..3], &dimmed[..3]);
+            assert_eq!(source[3] * 0.25, dimmed[3]);
+        }
+
+        let query = BasicTitleFontQuery::from_title(&title);
+        title.appearance.stroke_width = 9.0;
+        title.appearance.shadow_distance = 6.0;
+        title.appearance.background_opacity = 0.5;
+        title.appearance.opacity = 1.0;
+        let decorated = rasterize(&title);
+        assert_eq!(BasicTitleFontQuery::from_title(&title), query);
+        assert_eq!(
+            decorated.diagnostics.face_fingerprint,
+            plain.diagnostics.face_fingerprint
+        );
+        assert_ne!(decorated.identity, plain.identity);
+        assert!(decorated.frame.descriptor().width > plain.frame.descriptor().width);
+        assert!(decorated.frame.descriptor().height > plain.frame.descriptor().height);
+        assert!(decorated.sampled_source_to_author()[2] < plain.sampled_source_to_author()[2]);
+        assert!(decorated.sampled_source_to_author()[5] < plain.sampled_source_to_author()[5]);
+        title.appearance.opacity = 0.5;
+        let dim = rasterize(&title);
+        assert_eq!(
+            dim.sampled_source_to_author(),
+            decorated.sampled_source_to_author()
+        );
+        for (source, dimmed) in
+            decorated.frame.rgba_f32().data.iter().zip(&dim.frame.rgba_f32().data)
+        {
+            assert_eq!(&source[..3], &dimmed[..3]);
+            assert_eq!(source[3] * 0.5, dimmed[3]);
+        }
+        title.text = "   \n   ".into();
+        let blank = rasterize(&title);
+        assert_eq!(blank.frame.rgba_f32().data, [[0.0; 4]]);
     }
 
     #[test]
@@ -2001,8 +2229,17 @@ mod tests {
         };
         variants.push(("fill", changed));
         let mut changed = title.clone();
+        changed.appearance.shadow_angle = 315.0;
+        variants.push(("shadow_angle", changed));
+        let mut changed = title.clone();
+        changed.positioned_lines = positioned_title().positioned_lines;
+        variants.push(("positioned_lines", changed));
+        let mut changed = title.clone();
         changed.tracking_em += 0.01;
         variants.push(("tracking", changed));
+        let mut changed = title.clone();
+        changed.reveal = 0.5;
+        variants.push(("reveal", changed));
         let mut changed = title.clone();
         changed.line_height += 0.1;
         variants.push(("line_height", changed));

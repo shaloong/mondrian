@@ -173,11 +173,37 @@ pub(crate) enum EvaluationState {
 /// keeps completion of one source sample, proxy, color interpretation, or
 /// hardware-preparation intent from invalidating another sample of the same
 /// Asset.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum EvaluationDependency {
     /// Exact media work has an admitted queued/in-flight producer. Transient
     /// admission deferrals are deliberately never represented here.
     MediaProducer(MediaPreviewKey),
+    /// A fixed original-media sample whose profile affects the frame.
+    GrainSource(MediaPreviewKey),
+    CleanPlate(Arc<crate::app::preview_timeline_execution::CleanPlateSourceEvidence>),
+    OrderedProjection(Arc<crate::app::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryProjectionContext>),
+}
+
+impl PartialEq for EvaluationDependency {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MediaProducer(a), Self::MediaProducer(b))
+            | (Self::GrainSource(a), Self::GrainSource(b)) => a == b,
+            (Self::CleanPlate(a), Self::CleanPlate(b)) => Arc::ptr_eq(a, b),
+            (Self::OrderedProjection(a), Self::OrderedProjection(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for EvaluationDependency {}
+
+impl EvaluationDependency {
+    pub(super) const fn media_key(&self) -> Option<&MediaPreviewKey> {
+        match self {
+            Self::MediaProducer(key) | Self::GrainSource(key) => Some(key),
+            Self::CleanPlate(_) | Self::OrderedProjection(_) => None,
+        }
+    }
 }
 
 /// Typed reason why evaluation could not produce a plan.
@@ -454,6 +480,17 @@ impl EvaluationWorkingSet {
         Some(Arc::clone(&entry.evaluation))
     }
 
+    /// Retire one picture whose external source facts no longer authorize its
+    /// retained value. Drop completion evidence and original producer interest
+    /// together so neither can suppress a fresh source wave for the same key.
+    pub(crate) fn invalidate_key(&mut self, key: FrameEvaluationKey) {
+        self.entries.retain(|entry| entry.key != key);
+        self.waiting.retain(|entry| entry.key != key);
+        if self.completed.as_ref().is_some_and(|proof| proof.key == key) {
+            self.completed = None;
+        }
+    }
+
     /// Return the retained wait dependencies for an exact key, if resident.
     ///
     /// Ready evaluations are scheduling-independent, but a wait is authority
@@ -483,7 +520,12 @@ impl EvaluationWorkingSet {
             }
             return None;
         }
-        if !self.waiting[index].memoized {
+        if !self.waiting[index].memoized
+            || self.waiting[index]
+                .preparation
+                .as_ref()
+                .is_some_and(|preparation| preparation.requires_auxiliary_source_revalidation())
+        {
             return None;
         }
         Some(Arc::clone(&self.waiting[index].pending_dependencies))
@@ -653,37 +695,43 @@ impl EvaluationWorkingSet {
     /// Drop exact dependents and report whether a waiting candidate became actionable.
     pub(crate) fn invalidate_for_media_key(&mut self, media_key: &MediaPreviewKey) -> bool {
         if self.completed.as_ref().is_some_and(|proof| {
-            proof.dependencies.iter().any(|dependency| {
-                matches!(dependency, EvaluationDependency::MediaProducer(key) if key == media_key)
-            })
+            proof
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.media_key() == Some(media_key))
         }) {
             self.completed = None;
         }
         let mut released = false;
         self.waiting.retain_mut(|entry| {
-            let matches = entry.pending_dependencies.iter().any(|dependency| {
-                matches!(
-                    dependency,
-                    EvaluationDependency::MediaProducer(key) if key == media_key
-                )
-            });
-            if !matches { return true; }
+            let matches = entry
+                .pending_dependencies
+                .iter()
+                .any(|dependency| dependency.media_key() == Some(media_key));
+            if !matches {
+                return true;
+            }
             released = true;
             if entry.preparation.is_some() {
                 entry.memoized = false;
-                entry.pending_dependencies = entry.pending_dependencies.iter().filter(|dependency| {
-                    !matches!(dependency, EvaluationDependency::MediaProducer(key) if key == media_key)
-                }).cloned().collect::<Vec<_>>().into();
+                entry.pending_dependencies = entry
+                    .pending_dependencies
+                    .iter()
+                    .filter(|dependency| dependency.media_key() != Some(media_key))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into();
                 true
-            } else { false }
+            } else {
+                false
+            }
         });
         self.entries.retain(|entry| {
-            !entry.evaluation.dependencies.iter().any(|dependency| {
-                matches!(
-                    dependency,
-                    EvaluationDependency::MediaProducer(key) if key == media_key
-                )
-            })
+            !entry
+                .evaluation
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.media_key() == Some(media_key))
         });
         released
     }
@@ -691,10 +739,15 @@ impl EvaluationWorkingSet {
 
 fn element_retains_media_residency(element: &ResolvedPreviewElement) -> bool {
     match element {
+        ResolvedPreviewElement::WithAuxiliary { element, inputs } => {
+            element_retains_media_residency(element) || inputs.iter().any(|input| {
+                input.sources.iter().any(|source| source.frame.as_ref().is_some_and(|frame| frame.retains_media_residency()))
+            })
+        }
         ResolvedPreviewElement::Media { frame, .. } => frame.retains_media_residency(),
         ResolvedPreviewElement::CrossDissolve { left, right, .. } => [left, right]
             .into_iter()
-            .any(|input| matches!(input.as_ref(), ResolvedPreviewTransitionInput::Media { frame, .. } if frame.retains_media_residency())),
+            .any(|input| matches!(input, ResolvedPreviewTransitionInput::Media { frame, .. } if frame.retains_media_residency())),
         ResolvedPreviewElement::SolidColor(_)
         | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
         | ResolvedPreviewElement::RegisteredTransition { .. }
@@ -704,6 +757,17 @@ fn element_retains_media_residency(element: &ResolvedPreviewElement) -> bool {
 
 fn element_pins_decoder_resource(element: &ResolvedPreviewElement) -> bool {
     match element {
+        ResolvedPreviewElement::WithAuxiliary { element, inputs } => {
+            element_pins_decoder_resource(element)
+                || inputs.iter().any(|input| {
+                    input.sources.iter().any(|source| {
+                        source
+                            .frame
+                            .as_ref()
+                            .is_some_and(|frame| frame.decoder_resource_units() != 0)
+                    })
+                })
+        }
         ResolvedPreviewElement::Media { frame, .. } => frame.decoder_resource_units() != 0,
         ResolvedPreviewElement::CrossDissolve { left, right, .. } => {
             transition_input_pins_decoder_resource(left)

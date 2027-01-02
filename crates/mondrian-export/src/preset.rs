@@ -1334,6 +1334,11 @@ pub struct TimelineExportSnapshot {
     /// the encoded audio Program Output over `range`.
     #[serde(default)]
     pub media: HashMap<AssetId, ExportMediaDependency>,
+    /// Optional, frozen recording-clock facts used by reachable titles.
+    /// These sources need no essence admission or audio decode.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sound_timecodes:
+        HashMap<AssetId, HashMap<AudioSourceComponentId, mondrian_core::AudioSourceTimecode>>,
     #[serde(default)]
     pub range: TimelineExportRange,
     /// Non-persistent immutable visual/audio Programs and font bytes that
@@ -1362,6 +1367,7 @@ impl TimelineExportSnapshot {
             sequence,
             sequences,
             media,
+            sound_timecodes: HashMap::new(),
             range,
             prepared_execution: None,
         }
@@ -1385,6 +1391,7 @@ impl TimelineExportSnapshot {
             sequence,
             sequences,
             media,
+            sound_timecodes: HashMap::new(),
             range,
             prepared_execution: Some(prepared_execution),
         }
@@ -1424,6 +1431,9 @@ impl TimelineExportSnapshot {
 pub struct ExportMediaDependency {
     /// Source path resolved when the snapshot was captured.
     pub path: PathBuf,
+    /// Asset Library name captured with the job, independent of the file name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_asset_name: Option<String>,
     /// Exact source revision that the export is allowed to publish from.
     pub source_fingerprint: MediaFileFingerprint,
     /// Decoder/container family frozen by the admitted media probe.

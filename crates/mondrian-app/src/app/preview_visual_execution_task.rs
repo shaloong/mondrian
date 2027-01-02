@@ -313,6 +313,7 @@ pub(crate) enum VisualExecutionTaskFailure {
     PreparedTimeline {
         reason: String,
         blocked: Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+        terminal: Option<super::preview_unavailability::PreviewUnavailability>,
         exclusive_instance_wait: Option<mondrian_core::EffectProcessorOwnerId>,
     },
     /// Broker lifecycle, preemption, or deadline evidence stopped execution.
@@ -336,6 +337,27 @@ pub(crate) enum VisualExecutionTaskFailure {
 }
 
 impl VisualExecutionTaskFailure {
+    pub(crate) fn unavailability(
+        &self,
+    ) -> Option<super::preview_unavailability::PreviewUnavailability> {
+        match self {
+            Self::PreparedTimeline { terminal, blocked, reason, .. } => {
+                if blocked.is_some() {
+                    Some(super::preview_unavailability::PreviewUnavailability::blocked(
+                        terminal.as_ref().map_or(
+                            super::preview_unavailability::PreviewOutputStage::TimelineComposite,
+                            super::preview_unavailability::PreviewUnavailability::stage,
+                        ),
+                        terminal.as_ref().map_or(reason.as_str(), |reason| reason.detail()),
+                    ))
+                } else {
+                    terminal.clone()
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
         match self {
             Self::PreparedTimeline { exclusive_instance_wait, .. } => *exclusive_instance_wait,
@@ -1259,25 +1281,25 @@ fn visual_execution_worker(
             catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(test)]
                 execution.payload.apply_test_control();
-                #[expect(clippy::result_large_err, reason = "Backpressure returns the same source request and leases without allocating a new refusal carrier")]
                 let mut publish_source = |request| match results
-                        .try_send(VisualExecutionTaskResult::SourceRequest(Box::new(request)))
-                    {
-                        Ok(()) => {
-                            work_notifier.result_became_pollable();
-                            Ok(())
-                        }
-                        Err(mpsc::TrySendError::Full(
-                            VisualExecutionTaskResult::SourceRequest(request),
-                        )) => Err(mpsc::TrySendError::Full(*request)),
-                        Err(mpsc::TrySendError::Disconnected(
-                            VisualExecutionTaskResult::SourceRequest(request),
-                        )) => Err(mpsc::TrySendError::Disconnected(*request)),
-                        _ => unreachable!("source publication returns its original payload"),
-                    };
-                let confirmation = execution.payload.viewer_edit_confirmation.filter(|confirmation| {
-                    executor.with_composite_scratch(|scratch| confirmation.arm(scratch))
-                });
+                    .try_send(VisualExecutionTaskResult::SourceRequest(request))
+                {
+                    Ok(()) => {
+                        work_notifier.result_became_pollable();
+                        Ok(())
+                    }
+                    Err(mpsc::TrySendError::Full(VisualExecutionTaskResult::SourceRequest(
+                        request,
+                    ))) => Err(mpsc::TrySendError::Full(request)),
+                    Err(mpsc::TrySendError::Disconnected(
+                        VisualExecutionTaskResult::SourceRequest(request),
+                    )) => Err(mpsc::TrySendError::Disconnected(request)),
+                    _ => unreachable!("source publication returns its original payload"),
+                };
+                let confirmation =
+                    execution.payload.viewer_edit_confirmation.filter(|confirmation| {
+                        executor.with_composite_scratch(|scratch| confirmation.arm(scratch))
+                    });
                 let result = execute_visual_payload(
                     execution.payload,
                     identity,
@@ -1342,12 +1364,7 @@ fn execute_visual_payload(
     broker: &VisualExecutionBroker,
     executor: &mut HeterogeneousCpuPrefixBatchExecutor,
     ordered_playback: &mut Option<OrderedPlayback>,
-    publish_source: &mut dyn FnMut(
-        super::preview_processor_sources::PreviewProcessorSourceRequest,
-    ) -> Result<
-        (),
-        mpsc::TrySendError<super::preview_processor_sources::PreviewProcessorSourceRequest>,
-    >,
+    publish_source: &mut super::preview_processor_sources::PreviewSourcePublisher<'_>,
 ) -> Result<VisualExecutionTaskOutput, VisualExecutionTaskFailure> {
     match payload.work {
         VisualExecutionWork::PreparedTimeline { work, effect_session, cpu_grant, ordered } => {
@@ -1385,27 +1402,36 @@ fn execute_visual_payload(
                 generation: identity.generation,
                 epoch: payload.epoch,
             };
-            let mut client = payload.source_work.as_ref().map(|sources| {
+            let client = std::cell::RefCell::new(payload.source_work.as_ref().map(|sources| {
                 super::preview_processor_sources::PreviewProcessorSourceClient::new(
                     scope,
                     sources,
                     publish_source,
                 )
-            });
+            }));
             if work.request().generation() != identity.generation {
                 return Err(VisualExecutionTaskFailure::PreparedTimeline {
                     blocked: None,
                     exclusive_instance_wait: None,
                     reason: "prepared Timeline changed its original generation".into(),
+                    terminal: None,
                 });
             }
+            work.validate_auxiliary_working_set().map_err(|error| {
+                VisualExecutionTaskFailure::PreparedTimeline {
+                    blocked: None,
+                    exclusive_instance_wait: None,
+                    reason: error.to_string(),
+                    terminal: Some(error.unavailability()),
+                }
+            })?;
             let mut blocked = None;
             let output = executor.with_composite_scratch(|scratch| {
                 scratch.reconfigure_effect_execution(effect_session);
                 scratch.reconfigure_cpu_working_set(cpu_grant);
                 scratch.bind_effect_execution_generation(identity.generation);
                 let owned = std::cell::RefCell::new(std::mem::take(scratch));
-                let result = match (ordered.as_deref(), client.as_mut()) {
+                let result = match (ordered.as_deref(), client.borrow_mut().as_mut()) {
                     (Some(sources), Some(client)) => work.execute_ordered(
                         sources, &owned, &mut control, client, &mut blocked,
                         (identity.work_class == FrameWorkClass::Playback).then_some(ordered_playback),
@@ -1429,6 +1455,7 @@ fn execute_visual_payload(
                         blocked: None,
                         exclusive_instance_wait: None,
                         reason: format!("prepared Timeline stopped: {reason:?}"),
+                        terminal: None,
                     },
                     |evidence| VisualExecutionTaskFailure::BrokerCanceled { evidence },
                 ));
@@ -1441,6 +1468,7 @@ fn execute_visual_payload(
                             blocked: None,
                             exclusive_instance_wait: None,
                             reason: error.to_string(),
+                            terminal: None,
                         }
                     })?;
                     Ok(VisualExecutionTaskOutput::PreparedTimeline {
@@ -1455,6 +1483,7 @@ fn execute_visual_payload(
                     blocked,
                     exclusive_instance_wait: reason.exclusive_instance_wait(),
                     reason: reason.detail().to_owned(),
+                    terminal: Some(reason),
                 }),
                 super::preview_timeline_execution::PreviewTimelineResolution::Pending {
                     ..
@@ -1462,6 +1491,7 @@ fn execute_visual_payload(
                     blocked: None,
                     exclusive_instance_wait: None,
                     reason: "source-ready worker returned to pre-DSP preparation".into(),
+                    terminal: None,
                 }),
             }
         }

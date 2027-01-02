@@ -2,6 +2,7 @@
 
 use crate::{
     clip::{ActiveClip, Clip},
+    scene_light::SceneLight,
     track::{Track, TrackType},
 };
 pub use mondrian_core::AudioChannelLayout;
@@ -1388,6 +1389,15 @@ pub struct Sequence {
     /// Optional full-composite grade evaluated once after track compositing.
     #[serde(default)]
     pub timeline_grade: Option<mondrian_core::GradeDefinitionId>,
+    /// Ordered lights in this Sequence's own time and coordinate system.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_lights: AuthoringList<SceneLight>,
+    /// Perspective camera owned by the sequence, sampled on its exact clock.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::scene_camera::SceneCamera::is_default"
+    )]
+    pub scene_camera: crate::scene_camera::SceneCamera,
     /// Final Program Output dynamic-metadata authoring and delivery intent.
     pub dynamic_hdr: crate::dynamic_hdr::DynamicHdrAuthorState,
     pub audio_tracks: AuthoringList<Track>,
@@ -1416,6 +1426,8 @@ impl AuthoringFootprint for Sequence {
             grade_definitions,
             grade_groups,
             timeline_grade: _,
+            scene_lights,
+            scene_camera,
             dynamic_hdr,
             audio_tracks,
             audio_roles,
@@ -1431,6 +1443,8 @@ impl AuthoringFootprint for Sequence {
         collector.collect(video_transitions)?;
         collector.collect(grade_definitions)?;
         collector.collect(grade_groups)?;
+        collector.collect(scene_lights)?;
+        collector.collect(scene_camera)?;
         collector.collect(dynamic_hdr)?;
         collector.collect(audio_tracks)?;
         collector.collect(audio_roles)?;
@@ -1568,6 +1582,14 @@ impl Sequence {
         }
         self.settings.validate_with_color_environment(color_environment)?;
         self.validate_grade_hierarchy()?;
+        for light in &self.scene_lights {
+            light
+                .validate()
+                .map_err(|error| mondrian_core::MondrianError::WorkflowStepFailed {
+                    step_id: "validate_scene_light".to_owned(),
+                    reason: format!("Sequence {} light {}: {error}", self.id, light.id),
+                })?;
+        }
         self.dynamic_hdr.validate(self.settings.frame_rate)?;
         for (tracks, expected_type, role) in [
             (&self.video_tracks, TrackType::Video, "video"),
@@ -1628,6 +1650,8 @@ impl Sequence {
             grade_definitions,
             grade_groups,
             timeline_grade,
+            scene_lights,
+            scene_camera,
             dynamic_hdr,
             audio_tracks,
             audio_roles,
@@ -1647,6 +1671,8 @@ impl Sequence {
             grade_definitions: other_grade_definitions,
             grade_groups: other_grade_groups,
             timeline_grade: other_timeline_grade,
+            scene_lights: other_scene_lights,
+            scene_camera: other_scene_camera,
             dynamic_hdr: other_dynamic_hdr,
             audio_tracks: other_audio_tracks,
             audio_roles: other_audio_roles,
@@ -1665,6 +1691,8 @@ impl Sequence {
             && grade_definitions == other_grade_definitions
             && grade_groups == other_grade_groups
             && timeline_grade == other_timeline_grade
+            && scene_lights == other_scene_lights
+            && scene_camera == other_scene_camera
             && dynamic_hdr == other_dynamic_hdr
             && audio_tracks == other_audio_tracks
             && audio_roles == other_audio_roles
@@ -1697,6 +1725,8 @@ impl Sequence {
             grade_definitions: AuthoringList::new(),
             grade_groups: AuthoringList::new(),
             timeline_grade: None,
+            scene_lights: AuthoringList::new(),
+            scene_camera: Default::default(),
             dynamic_hdr: crate::dynamic_hdr::DynamicHdrAuthorState::default(),
             audio_tracks,
             audio_roles: AuthoringList::new(),
@@ -2360,6 +2390,23 @@ impl Sequence {
             clip.remap_effect_image_source_clips(&clip_ids);
         }
 
+        for title in self
+            .video_tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+            .filter_map(|clip| clip.content.basic_title_mut())
+        {
+            title
+                .remap_timecode_media_clip(|id| clip_ids.get(&id).copied())
+                .expect("a validated title can retarget a media Clip without changing its schema");
+            title.remap_clip_info_track(|id| track_ids.get(&id).copied()).expect(
+                "a validated title can retarget a source Track without changing its schema",
+            );
+            title.remap_metadata_tracks(|id| track_ids.get(&id).copied()).expect(
+                "a validated metadata title can retarget source Tracks without changing schema",
+            );
+        }
+
         let old_channels = std::mem::take(&mut self.audio_program.track_channels);
         self.audio_program.track_channels = old_channels
             .into_iter()
@@ -2389,6 +2436,9 @@ impl Sequence {
         self.fork_audio_identities_for_sequence_duplicate();
         self.fork_clip_link_groups_for_sequence_duplicate();
         self.fork_grade_hierarchy_for_sequence_duplicate();
+        for light in &mut self.scene_lights {
+            light.fork_author_identities();
+        }
         self.dynamic_hdr.fork_author_identities();
     }
 
@@ -2620,7 +2670,14 @@ impl Sequence {
         let mut clip_ids = HashSet::new();
         let mut effect_ids = HashSet::new();
         let mut mask_ids = HashSet::new();
+        let mut light_ids = HashSet::new();
         let mut has_image_inputs = false;
+
+        for light in &self.scene_lights {
+            if !light_ids.insert(light.id) {
+                return Err(duplicate_author_identity("scene light", light.id));
+            }
+        }
 
         for track in self.video_tracks.iter().chain(&self.audio_tracks) {
             if !track_ids.insert(track.id) {
@@ -3059,7 +3116,124 @@ fn rekey_exact_curve(curve: &mut mondrian_core::ExactAutomationCurve) {
     }
 }
 
+impl Sequence {
+    /// Unmuted audio Tracks requested by active Sound Timecode title fields.
+    pub fn sound_timecode_tracks(&self) -> impl Iterator<Item = &Track> {
+        let mut requested = HashSet::new();
+        for track in self.video_tracks.iter().filter(|track| track.is_visible && !track.is_muted) {
+            for clip in track.clips.iter().filter(|clip| !clip.is_disabled) {
+                if let Some(title) = clip.content.basic_title()
+                    && let Ok(Some(lines)) = title.metadata_lines()
+                {
+                    requested.extend(lines.into_iter().filter_map(|line| {
+                        (line.enabled
+                            && line.field == mondrian_core::TitleMetadataField::SoundTimecode)
+                            .then_some(line.track_id)
+                    }));
+                }
+            }
+        }
+        self.audio_tracks.iter().filter(move |track| {
+            !track.is_muted && (requested.contains(&None) || requested.contains(&Some(track.id)))
+        })
+    }
+
+    fn first_title_source_at<'a, T>(
+        &'a self,
+        time: TimelineTime,
+        track_id: Option<TrackId>,
+        mut sample: impl FnMut(&'a Clip) -> mondrian_core::Result<Option<T>>,
+    ) -> mondrian_core::Result<Option<T>> {
+        for track in self.video_tracks.iter().rev().filter(|track| {
+            track.is_visible && !track.is_muted && track_id.is_none_or(|id| track.id == id)
+        }) {
+            for clip in track.active_clips_at(time)?.into_iter().rev() {
+                if let Some(value) = sample(clip)? {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl mondrian_core::timeline_data::RenderPlanSource for Sequence {
+    fn source_resolution(&self) -> mondrian_core::Resolution {
+        self.settings.resolution
+    }
+
+    fn title_clip_info_at<'a>(
+        &'a self,
+        time: TimelineTime,
+        info: mondrian_core::TitleClipInfo,
+        title_assets: Option<&'a mondrian_core::TitleAssetMetadata>,
+    ) -> mondrian_core::Result<Option<&'a str>> {
+        self.first_title_source_at(time, info.track_id, |clip| {
+            Ok(clip.clip_info_label(info.field, title_assets))
+        })
+    }
+
+    fn metadata_source_timecode_at(
+        &self,
+        time: TimelineTime,
+        track: Option<TrackId>,
+    ) -> mondrian_core::Result<Option<mondrian_core::TitleMediaTimecodeSample>> {
+        self.first_title_source_at(time, track, |clip| {
+            clip.sample_metadata_source_timecode(time, self.settings.frame_rate)
+        })
+    }
+
+    fn metadata_sound_timecode_at(
+        &self,
+        time: TimelineTime,
+        track_id: Option<TrackId>,
+        title_assets: &mondrian_core::TitleAssetMetadata,
+    ) -> mondrian_core::Result<Option<mondrian_core::TitleSoundTimecodeSample>> {
+        for track in self
+            .audio_tracks
+            .iter()
+            .filter(|track| !track.is_muted && track_id.is_none_or(|id| track.id == id))
+        {
+            for clip in track.active_clips_at(time)?.into_iter().rev() {
+                let Some(asset) =
+                    clip.content.media_asset_id().and_then(|id| title_assets.get(&id))
+                else {
+                    continue;
+                };
+                if let Some(recording) = clip
+                    .sound_timecode_components()
+                    .find_map(|id| asset.sound_timecodes.get(&id).copied())
+                {
+                    return Ok(Some(mondrian_core::TitleSoundTimecodeSample {
+                        recording,
+                        source: clip.timeline_to_source_sample(time)?,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn source_timeline_display(&self) -> TimelineDisplaySettings {
+        self.settings.timeline_display
+    }
+
+    fn sample_title_media_timecode(
+        &self,
+        clip_id: ClipId,
+        sequence_time: TimelineTime,
+        retime: mondrian_core::VisualSourceRetime,
+    ) -> mondrian_core::Result<Option<mondrian_core::TitleMediaTimecodeSample>> {
+        let clip = self
+            .video_tracks
+            .iter()
+            .find_map(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .ok_or_else(|| {
+                crate::clip::title_media_source_error(clip_id, "Clip is not in this Sequence")
+            })?;
+        clip.sample_title_media_timecode(sequence_time, self.settings.frame_rate, retime)
+    }
+
     fn flat_visual_items_at(
         &self,
         time: TimelineTime,
@@ -3183,7 +3357,6 @@ pub(crate) fn flatten_visual_clip_with_effect_snapshots(
     masks: Arc<[mondrian_core::mask_data::MaskComponent]>,
 ) -> mondrian_core::Result<mondrian_core::timeline_data::FlatActiveClip> {
     let clip_time = clip.timeline_to_clip_time(time)?;
-    let matrix = clip.transform.evaluate_matrix(clip_time);
     Ok(mondrian_core::timeline_data::FlatActiveClip {
         clip_id: clip.id,
         content: clip.content.clone(),
@@ -3192,14 +3365,7 @@ pub(crate) fn flatten_visual_clip_with_effect_snapshots(
         masks,
         clip_time,
         source_sample: clip.timeline_to_source_sample(time)?,
-        transform_matrix: [
-            matrix.x_axis.x,
-            matrix.x_axis.y,
-            matrix.z_axis.x,
-            matrix.y_axis.x,
-            matrix.y_axis.y,
-            matrix.z_axis.y,
-        ],
+        transform_matrix: clip.transform.evaluate_affine(clip_time),
         opacity: (clip.transform.evaluate_opacity(clip_time) * track_opacity).clamp(0.0, 1.0),
         blend_mode: clip.blend_mode.unwrap_or(track.blend_mode),
         track_index,
@@ -3503,6 +3669,36 @@ mod tests {
         TimelineTimeRange,
     };
     use mondrian_effects::EffectNodeExt;
+
+    #[test]
+    fn flat_visual_clip_preserves_rotated_nonuniform_basis_and_anchor() {
+        let mut sequence = Sequence::new("Rotated placement");
+        let time = TimelineTime::ZERO;
+        let mut clip = Clip::new(AssetId::new(), time, TimelineTime::new(1, 1).unwrap()).unwrap();
+        clip.transform.set_position(glam::Vec2::new(100., 200.));
+        clip.transform.set_anchor_point(glam::Vec2::new(10., 20.));
+        clip.transform.set_scale(glam::Vec2::new(2., 3.));
+        clip.transform
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: crate::clip::Transform2D::ROTATION_PATH.to_owned(),
+                value: PropertyValue::Float(90.),
+            })
+            .unwrap();
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let track = &sequence.video_tracks[0];
+        let flat = flatten_visual_clip(&track.clips[0], track, 0, 1., time).unwrap();
+        let [a, c, tx, b, d, ty] = flat.transform_matrix;
+        let native = sequence.active_clips_at(time).unwrap()[0].transform_matrix;
+        for ([x, y], expected) in [
+            ([10., 20.], [100., 200.]),
+            ([11., 20.], [100., 202.]),
+            ([10., 21.], [97., 200.]),
+        ] {
+            let projected = glam::Vec2::new(a * x + c * y + tx, b * x + d * y + ty);
+            assert!(projected.abs_diff_eq(glam::Vec2::from_array(expected), 1e-4));
+            assert!(projected.abs_diff_eq(native.transform_point2(glam::Vec2::new(x, y)), 1e-4));
+        }
+    }
 
     fn pinned_custom_engine(source: OcioConfigSource) -> ColorEngine {
         ColorEngine::CustomOcio {

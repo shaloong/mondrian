@@ -210,7 +210,7 @@ fn launch(
         #[cfg(target_os = "linux")]
         bootstrap: include_str!("webkit.py"),
     }
-    .spawn(cancelled)?)
+    .spawn_in(super::super::worker_launcher(), cancelled)?)
 }
 
 pub(super) struct Worker {

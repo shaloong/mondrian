@@ -1,12 +1,7 @@
 use super::*;
-use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
-use mondrian_core::{
-    effect_data::{EffectNode, EffectType},
-    FramePosition, Rational, TimelineTime, WorkingColorSpace, WorkingRgbaF32Frame,
-};
+use mondrian_core::{FramePosition, Rational, WorkingColorSpace, WorkingRgbaF32Frame};
 use mondrian_effects::{
-    EffectExecutionSessionConfig, EffectFrameExtent, EffectGraphExecutionBudget, EffectNodeExt,
-    PreparedEffectProgram,
+    EffectExecutionSessionConfig, EffectFrameExtent, EffectGraphExecutionBudget,
 };
 use mondrian_playback::PlaybackEngine;
 use mondrian_renderer::{
@@ -71,28 +66,6 @@ fn demand_identity() -> FrameDemandIdentity {
     engine.frame_demand().expect("frame demand").identity()
 }
 
-fn graph() -> std::sync::Arc<mondrian_effects::CompiledEffectGraph> {
-    let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-    let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-    correction
-        .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::BasicCorrection.property_path("exposure"),
-            value: PropertyValue::Float(0.25),
-        })
-        .expect("set Basic Correction exposure");
-    let mut grain = EffectNode::with_defaults(EffectType::Grain);
-    grain
-        .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: EffectType::Grain.property_path("amount"),
-            value: PropertyValue::Float(0.1),
-        })
-        .expect("set Grain amount");
-    PreparedEffectProgram::prepare(&[blur, correction, grain], &[], WORKING_SPACE)
-        .expect("prepare test graph")
-        .evaluate(TimelineTime::ZERO)
-        .expect("evaluate test graph")
-}
-
 fn grant() -> HeterogeneousCpuPrefixBatchGrant {
     HeterogeneousCpuPrefixBatchGrant::new(
         EffectExecutionSessionConfig::uncached(8 * 1024 * 1024),
@@ -115,7 +88,7 @@ fn gpu_grant() -> HeterogeneousGpuResourceGrant {
 fn item(address: u32) -> HeterogeneousCpuPrefixBatchItem {
     let grant = grant();
     let route = mondrian_renderer::PreparedHeterogeneousEffectRoute::prepare(
-        graph(),
+        crate::app::preview_viewer_plan::tracer::blur_exposure_grain(0.1),
         EffectFrameExtent::new(2, 2),
         grant.graph_execution(),
     )
@@ -179,7 +152,7 @@ fn media_protection() -> PreviewMediaResidencyGuard {
         .expect("test media protection admitted")
         .expect("test media frame resident");
     drop(store);
-    PreviewMediaResidencyGuard::from_leases(Some(resource), Some(protection))
+    PreviewMediaResidencyGuard::from_leases(Some(resource), Some(protection), None)
 }
 
 fn admission(

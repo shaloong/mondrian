@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     let resolution = Resolution { width: 1, height: 1 };
     let fps = Rational::new(16, 1);
@@ -254,11 +255,7 @@ fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
         epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
     };
     let mut keys = Vec::new();
-    #[expect(
-        clippy::result_large_err,
-        reason = "Production backpressure returns the original request and leases without a rejection allocation"
-    )]
-    let mut publish = |mut request: PreviewProcessorSourceRequest| {
+    let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
         assert!(request.poll(
             |key, _| {
                 assert_eq!(
@@ -271,7 +268,7 @@ fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
                 assert_eq!(picture.video_stream_index, 7);
                 assert_eq!(picture.extent, original_extent);
                 keys.push(key.clone());
-                PreviewTimelineMediaFrame::Ready(frame(key.clone()))
+                PreviewTimelineMediaFrame::Ready(frame(key.clone()).with_source_key(key.clone()))
             },
             |_| panic!("media control must not dispatch a title"),
             |_| panic!("pixel fixture must not request title geometry"),
@@ -320,10 +317,6 @@ fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
     // for its later CPU consumer. Current pixels cannot recover other Clip
     // history or child definitions after the prepared task has returned.
     let forwarded = {
-        #[expect(
-            clippy::result_large_err,
-            reason = "Keep the original source-request ownership/backpressure type without a rejection allocation"
-        )]
         let mut ready_publish = |_| panic!("prepared source readiness must not reopen inputs");
         let mut client = PreviewProcessorSourceClient::new(scope, &sources, &mut ready_publish);
         let mut blocked = None;
@@ -343,10 +336,6 @@ fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
     assert!(forwarded.shares_frozen_recipes(&sources));
     let forwarded = forwarded.with_policy(updated_policy);
     assert_eq!(forwarded.deadline(), updated_policy.deadline);
-    #[expect(
-        clippy::result_large_err,
-        reason = "Keep the original source-request ownership/backpressure type without a rejection allocation"
-    )]
     let mut no_new_work = |_| panic!("validating a frozen recipe must not dispatch work");
     let client = PreviewProcessorSourceClient::new(scope, &forwarded, &mut no_new_work);
     let root = work.closure.node(work.closure.root()).unwrap();

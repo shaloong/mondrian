@@ -50,8 +50,10 @@ pub(super) enum ScalarImageJoin {
         invert: bool,
         op: crate::mask::MaskOp,
     },
-    Masks(crate::mask::MaskOp),
-    Matte,
+    Masks(crate::MaskCombineMode),
+    Matte {
+        amount: f32,
+    },
 }
 
 /// Align by signed raster coordinates, then use the original pixel algebra.
@@ -148,10 +150,11 @@ pub(super) fn join(
                     op,
                     &mut || scalar_checkpoint(control),
                 )?,
-                ScalarImageJoin::Matte => super::matte_mix_f32_controlled(
+                ScalarImageJoin::Matte { amount } => super::matte_mix_f32_controlled(
                     frame.pixels_mut(),
                     right,
                     images[1].image().expect("aligned nonempty matte").0.pixels(),
+                    amount,
                     &mut || scalar_checkpoint(control),
                 )?,
                 ScalarImageJoin::Blend { .. } => unreachable!(),
@@ -172,12 +175,13 @@ pub(super) fn join(
                     ScalarImageJoin::Masks(op) => {
                         destination[3] = super::combine_mask_coverage(destination[3], right[3], op);
                     }
-                    ScalarImageJoin::Matte => {
+                    ScalarImageJoin::Matte { amount } => {
                         let matte = sample(&images[1], x, y);
                         super::matte_mix_f32_in_place(
                             std::slice::from_mut(destination),
                             std::slice::from_ref(&right),
                             std::slice::from_ref(&matte),
+                            amount,
                         );
                     }
                     ScalarImageJoin::Blend { .. } => unreachable!(),
@@ -195,11 +199,11 @@ pub(super) fn join(
 }
 
 /// The node schedule and input-use counts are shared by all three actions.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScalarImageMode {
-    Viewport,
-    Complete,
-    Layout,
+#[derive(Clone, Copy)]
+pub(super) enum ScalarImageMode<'a> {
+    Viewport(&'a [crate::AuxiliaryFloatInput<'a>]),
+    Complete(&'a [crate::AuxiliaryFloatInput<'a>]),
+    Layout(&'a [crate::AuxiliaryFloatLayout]),
 }
 
 /// Borrowed source pixels stay charged to their caller. Owned images enter

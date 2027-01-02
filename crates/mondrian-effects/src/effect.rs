@@ -1,5 +1,42 @@
 //! 效果节点抽象
 
+mod advanced_lightning;
+mod anaglyph_stereo;
+mod authoring;
+mod calculations;
+mod camera_lens_blur;
+mod card_field;
+mod caustics;
+mod clean_plate;
+mod dead_pixel_fixer;
+pub(crate) mod denoise;
+mod environment_map;
+mod film_damage;
+mod foam;
+pub(crate) mod identity;
+mod light_rays;
+mod lighting_effects;
+mod liquify;
+mod object_removal;
+mod paint;
+mod radio_waves;
+mod shatter;
+mod surface_scene;
+pub(crate) use camera_lens_blur::depth::uses_source_z;
+#[cfg(test)]
+pub(crate) use camera_lens_blur::depth::DEPTH_SOURCE_KEYS;
+mod clip_motion;
+mod flow;
+mod point_tracker;
+mod scribble;
+mod set_channels;
+pub(crate) mod stabilizer;
+mod surface_map;
+pub(crate) mod timewarp;
+mod vector_blur;
+pub mod vector_motion;
+mod write_on;
+
 use crate::execution::{CustomEffectFloatRenderProcessor, CustomEffectRenderProcessor};
 use crate::extension_contract::{
     effect_extension_is_library_visible, record_extension_runtime_failure, EffectExtensionContract,
@@ -27,7 +64,7 @@ use mondrian_core::{
 // Re-export effect data types from mondrian-core.
 pub use mondrian_core::effect_data::{namespaced_effect_path, EffectNode, EffectType};
 
-pub(crate) const GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS: u32 = 200;
+pub(crate) const GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS: u32 = 30000;
 pub(crate) const SHARPEN_BLUR_RADIUS_PIXELS: f32 = 1.0;
 const OPAQUE_EFFECT_EVALUATOR_BASE_CHARGE_BYTES: usize = 512;
 
@@ -287,6 +324,14 @@ pub enum EffectGraphBuildError {
         effect_key: String,
         effect_id: EffectId,
     },
+    /// A required typed visual source has no authored address.
+    #[error("effect `{effect_key}` ({effect_id}) has no visual source `{parameter_id}` for auxiliary slot {slot}")]
+    MissingAuxiliaryInput {
+        effect_key: String,
+        effect_id: EffectId,
+        parameter_id: ParameterId,
+        slot: u32,
+    },
     /// Authored parameter schemas do not exactly match the bound definition.
     #[error("effect `{effect_key}` ({effect_id}) has invalid author state: {reason}")]
     InvalidAuthorState {
@@ -408,6 +453,30 @@ pub enum EffectResourceDependency {
         /// Stable provider-defined resource key.
         identity: String,
     },
+    /// An external ICC profile frozen by its complete contents.
+    IccProfile {
+        path: PathBuf,
+        fingerprint: mondrian_core::display_calibration::IccProfileFingerprint,
+    },
+    /// External configuration and LUT resources frozen in a Custom OCIO project.
+    ProjectOcio {
+        /// Exact engine that must still resolve the pinned configuration.
+        engine: Arc<mondrian_core::ColorEngine>,
+        /// Fingerprint of the complete pinned project identity.
+        semantic_fingerprint: [u8; 32],
+    },
+}
+
+impl EffectResourceDependency {
+    pub(crate) fn project_ocio(engine: &mondrian_core::ColorEngine) -> Result<Self, String> {
+        let identity = serde_json::to_vec(engine).map_err(|error| {
+            format!("cannot encode the pinned OCIO project dependency: {error}")
+        })?;
+        Ok(Self::ProjectOcio {
+            engine: Arc::new(engine.clone()),
+            semantic_fingerprint: Sha256::digest(&identity).into(),
+        })
+    }
 }
 
 /// Evaluator and immutable dependencies produced once during preparation.
@@ -480,10 +549,16 @@ impl PreparedEffectEvaluator {
     }
 }
 
-fn effect_resource_dependency_retained_bytes(dependency: &EffectResourceDependency) -> usize {
+pub(crate) fn effect_resource_dependency_retained_bytes(
+    dependency: &EffectResourceDependency,
+) -> usize {
     match dependency {
-        EffectResourceDependency::CubeLut { path, .. } => path.as_os_str().len(),
+        EffectResourceDependency::CubeLut { path, .. }
+        | EffectResourceDependency::IccProfile { path, .. } => path.as_os_str().len(),
         EffectResourceDependency::ExtensionManaged { identity } => identity.capacity(),
+        EffectResourceDependency::ProjectOcio { engine, .. } => {
+            serde_json::to_vec(engine.as_ref()).map_or(0, |identity| identity.len())
+        }
     }
 }
 
@@ -496,11 +571,12 @@ fn effect_resource_dependency_retained_bytes(dependency: &EffectResourceDependen
 pub struct EffectPreparationContext<'a> {
     lut_cache: &'a LutPreparationCache,
     image_inputs: &'a [PreparedEffectImageInputs],
+    color_engine: Option<&'a mondrian_core::ColorEngine>,
 }
 
 impl<'a> EffectPreparationContext<'a> {
     pub const fn new(lut_cache: &'a LutPreparationCache) -> Self {
-        Self { lut_cache, image_inputs: &[] }
+        Self { lut_cache, image_inputs: &[], color_engine: None }
     }
 
     /// Borrow compiler-selected factory metadata for this preparation only.
@@ -510,8 +586,25 @@ impl<'a> EffectPreparationContext<'a> {
         self
     }
 
+    /// Bind immutable effect resources to the exact color engine of the render owner.
+    pub const fn with_project_color_engine(
+        lut_cache: &'a LutPreparationCache,
+        color_engine: &'a mondrian_core::ColorEngine,
+    ) -> Self {
+        Self {
+            lut_cache,
+            image_inputs: &[],
+            color_engine: Some(color_engine),
+        }
+    }
+
     pub(crate) const fn image_inputs(self) -> &'a [PreparedEffectImageInputs] {
         self.image_inputs
+    }
+
+    /// Exact project color engine when this preparation is render-owner scoped.
+    pub const fn color_engine(self) -> Option<&'a mondrian_core::ColorEngine> {
+        self.color_engine
     }
 
     /// Prepare one external `.cube` LUT through the caller-owned bounded cache.
@@ -749,13 +842,27 @@ pub enum EffectRenderOp {
         saturation: f32,
         working_color_space: WorkingColorSpace,
     },
+    /// Validated additive Basic Correction v2 exposure grade (scene-linear).
+    ExposureGrade {
+        grade: crate::ExposureGrade,
+    },
     /// Working-space-aware Bradford white-balance adaptation.
     WhiteBalance {
         grade: crate::WhiteBalanceGrade,
     },
+    /// COL-21 workbook White Balance: absolute Kelvin/tint, sample and strength.
+    WhiteBalanceWorkbook {
+        grade: crate::WhiteBalanceWorkbookGrade,
+    },
     /// Lift/Gamma/Gain/Offset primary correction.
     Primaries {
         grade: crate::PrimariesGrade,
+    },
+    /// Three-way grading for the 35- and 50-key dialects of `builtin.color_wheel`.
+    /// Both backends use the same canonical controls and working-space weights.
+    /// Four-key projects retain the separate Primaries operation.
+    ThreeWayColor {
+        grade: crate::ThreeWayColorGrade,
     },
     /// Sampled six-zone scene-linear HDR correction.
     HdrGrading {
@@ -765,13 +872,37 @@ pub enum EffectRenderOp {
     AscCdl {
         grade: crate::AscCdlGrade,
     },
-    /// ACES 1.3 Reference Gamut Compression in the Sequence working space.
-    GamutCompression {
-        grade: crate::GamutCompressionGrade,
+    /// Limit the input colors in the selected gamut on CPU or GPU.
+    GamutLimiter {
+        /// Validated resolved menus: current gamut/gamma and limiting gamut.
+        grade: crate::GamutLimiterGrade,
     },
     /// Scene-linear clipped-channel chroma reconstruction.
     HighlightRecovery {
         grade: crate::HighlightRecoveryGrade,
+    },
+    /// Current-frame Shadow/Highlight, with spatially filtered tonal masks.
+    ShadowHighlight {
+        /// Validated controls and working-space luminance coefficients.
+        grade: crate::ShadowHighlightGrade,
+    },
+    /// Shadow/Highlight with bounded temporal smoothing of automatic amounts.
+    ShadowHighlightTemporal {
+        /// All fourteen workbook controls resolved at the output instant.
+        grade: crate::ShadowHighlightGrade,
+        /// Exact resolved sample shifts including the current-frame zero.
+        plan: crate::AutoCorrectTemporalPlan,
+    },
+    /// Compresses straight Float32 pixels toward an authored color in HSL.
+    ColorCompressor {
+        /// Validated six-control grade with its precomputed target HSL.
+        grade: crate::ColorCompressorGrade,
+    },
+    /// Working-space tone and gamut mapping with optional OOTF.
+    /// Both Float32 backends use the same validated pixel-local grade.
+    GamutMapping {
+        /// Validated fourteen-control grade compiled for one working space.
+        grade: crate::GamutMappingGrade,
     },
     /// Compiled RGB/YRGB and secondary color curves.
     ColorCurves {
@@ -785,9 +916,29 @@ pub enum EffectRenderOp {
     Qualifier {
         qualifier: Arc<crate::PreparedQualifier>,
     },
+    /// KEY-14 Stage-A/B HSL Keyer additive v2 dialect for `builtin.qualifier`:
+    /// a validated CPU/GPU Float32 keyer, full-frame only.
+    ///
+    /// The legacy `Qualifier { qualifier }` op above keeps hash tag 14, shape
+    /// tag 15, its old kernel, old pixels and the old GPU lane. This op takes
+    /// hash/shape tag 202, cost 8 and one RGBA-f32 scratch
+    /// frame. Its 41 fresh controls (39 stored by the frozen Stage-A bag), the
+    /// two Stage-B filter blends and working-space luminance coefficients are
+    /// exactly the validated keyer.
+    QualifierKeyer {
+        keyer: Arc<crate::PreparedQualifierKeyer>,
+    },
     /// Scene-linear RGB chromaticity selection into an AlphaMask.
     ChromaKey {
         keyer: crate::PreparedChromaKey,
+    },
+    /// Chromaticity selection with a shadow gate and optional matte smoothing.
+    ChromaKeyWorkbook {
+        keyer: crate::PreparedChromaKeyWorkbook,
+    },
+    /// Workbook Luma Key binary predicate and Euclidean edge thinning matte.
+    LumaKeyMatte {
+        prepared: crate::LumaKeyMattePrepared,
     },
     /// AlphaMask to opaque black/white working-RGB observation transform.
     MattePreview {
@@ -796,6 +947,11 @@ pub enum EffectRenderOp {
     GaussianBlur {
         radius: f32,
     },
+    /// Builtin Gaussian blur with explicit direction and edge-repeat weight.
+    GaussianBlurControlled {
+        grade: crate::GaussianBlurGrade,
+    },
+    /// Fixed-radius sharpening. The operation carries linear gain in 0..=40.
     Sharpen {
         amount: f32,
     },
@@ -803,11 +959,400 @@ pub enum EffectRenderOp {
         intensity: f32,
         feather: f32,
     },
+    /// Vignette with camera falloff and highlight protection.
+    VignetteControlled {
+        grade: crate::VignettePrepared,
+    },
+    /// Fixed radial channel offsets for direct graph composition.
     ChromaticAberration {
         amount: f32,
     },
+    /// Prism Blur combines radial dispersion, Gaussian blur and a vignette.
+    PrismBlur {
+        /// Validated canonical grade: `position` plus five optical scalars.
+        grade: crate::PrismBlurGrade,
+    },
     Grain {
         amount: f32,
+    },
+    /// FLM-01 Film Grain Stage A additive dialect for `builtin.grain`: a
+    /// validated Float32 lattice grain grade with a dedicated device pass.
+    ///
+    /// The legacy `Grain { amount }` op above keeps its hash tag 5, shape tag
+    /// 6, point kind 4, raw/CPU/GPU paths and pixels. This op takes hash/shape
+    /// tag 197. Its 22 effective controls plus the compiled frame state are
+    /// exactly the validated grade; the legacy `amount`/`size` are inert.
+    FilmGrain {
+        /// Validated Stage-A parameters compiled for one frame coordinate.
+        grade: crate::FilmGrainGrade,
+    },
+    /// Channel-scope invert evaluated on scene-linear RGB(A).
+    ///
+    /// `blend_with_original` is the retained fraction of the input pixel in
+    /// `[0, 1]`: `0.0` keeps the inverted result and `1.0` is the identity. The
+    /// graph builder never emits this operation for the identity, and pixels
+    /// without positive coverage are left untouched by every scope.
+    Invert {
+        channels: crate::InvertChannels,
+        blend_with_original: f32,
+    },
+    /// Separable box blur repeated over the selected axes.
+    ///
+    /// One pass is a normalized box average over `radius` pixels; repeating it
+    /// `iterations` times approximates a Gaussian kernel with a triangular
+    /// response. `radius` is the authored pixel radius, so the read extent is
+    /// `ceil(radius) * iterations` and the graph declares that halo. Samples the
+    /// kernel reaches beyond the frame either repeat the boundary pixel or count
+    /// as transparent coverage, matching `repeat_edge_pixels`.
+    BoxBlur {
+        radius: f32,
+        iterations: u32,
+        direction: crate::BoxBlurDirection,
+        repeat_edge_pixels: bool,
+    },
+    /// Unsharp mask: amplifies the difference against a Gaussian-blurred copy.
+    ///
+    /// `gain` is the dimensionless amount (`amount_percent / 100`, so `0` is
+    /// identity and `5` is the authored maximum of 500%). `radius` is the
+    /// Gaussian radius in pixels and `threshold` is the difference dead-zone in
+    /// the effect working domain: per-channel differences whose magnitude is at
+    /// or below it are left alone. Colors are not clamped, so HDR values keep
+    /// their range.
+    UnsharpMask {
+        gain: f32,
+        radius: f32,
+        threshold: f32,
+    },
+    /// Hue, saturation, and lightness adjustment scoped to one authored hue band.
+    ///
+    /// The grade carries the band selection, the hue turn, chroma scale, and
+    /// lightness offset, plus the optional colorize stage. It is evaluated on
+    /// unclamped working-space RGB, so extended-range and negative channels keep
+    /// their meaning and neutral pixels only receive the lightness offset.
+    HueSaturation {
+        grade: crate::HueSaturationGrade,
+    },
+    /// Hue-keyed black and white conversion.
+    ///
+    /// Six per-hue weights scale the working-space lightness of every pixel, and
+    /// the authored tint then ramps the gray toward the tint color. The weighting
+    /// is linear in lightness, so extended-range and negative channels keep their
+    /// (unclamped) value, and pixels without a hue keep their own lightness.
+    BlackAndWhite {
+        grade: crate::BlackAndWhiteGrade,
+    },
+    /// Channel rewiring driven by ten per-pixel scalars (CHN-07).
+    ///
+    /// Each output channel copies one scalar sampled from the incoming pixel:
+    /// a color channel, alpha, the working-space CIE Y, an HSL component, or
+    /// the pixel's maximum/minimum. Values are copied without clamping, and
+    /// neutral pixels report hue 0 and saturation 0 because neither is defined
+    /// once chroma vanishes.
+    ShiftChannels {
+        grade: crate::ShiftChannelsGrade,
+    },
+    /// Directional (motion) blur: averages the frame along `direction_degrees` over a
+    /// `length` pixel long smear. Angles rotate clockwise in screen coordinates, so 0
+    /// smears to the right and 90 downwards. Colour is filtered with its coverage and
+    /// values are never clamped.
+    DirectionalBlur {
+        length: f32,
+        direction_degrees: f32,
+    },
+    /// Linear channel mixer: every output channel is a weighted sum of the three input
+    /// channels plus a constant, authored in percent. Mixing is linear, so it runs in the
+    /// scene-linear working domain without clamping.
+    ChannelMixer {
+        grade: crate::ChannelMixerGrade,
+    },
+    /// Drop shadow: the source coverage is offset, softened and tinted, then
+    /// composited underneath (or instead of) the source. The shadow reads complete
+    /// coverage from outside the frame as transparent, and the grade carries the
+    /// final scene-linear shadow color.
+    FindEdges {
+        grade: crate::FindEdgesGrade,
+    },
+    /// Posterize: quantise each channel into the authored number of levels.
+    Posterize {
+        grade: crate::PosterizeGrade,
+    },
+    /// Mosaic: one colour per block of the authored pixel grid.
+    Mosaic {
+        grade: crate::MosaicGrade,
+    },
+    /// Motion tile: repeats the frame over a tiled, optionally mirrored field.
+    MotionTile {
+        grade: crate::MotionTileGrade,
+    },
+    /// Kaleidoscope: folds the frame into radial mirror wedges.
+    Kaleidoscope {
+        grade: crate::KaleidoscopeGrade,
+    },
+    /// Bevel: shades the coverage edge into a lit relief.
+    Bevel {
+        grade: crate::BevelGrade,
+    },
+    /// Scatter: replicates the frame with position-hashed jitter.
+    Scatter {
+        grade: crate::ScatterGrade,
+    },
+    /// Brush strokes: averages a short line of samples running along the
+    /// authored stroke direction, with position-hashed phase and jitter.
+    BrushStrokes {
+        grade: crate::BrushStrokesGrade,
+    },
+    /// Threshold: black or white depending on the working-space luminance.
+    Threshold {
+        grade: crate::ThresholdGrade,
+    },
+    /// Tint: duotone remap of the working-space luminance between two authored
+    /// targets.
+    Tint {
+        grade: crate::TintGrade,
+    },
+    /// Vibrance: a saturation scale that protects already saturated colours.
+    Vibrance {
+        grade: crate::VibranceGrade,
+    },
+    /// Tritone: a three-colour ramp sampled by the pixel's luminance.
+    Tritone {
+        grade: crate::TritoneGrade,
+    },
+    /// RadialBlur: a radial smear around an authored centre, either spinning
+    /// (constant radius) or zooming (constant angle).
+    RadialBlur {
+        grade: crate::RadialBlurGrade,
+    },
+    /// Mirror: reflects the half plane opposite the authored axis, producing a
+    /// picture that is symmetric about that axis.
+    Mirror {
+        grade: crate::MirrorGrade,
+    },
+    /// Convolution: a general 3x3 linear filter authored as nine cells.
+    Convolution {
+        grade: crate::ConvolutionGrade,
+    },
+    /// Polar coordinates: reinterprets the frame as an angle-radius pair or the
+    /// inverse, sampling the source with the authored interpolation.
+    PolarCoordinates {
+        grade: crate::PolarCoordinatesGrade,
+    },
+    /// Flip: mirrors the frame about an authored axis through the centre.
+    Flip {
+        grade: crate::FlipGrade,
+    },
+    /// Ripple: pushes the frame in and out along the radius from a centre.
+    Ripple {
+        grade: crate::RippleGrade,
+    },
+    /// Wave warp: bends the frame along one travelling regular wave.
+    WaveWarp {
+        grade: crate::WaveWarpGrade,
+    },
+    /// Transform: moves, scales, skews and rotates the frame about its centre.
+    Transform {
+        grade: crate::TransformGrade,
+    },
+    /// Stabilization: inverse-sample a frozen camera correction on the actual frame.
+    StabilizationWarp {
+        /// Normalized source correction and inverse zoom.
+        warp: crate::stabilization::StabilizationWarp,
+    },
+    /// Corner pin: pins the frame onto an arbitrary quadrilateral.
+    CornerPin {
+        grade: crate::CornerPinGrade,
+    },
+    /// Turbulent displace: warps the frame with a fractal value-noise field.
+    TurbulentDisplace {
+        grade: crate::TurbulentDisplaceGrade,
+    },
+    /// Deband: smooths the eight-bit colour banding of gradients.
+    Deband {
+        grade: crate::DebandGrade,
+    },
+    /// Ramp: paints a two-colour linear or radial gradient over the frame.
+    Ramp {
+        grade: crate::RampGrade,
+    },
+    /// Glow: blooms the bright parts of the frame with a blurred mask.
+    Glow {
+        grade: crate::GlowGrade,
+    },
+    /// Fractal noise: fills the frame with a fractal value-noise field.
+    FractalNoise {
+        grade: crate::FractalNoiseGrade,
+    },
+    /// ScreenKeyer: pulls a matte from a screen colour and despills the spill.
+    ScreenKeyer {
+        grade: crate::ScreenKeyerGrade,
+    },
+    /// Matte refine: softens, shifts, feathers, and cleans the carried matte.
+    MatteRefine {
+        grade: crate::MatteRefineGrade,
+    },
+    /// Arithmetic: combines the RGB channels with a constant per channel.
+    Arithmetic {
+        grade: crate::ArithmeticGrade,
+    },
+    /// Leave color: keeps one authored colour and decolours everything else.
+    LeaveColor {
+        grade: crate::LeaveColorGrade,
+    },
+    /// Change to colour: moves one authored colour family towards another.
+    ChangeToColor {
+        grade: crate::ChangeToColorGrade,
+    },
+    /// Broadcast safe: pulls the signal back inside the authored IRE amplitude.
+    BroadcastSafe {
+        grade: crate::BroadcastSafeGrade,
+    },
+    /// HDR tone mapping: compresses scene-linear values onto the display range.
+    HdrToneMapping {
+        grade: crate::HdrToneMappingGrade,
+    },
+    /// Choker: erodes or dilates the frame alpha and leaves the colour untouched.
+    Choker {
+        grade: crate::ChokerGrade,
+    },
+    /// Test signals: generates a calibration frame from the pixel position alone.
+    TestSignals {
+        grade: crate::TestSignalsGrade,
+    },
+    /// Four-color gradient: blends four authored colours by inverse distance.
+    FourColorGradient {
+        grade: crate::FourColorGradientGrade,
+    },
+    /// Color balance: shifts the shadow, midtone, and highlight colours apart.
+    ColorBalance {
+        grade: crate::ColorBalanceGrade,
+    },
+    /// Minimax: minimum or maximum morphology over the selected channels.
+    Minimax {
+        grade: crate::MinimaxGrade,
+    },
+    /// Spill suppressor: neutralises the backdrop colour that bounced onto the subject.
+    SpillSuppressor {
+        grade: crate::SpillSuppressorGrade,
+    },
+    /// Lens distortion: removes (or adds) the projection of a camera lens.
+    LensDistortion {
+        grade: crate::LensDistortionGrade,
+    },
+    /// Lens flare: adds the flare of a camera lens over the source frame.
+    LensFlare {
+        grade: crate::LensFlareGrade,
+    },
+    /// Bulge: magnifies an elliptical region of the frame.
+    Bulge {
+        grade: crate::BulgeGrade,
+    },
+    /// Split: slides the two halves of the frame apart along an authored line.
+    Split {
+        grade: crate::SplitGrade,
+    },
+    /// Linear colour key: keys a colour out with a tolerance and softness ramp.
+    LinearColorKey {
+        grade: crate::LinearColorKeyGrade,
+    },
+    /// Extract: turns an authored channel into a matte using a black point,
+    /// a white point and a softness around each of them.
+    Extract {
+        grade: crate::ExtractGrade,
+    },
+    /// ColourOffset: shifts the red, green and blue channels along the row by
+    /// their own authored phase, resolving outside samples with an overflow mode.
+    ColorOffset {
+        grade: crate::ColorOffsetGrade,
+    },
+    /// Brightness and contrast: one gain and one offset in the working domain,
+    /// clamped into the display domain by the legacy toggle.
+    BrightnessContrast {
+        grade: crate::BrightnessContrastGrade,
+    },
+    /// Levels: per-channel input and output points around a gamma, with one
+    /// clipping mode for each end of the output range.
+    Levels {
+        grade: crate::LevelsGrade,
+    },
+    /// Offset: translates the frame by an authored shift and wraps the pixels
+    /// that leave one edge back onto the opposite edge.
+    Offset {
+        grade: crate::OffsetGrade,
+    },
+    /// Twirl: rotates the frame around a centre with a quadratic falloff that
+    /// reaches zero at the authored radius.
+    Twirl {
+        grade: crate::TwirlGrade,
+    },
+    /// Spherize distortion: bulges a circular region into a sphere (DST-05).
+    Spherize {
+        grade: crate::SpherizeGrade,
+    },
+    /// Magnify: enlarges a lens-shaped region around a centre (DST-07).
+    Magnify {
+        grade: crate::MagnifyGrade,
+    },
+    /// Dent: pulls pixels towards (or pushes them away from) a circular
+    /// control point (DST-16).
+    Dent {
+        grade: crate::DentGrade,
+    },
+    /// Warp: bends the layer along an arc and optionally distorts it across
+    /// and along that arc (DST-14).
+    Warp {
+        grade: crate::WarpGrade,
+    },
+    /// Grid warp: displaces a checkerboard of cell corners along the cell
+    /// diagonals (DST-09).
+    GridWarp {
+        grade: crate::GridWarpGrade,
+    },
+    /// Bezier warp: remaps the layer through an authored Coons patch whose four
+    /// edges are cubic Bezier curves (DST-15).
+    BezierWarp {
+        grade: crate::BezierWarpGrade,
+    },
+    /// Reproject a complete stereo frame onto a centered output grid.
+    VrConverter {
+        grade: crate::VrConverterGrade,
+    },
+    /// VR rotate sphere: re-projects the layer through a virtual-reality
+    /// equirectangular sphere rotated by the authored tilt, pan and roll.
+    VrRotateSphere {
+        grade: crate::VrRotateSphereGrade,
+    },
+    /// VR sphere to plane: projects an equirectangular frame through a virtual
+    /// camera with an authored horizontal field of view and projection tilt.
+    VrSphereToPlane {
+        grade: crate::VrSphereToPlaneGrade,
+    },
+    /// VR project 2D: projects a flat card onto an equirectangular frame at an
+    /// authored angular scale, with separate source and projection poses.
+    VrProject2D {
+        grade: crate::VrProject2DGrade,
+    },
+    /// Wire removal: clones pixels from a parallel displacement across an
+    /// authored line (RES-07).
+    WireRemoval {
+        grade: crate::WireRemovalGrade,
+    },
+    /// Film-style grain keyed off the integer pixel position (FLM-02).
+    Noise {
+        grade: crate::NoiseGrade,
+    },
+    /// ColorEmboss: per-channel relief computed from the Sobel gradient of
+    /// the working-space colour.
+    ColorEmboss {
+        grade: crate::ColorEmbossGrade,
+    },
+    /// Emboss: directional relief computed from the Sobel gradient of the
+    /// scene-linear luminance, blended over the source. The gradient reads the
+    /// unmodified frame, so repeated passes are order independent.
+    Emboss {
+        grade: crate::EmbossGrade,
+    },
+    DropShadow {
+        grade: crate::DropShadowGrade,
     },
     /// Source-relative hard crop expressed as normalized edge insets.
     ///
@@ -819,6 +1364,15 @@ pub enum EffectRenderOp {
         top: f32,
         right: f32,
         bottom: f32,
+    },
+    /// Builtin Crop with at least one of the 缩放 zoom or 羽化边缘 edge
+    /// feather controls changing the result.
+    ///
+    /// CPU Float32 only. Zoom maps the kept rectangle back across the full
+    /// output frame with premultiplied bilinear sampling; feather is an inward
+    /// straight-alpha ramp of `0..=100` output pixels applied after the crop.
+    CropControlled {
+        grade: crate::CropGrade,
     },
     /// Deterministic finite temporal-sample proof processor.
     ///
@@ -837,9 +1391,592 @@ pub enum EffectRenderOp {
         /// Weight of the offset sample in `[0, 1]`.
         mix: f32,
     },
+    /// Hold an exact retimed stage input or mix two of its exact instants.
+    TemporalFrameResample {
+        /// First sample relative to this output in the owner's visual time domain.
+        first: TimelineTime,
+        /// Second sample when the output lies between two source frames.
+        following: Option<TimelineTime>,
+        /// Straight-coverage interpolation weight of the following sample.
+        weight: f32,
+    },
+    /// Motion-gated grain reduction over the entering value's two neighbors.
+    TemporalGrain {
+        /// Bound offsets and shared RGB calibration.
+        grade: crate::grain_temporal::GrainTemporalGrade,
+    },
+    /// Finite shutter over distinct, stage-entering frame samples.
+    MotionBlur {
+        /// Exposure phases, exact owner-relative samples and luma weights.
+        grade: Arc<crate::motion_blur::MotionBlurGrade>,
+    },
+    /// Reconstruct a fractional instant from two registered source frames.
+    MotionInterpolate {
+        grade: Arc<crate::motion_window::InterpolationGrade>,
+    },
+    /// Invert a local blur kernel using registered, sharper neighbors.
+    MotionDeblur {
+        /// The analyzed frame shifts, PSF method and reconstruction controls.
+        grade: Arc<crate::motion_deblur::MotionDeblurGrade>,
+    },
+    /// First-frame colour stabilisation driven by current and reference samples.
+    ///
+    /// Both Float32 backends require the stage-entering value at the
+    /// exact offset frozen in the grade. Single-frame execution is invalid.
+    Deflicker {
+        /// Frozen sampling controls, temporal anchor and luminance coefficients.
+        grade: crate::DeflickerGrade,
+    },
+    /// Clean-room Simple Wire Removal: Fade, Frame Offset, Displace or
+    /// Displace Horizontal in CPU Float32.
+    ///
+    /// `frame_shift` is `Some` exactly for the Frame Offset style. `Some(0)`
+    /// still forces a temporal node; spatial styles keep it `None` and run on
+    /// the ordinary single-frame path. No GPU lowering exists for this op.
+    SimpleWireRemoval {
+        /// Validated authored controls, including inert controls for the style.
+        grade: crate::SimpleWireRemovalGrade,
+        /// Exact offset from the output time to the sampled entering frame, or
+        /// `None` for the three single-frame spatial styles.
+        frame_shift: Option<TimelineTime>,
+    },
+    /// Spatial noise-band attenuation driven by a frozen RGB calibration.
+    SpatialGrain {
+        /// Bound spatial kernel coefficients.
+        grade: crate::grain_spatial::GrainSpatialGrade,
+    },
+    /// Channel blur: blurs the red, green, blue and alpha channels independently.
+    ChannelBlur {
+        /// Authored per-channel amounts, edge behaviour, and direction.
+        grade: crate::ChannelBlurGrade,
+    },
+    /// Median: replaces every pixel with the per-channel median of its window.
+    Median {
+        /// Authored window radius and the alpha toggle.
+        grade: crate::MedianGrade,
+    },
+    /// Selective colour: moves CMYK ink inside nine hue and tone ranges.
+    SelectiveColor {
+        /// Authored method, colour range, trim amounts and nine ink rows.
+        grade: crate::SelectiveColorGrade,
+    },
+    /// Roughen edges: grows shape edges out along a fractal field.
+    RoughenEdges {
+        /// Authored edge type, displacement, field shape and colouring.
+        grade: crate::RoughenEdgesGrade,
+    },
+    /// Eyedropper fill: floods the layer with a statistic of one sample window.
+    EyedropperFill {
+        /// Authored sample point, radius, statistic and mix amount.
+        grade: crate::EyedropperFillGrade,
+    },
+    /// Checkerboard: paints a pixel-local checker grid with feathered edges.
+    Checkerboard {
+        /// Authored anchor, cell sizing, feathering, colour and blend mode.
+        grade: crate::CheckerboardGrade,
+    },
+    /// Cell pattern: paints a pixel-local Worley cell field.
+    CellPattern {
+        /// Authored cell type, field shaping, evolution and tiling.
+        grade: crate::CellPatternGrade,
+    },
+    /// Fractal: paints an escape-time set with oversampling and a palette.
+    Fractal {
+        /// Authored set mode, equation, viewport, palette and quality.
+        grade: crate::FractalGrade,
+    },
+    /// Grid: paints pixel-local grid lines with feathered edges.
+    Grid {
+        /// Authored anchor, cell sizing, border, feathering, colour and blend
+        /// mode.
+        grade: crate::GridGrade,
+    },
+    /// Circle and ellipse: paints a pixel-local soft-edged circle.
+    CircleEllipse {
+        /// Authored centre, radius, edge, feathering, colour and blend mode.
+        grade: crate::CircleEllipseGrade,
+    },
+    /// Circle and ellipse v2: homothetic ellipse field with five Edge modes.
+    CircleEllipseV2 {
+        /// Authored centre, two semi-axes, Edge mode, active Contextual Slider,
+        /// feathering, colour and blend mode.
+        grade: crate::CircleEllipseV2Grade,
+    },
+    /// Stroke: paints a closed band along the layer's alpha contour.
+    Stroke {
+        /// Authored ink, band width, profile, opacity and paint style.
+        grade: crate::StrokeGrade,
+    },
+    /// Particle System: paints the immutable live set from the exact author-time query.
+    ParticleSystem {
+        /// Birth-ordered particles in normalized and physical coordinates.
+        particles: Arc<[crate::particle_system::Particle]>,
+        /// Frozen path geometry for non-analytic wavefronts.
+        paths: Option<Arc<crate::particle_system::WavePaths>>,
+        /// Compositing mode at the requested author time.
+        blend: crate::particle_system::ParticleBlend,
+    },
+    /// Mask path stroke: paints a brush stroke along time-resolved clip paths.
+    MaskPathStroke {
+        /// Ordered immutable geometry and brush controls, independent of clip IDs.
+        geometry: Arc<crate::MaskPathStrokeGeometry>,
+    },
+    /// Phased dashed strokes along image contours or native mask paths.
+    ContourLights {
+        /// Validated authored controls (all 26 fields, including mode-inactive ones).
+        grade: crate::ContourLightsGrade,
+        /// Enabled clip mask shapes in author order for mask-path strokes.
+        /// Empty for image-contour strokes.
+        masks: Arc<[crate::mask::MaskShape]>,
+    },
+    /// Fill: paints the whole layer with one colour behind an inset feather ramp.
+    Fill {
+        /// Authored feather, colour, invert and opacity.
+        grade: crate::FillGrade,
+    },
+    /// Dust and scratches: replaces a pixel with its window median when the
+    /// centre deviates from that median by more than the threshold.
+    DustScratches {
+        /// Authored window radius, repair threshold and the alpha toggle.
+        grade: crate::DustScratchesGrade,
+    },
+    /// Key cleaner: erodes, softens and re-steepens the alpha edge of a keyed
+    /// matte without touching the colour channels.
+    KeyCleaner {
+        /// Authored edge radius, chatter fraction, alpha contrast and strength.
+        grade: crate::KeyCleanerGrade,
+    },
+    /// Remove color matting: recovers a straight-alpha sample from the matte
+    /// background it was composited over.
+    RemoveColorMatting {
+        /// Authored matte background and the clip switch.
+        grade: crate::RemoveColorMattingGrade,
+    },
+    /// Photo filter: tints the frame with a photographic gel.
+    PhotoFilter {
+        /// Authored gel colour, density and the preserve-luminosity switch.
+        grade: crate::PhotoFilterGrade,
+    },
+    /// JPEG damage: block quantisation, seam darkening and mosaic noise.
+    JpegDamage {
+        /// Authored quality, grid, residual scale and scaling component.
+        grade: crate::JpegDamageGrade,
+    },
+    /// Colour map: maps a phase derived from the pixel onto a cyclic palette.
+    PaletteMap {
+        /// Authored phase, palette, write-back, match and matte controls.
+        grade: crate::PaletteMapGrade,
+    },
+    /// Channel combiner: rewrites the RGBA slots from a source template.
+    ChannelCombiner {
+        /// Authored template, inversion, solid alpha and colour-space weights.
+        grade: crate::ChannelCombinerGrade,
+    },
+    /// Coverage-weighted bilateral filtering.
+    BilateralBlur {
+        /// Validated grid controls.
+        grade: crate::BilateralBlurGrade,
+    },
+    /// Smart blur: a separable range-domain mean gated by luminance distance.
+    SmartBlur {
+        /// Authored radius, luminance threshold and output mode.
+        grade: crate::SmartBlurGrade,
+    },
+    /// Deinterlace: rebuilds the odd rows from their retained even-row
+    /// neighbours with a symmetric vertical tap window.
+    Deinterlace {
+        /// Authored softness, which widens the vertical tap window.
+        grade: crate::DeinterlaceGrade,
+    },
+    /// Watercolor: a guide-gated diffusion over a square window.
+    Watercolor {
+        /// Authored guide channel and smoothness.
+        grade: crate::WatercolorGrade,
+    },
+    /// Scanlines: a coordinate-driven CRT band pattern with per-channel
+    /// phase offsets and a selectable composite operator.
+    Scanlines {
+        /// Authored band geometry, colours and composite controls.
+        grade: crate::ScanlinesGrade,
+    },
+    /// Abstraction: a quantised redraw of a pre-blurred frame with an
+    /// optional edge overlay.
+    Abstraction {
+        /// Authored blur, quantisation and edge controls.
+        grade: crate::AbstractionGrade,
+    },
+    /// Cartoon: posterises the frame into flat shades and optionally traces
+    /// the shade boundaries with an ink edge overlay.
+    Cartoon {
+        /// Authored shade detail, edge ink and render mode controls.
+        grade: crate::CartoonGrade,
+    },
+    /// Light leak: a tinted streak that brightens the frame along an authored
+    /// direction, with an optional per-frame flicker.
+    LightLeak {
+        /// Authored leak intensity, tint, geometry and blend.
+        grade: crate::LightLeakGrade,
+    },
+    /// Highlight: streaks the frame's bright pixels along an authored
+    /// direction, optionally merging the streak back under the source.
+    Highlight {
+        /// Authored threshold, streak geometry and merge controls.
+        grade: crate::HighlightGrade,
+    },
+    /// Color difference key: builds a matte from the colour distance between
+    /// each pixel and an authored key colour.
+    ColorDifferenceKey {
+        /// Authored key colour, accuracy, partial mattes and mask levels.
+        grade: crate::ColorDifferenceKeyGrade,
+    },
+    /// Cineon converter: decodes or encodes the frame between 10-bit Cineon
+    /// log code values and the authored internal range.
+    CineonConverter {
+        /// Authored direction, points, gamma and highlight roll-off.
+        grade: crate::CineonConverterGrade,
+    },
+    /// Chromatic adaptation: re-expresses the frame under another illuminant
+    /// white point through a cone response transform.
+    ChromaticAdaptation {
+        /// Authored transform, the two white points and the transfer function.
+        grade: crate::ChromaticAdaptationGrade,
+    },
+    /// Star burst: lays a procedural star field over the frame.
+    StarBurst {
+        /// Authored lattice, star shape and blend.
+        grade: crate::StarBurstGrade,
+    },
+    /// Colour space transform: converts primaries and transfer functions.
+    ColorSpaceTransform {
+        /// Authored spaces, transfer functions and mapping settings.
+        grade: crate::ColorSpaceTransformGrade,
+    },
+    /// Apply a frozen, named OCIO conversion and return to the working space.
+    OcioColorSpaceTransform {
+        /// Exact authored and working-space processor routes.
+        route: Arc<crate::PreparedOcioColorSpaceTransform>,
+    },
+    ColorProfileConverter {
+        lut: Arc<PreparedLut3D>,
+        sqrt_input: bool,
+    },
+    /// ACES transform: applies the ACES RRT and an optional ODT.
+    AcesTransform {
+        /// Authored ACES version, transforms, exposure and tone controls.
+        grade: crate::AcesTransformGrade,
+    },
+    /// Light sweep: sweeps an authored beam of light across the frame.
+    LightSweep {
+        /// Authored beam geometry, intensities, tint and reception mode.
+        grade: crate::LightSweepGrade,
+    },
+    /// Beam: draws a soft line of light between two authored points.
+    Beam {
+        /// Authored endpoints, thickness, falloff, tint and highlight.
+        grade: crate::BeamGrade,
+    },
+    /// Strobe: flashes the frame to a colour, or masks its layer, on a schedule.
+    Strobe {
+        /// Authored flash colour, schedule, mode and operator.
+        grade: crate::StrobeGrade,
+    },
+    /// Radial shadow: projects the frame's coverage away from a point light
+    /// onto a plane behind it, with optional softness and a glass-edge tint.
+    RadialShadow {
+        /// Authored light, projection distance, softness and render controls.
+        grade: crate::RadialShadowGrade,
+    },
+    /// One built-in film stock's cast, contrast, grain, halation, and fade over
+    /// three spatial passes.
+    FilmLook {
+        /// Authored film stock, strength, grain, halation, glow, tint, contrast and fade.
+        grade: crate::FilmLookGrade,
+    },
+    /// Zoom blur: sweeps samples along rays radiating from a centre.
+    ZoomBlur {
+        /// Authored smoothing, zoom amount, blur type, centre and quality.
+        grade: crate::ZoomBlurGrade,
+    },
+    /// Page turn: folds the frame around an authorable corner and shades the
+    /// revealed back page.
+    PageTurn {
+        /// Authored controls, fold, light, render mode and paper colour.
+        grade: crate::PageTurnGrade,
+    },
+    /// Difference matte: keys the frame against a separate reference picture.
+    ///
+    /// The premultiplied difference between the frame and the reference is
+    /// averaged horizontally, then vertically, and pixels no further apart than
+    /// the tolerance stay background.
+    DifferenceMatte {
+        /// Authored layer slot, size mode, tolerance, softness and blur.
+        grade: crate::DifferenceMatteGrade,
+    },
+    /// Blend: composites the frame with a second layer delivered on another
+    /// layer, using one of five documented modes and a mix with the original.
+    Blend {
+        /// Authored layer slot, mode, mix with the original and size mode.
+        grade: crate::BlendGrade,
+    },
+    /// Extract channels and mix an optional second picture.
+    Calculations {
+        grade: crate::CalculationsGrade,
+    },
+    /// Assign independent channel values from the current or an auxiliary raster.
+    SetChannels {
+        grade: crate::SetChannelsGrade,
+    },
+    /// Combine a primary view and a right auxiliary view into an anaglyph or stereo layout.
+    AnaglyphStereo {
+        grade: crate::AnaglyphStereoGrade,
+    },
+    /// Compound arithmetic: runs one of the fifteen documented operators on the
+    /// frame and a second layer delivered on another layer.
+    CompoundArithmetic {
+        /// Authored layer slot, operator, channels, overflow, stretch and mix.
+        grade: crate::CompoundArithmeticGrade,
+    },
+    /// Compound blur: blurs the frame with a second layer delivered on another
+    /// layer as the per-pixel radius map.
+    CompoundBlur {
+        /// Authored layer slot, maximum radius, size mode and invert flag.
+        grade: crate::CompoundBlurGrade,
+    },
+    /// Texturize: lights the frame with a second layer delivered on another
+    /// layer, used as the per-pixel height map.
+    Texturize {
+        /// Authored layer slot, light direction, contrast and placement.
+        grade: crate::TexturizeGrade,
+    },
+    /// Picture in picture: composites a resampled, framed window of the frame
+    /// over itself, with an optional border, fill and drop shadow.
+    PictureInPicture {
+        /// The thirty-five authored controls.
+        grade: crate::PictureInPictureGrade,
+    },
+    /// Inner/outer key: keys the frame against a colour sampled at an authored
+    /// point, keeping the pixels on one side of that screen colour.
+    InnerOuterKey {
+        /// The nine authored controls.
+        grade: crate::InnerOuterKeyGrade,
+    },
+    /// Composite the input over a scene-linear solid.
+    SolidComposite {
+        grade: crate::SolidCompositeGrade,
+    },
+    /// Shape: draws a rectangle, circle, ellipse, polygon, star or line with
+    /// fill and stroke, composited against the source.
+    Shape {
+        /// The fourteen authored geometry, colour and blending controls.
+        grade: crate::ShapeGrade,
+    },
+    /// Write primary coverage from a matte channel.
+    SetMatte {
+        grade: crate::SetMatteGrade,
+    },
+    /// Resample the primary image using a separate graph-local or host map.
+    DisplacementMap {
+        grade: crate::DisplacementMapGrade,
+    },
+    /// Grow the source raster symmetrically with transparent padding.
+    GrowBounds {
+        /// Exact whole-pixel padding on each side.
+        grade: crate::GrowBoundsGrade,
+    },
+    /// Remap a picture inside its resolved clip-local boundary mask.
+    Smear {
+        /// Source and boundary geometry evaluated at this graph's time.
+        grade: Arc<crate::mask_deformation::MaskDeformation>,
+    },
+    /// Map a resolved source contour to a destination contour.
+    Reshape {
+        /// Contours and authored correspondence evaluated for this graph.
+        grade: Arc<crate::mask_deformation::MaskDeformation>,
+    },
+    /// Enlarge the raster about its center with an edge-directed filter.
+    DetailPreservingUpscale {
+        /// Scale, noise reduction, detail and coverage controls.
+        grade: crate::DetailPreservingUpscaleGrade,
+    },
+    /// Blur along a scalar map interpreted as heights or directions.
+    VectorBlur {
+        grade: crate::VectorBlurGrade,
+    },
+    /// Integrate light from an extracted, multiscale emitter on the current image.
+    LightRays {
+        grade: Arc<crate::LightRaysGrade>,
+    },
+    /// Integrate a shaped lens aperture with an optional focus-distance raster.
+    CameraLensBlur {
+        grade: Arc<crate::CameraLensBlurGrade>,
+    },
+    /// Elliptical blur outside a sharp band of an explicit depth map.
+    DepthBlur {
+        grade: crate::DepthBlurGrade,
+    },
+    /// Branching light over the current raster's Alpha obstacle field.
+    AdvancedLightning {
+        grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
+    },
+    /// Sample an environment through the frozen scene camera.
+    EnvironmentMap {
+        grade: Arc<crate::environment_map::EnvironmentMapGrade>,
+    },
+    /// Project a layer onto an analytic surface with optional reflections.
+    SurfaceMap {
+        grade: Arc<crate::surface_map::SurfaceMapGrade>,
+    },
+    /// Analytic lights and material response, with optional Map input.
+    LightingEffects {
+        grade: Arc<crate::lighting_effects::LightingGrade>,
+    },
+    /// Apply a time-frozen set of native Paint strokes.
+    Paint {
+        grade: Arc<crate::paint::PaintFrame>,
+    },
+    /// Sample a frozen, ordered distortion field.
+    Liquify {
+        grade: Arc<crate::liquify::LiquifyFrame>,
+    },
+    /// Film softening and fixed-time optical and emulsion defects.
+    FilmDamage {
+        grade: Arc<crate::film_damage::FilmDamage>,
+    },
+    /// Integrate visibility in the depth camera's coordinate system.
+    AmbientOcclusion {
+        grade: crate::ambient_occlusion::AmbientOcclusionGrade,
+    },
+    /// Interpret a typed original-media plane as color, without color conversion.
+    ChannelExtract {
+        grade: crate::data_plane::ChannelExtractGrade,
+    },
+    /// Publish the complete picture selected by a stage-bound time map.
+    TimeDisplacement {
+        grade: crate::time_displacement::TimeDisplacementGrade,
+    },
+    /// Height field prepared on the author grid.
+    WaveWorld {
+        grade: Arc<crate::wave_world::WaveWorldGrade>,
+    },
+    /// Composite a color or an independent gradient through native depth.
+    Fog3D {
+        grade: crate::fog3d::Fog3DGrade,
+    },
+    /// Weighted ID selection. Keep the canonical request only on the graph.
+    MultiIdMatte {
+        grade: crate::data_plane::multi_id::MultiIdMatteGrade,
+        selection: std::sync::Arc<crate::data_plane::multi_id::MultiIdList>,
+    },
+    /// Select coverage from a typed original-media plane.
+    DataMatte {
+        grade: crate::data_plane::DataMatteGrade,
+    },
+    /// Project separate near and far apertures from the original camera depth.
+    FieldDepth {
+        grade: crate::field_depth::FieldDepthGrade,
+    },
+    CleanPlate {
+        grade: crate::clean_plate::CleanPlateGrade,
+    },
+    /// Fixes isolated source pixels and applies author-ordered patches.
+    DeadPixelFixer {
+        grade: Arc<crate::dead_pixel_fixer::DeadPixelGrade>,
+    },
+    /// Refract through a source-local or independent bump map.
+    Glass {
+        grade: crate::GlassGrade,
+        /// Only bound for composition-light mode at the exact Sequence time.
+        lighting: Option<Arc<crate::GlassSceneLighting>>,
+        /// Physical projection bound at the actual raster owner.
+        projection: Option<crate::GlassProjection>,
+    },
+    /// Refract the bottom and reflect the sky through a water height field.
+    Caustics {
+        grade: Arc<crate::CausticsGrade>,
+    },
+    /// Project a two-sided card grid driven by two independent gradient maps.
+    CardField {
+        grade: Arc<crate::CardFieldGrade>,
+    },
+    /// Project the independently released faces of a fractured sheet.
+    Shatter {
+        grade: Arc<crate::ShatterGrade>,
+    },
+    /// Owner-time integrated bubble geometry with live picture inputs.
+    Foam {
+        grade: Arc<crate::FoamGrade>,
+    },
+    /// Reconstruct a frame from the measured inverse motion field.
+    MotionWarp {
+        grade: Arc<crate::MotionWarpGrade>,
+    },
+    /// Draw measured source-space trajectories at the current author time.
+    PointTrails {
+        grade: Arc<crate::PointTrailsGrade>,
+    },
+    /// Assemble a grid of independently sampled pictures.
+    VideoCollage {
+        grade: crate::VideoCollageGrade,
+    },
+    /// Counter-shift red and blue around the green reference channel.
+    ChromaticAberrationRemoval {
+        grade: crate::ChromaticAberrationRemovalGrade,
+    },
+    /// Project the layer as a rotated card under a perspective camera.
+    Basic3D {
+        grade: crate::Basic3DGrade,
+    },
+    /// View the layer from an orbital camera and fill rays that miss its rectangle.
+    CameraView {
+        grade: crate::CameraViewGrade,
+    },
+    /// Fill a cropped source rectangle's blanking within the original raster.
+    BlankingFill {
+        grade: crate::BlankingFillGrade,
+    },
+    /// Whole-frame tonal equalization over an 8-bit quantized histogram.
+    Equalize {
+        /// The histogram mode and post-equalization blend amount.
+        grade: crate::EqualizeGrade,
+    },
+    /// Whole-frame automatic color and tonal correction.
+    AutoCorrect {
+        /// The six per-frame correction controls.
+        grade: crate::AutoCorrectGrade,
+    },
+    /// Whole-frame automatic color and tonal correction over a bounded exact
+    /// current/past/future sample window.
+    AutoCorrectTemporal {
+        /// The six correction controls resolved at the output instant.
+        grade: crate::AutoCorrectGrade,
+        /// Exact resolved sample shifts, including the current-frame zero.
+        plan: crate::AutoCorrectTemporalPlan,
+    },
+    /// Whole-frame tolerance flood fill with connected masking and straight-alpha blending.
+    PaintBucket {
+        /// The ten per-frame fill controls.
+        grade: crate::PaintBucketGrade,
+    },
+    /// Whole-frame stateless particle splatting of grid-cell tiles.
+    PixelBurst {
+        /// The nine per-frame controls plus effect-owner time and nominal rate.
+        grade: crate::PixelBurstGrade,
+    },
+    /// Whole-frame reconstruction of a grid of shaded textured disks.
+    SphereGrid {
+        /// The twelve authored controls, stored as validated f64 values.
+        grade: crate::SphereGridGrade,
+    },
+    /// Whole-frame plasma generator with independent colour and coverage phases.
+    Plasma {
+        /// The twenty-four authored controls, stored as validated f64 values.
+        grade: crate::PlasmaGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
+        /// Additive sampling, inversion, and input-domain semantics.
+        options: crate::Lut3DOptions,
     },
     Custom {
         key: String,
@@ -852,6 +1989,12 @@ pub enum EffectRenderOp {
         /// Raw graph utilities may leave this empty only to exercise rejection:
         /// compilation fails closed when a reachable Custom node is unbound.
         processor: Option<CustomEffectProcessorBinding>,
+    },
+    /// Integrated Float32 grading, secondary selection and vignette.
+    /// The scalar and device kernels share the frozen 13/20/36-key grade.
+    IntegratedColor {
+        /// Validated controls and working-space luminance.
+        grade: crate::IntegratedColorGrade,
     },
 }
 
@@ -870,11 +2013,21 @@ impl std::fmt::Debug for EffectRenderOp {
                 .field("saturation", saturation)
                 .field("working_color_space", working_color_space)
                 .finish(),
+            Self::ExposureGrade { grade } => {
+                formatter.debug_struct("ExposureGrade").field("grade", grade).finish()
+            }
             Self::WhiteBalance { grade } => {
                 formatter.debug_struct("WhiteBalance").field("grade", grade).finish()
             }
+            Self::WhiteBalanceWorkbook { grade } => formatter
+                .debug_struct("WhiteBalanceWorkbook")
+                .field("semantic_fingerprint", &grade.semantic_fingerprint())
+                .finish(),
             Self::Primaries { grade } => {
                 formatter.debug_struct("Primaries").field("grade", grade).finish()
+            }
+            Self::ThreeWayColor { grade } => {
+                formatter.debug_struct("ThreeWayColor").field("grade", grade).finish()
             }
             Self::HdrGrading { grade } => formatter
                 .debug_struct("HdrGrading")
@@ -883,11 +2036,28 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::AscCdl { grade } => {
                 formatter.debug_struct("AscCdl").field("grade", grade).finish()
             }
-            Self::GamutCompression { grade } => {
-                formatter.debug_struct("GamutCompression").field("grade", grade).finish()
+            Self::GamutLimiter { grade } => {
+                formatter.debug_struct("GamutLimiter").field("grade", grade).finish()
             }
             Self::HighlightRecovery { grade } => {
                 formatter.debug_struct("HighlightRecovery").field("grade", grade).finish()
+            }
+            Self::ShadowHighlight { grade } => {
+                formatter.debug_struct("ShadowHighlight").field("grade", grade).finish()
+            }
+            Self::ShadowHighlightTemporal { grade, plan } => formatter
+                .debug_struct("ShadowHighlightTemporal")
+                .field("grade", grade)
+                .field("plan", plan)
+                .finish(),
+            Self::ColorCompressor { grade } => {
+                formatter.debug_struct("ColorCompressor").field("grade", grade).finish()
+            }
+            Self::GamutMapping { grade } => {
+                formatter.debug_struct("GamutMapping").field("grade", grade).finish()
+            }
+            Self::IntegratedColor { grade } => {
+                formatter.debug_struct("IntegratedColor").field("grade", grade).finish()
             }
             Self::ColorCurves { curves } => {
                 formatter.debug_struct("ColorCurves").field("curves", curves).finish()
@@ -899,14 +2069,31 @@ impl std::fmt::Debug for EffectRenderOp {
                 .debug_struct("Qualifier")
                 .field("semantic_fingerprint", qualifier.semantic_fingerprint())
                 .finish(),
+            Self::QualifierKeyer { keyer } => formatter
+                .debug_struct("QualifierKeyer")
+                .field("semantic_fingerprint", keyer.semantic_fingerprint())
+                .finish(),
             Self::ChromaKey { keyer } => {
                 formatter.debug_struct("ChromaKey").field("keyer", keyer).finish()
+            }
+            Self::ChromaKeyWorkbook { keyer } => formatter
+                .debug_struct("ChromaKeyWorkbook")
+                .field("semantic_fingerprint", &keyer.semantic_fingerprint())
+                .finish(),
+            Self::LumaKeyMatte { prepared } => {
+                formatter.debug_struct("LumaKeyMatte").field("prepared", prepared).finish()
             }
             Self::MattePreview { invert } => {
                 formatter.debug_struct("MattePreview").field("invert", invert).finish()
             }
             Self::GaussianBlur { radius } => {
                 formatter.debug_struct("GaussianBlur").field("radius", radius).finish()
+            }
+            Self::GaussianBlurControlled { grade } => {
+                formatter.debug_struct("GaussianBlurControlled").field("grade", grade).finish()
+            }
+            Self::CropControlled { grade } => {
+                formatter.debug_struct("CropControlled").field("grade", grade).finish()
             }
             Self::Sharpen { amount } => {
                 formatter.debug_struct("Sharpen").field("amount", amount).finish()
@@ -916,12 +2103,287 @@ impl std::fmt::Debug for EffectRenderOp {
                 .field("intensity", intensity)
                 .field("feather", feather)
                 .finish(),
+            Self::VignetteControlled { grade } => {
+                formatter.debug_struct("VignetteControlled").field("grade", grade).finish()
+            }
             Self::ChromaticAberration { amount } => {
                 formatter.debug_struct("ChromaticAberration").field("amount", amount).finish()
+            }
+            Self::PrismBlur { grade } => {
+                formatter.debug_struct("PrismBlur").field("grade", grade).finish()
             }
             Self::Grain { amount } => {
                 formatter.debug_struct("Grain").field("amount", amount).finish()
             }
+            Self::FilmGrain { grade } => {
+                formatter.debug_struct("FilmGrain").field("grade", grade).finish()
+            }
+            Self::Invert { channels, blend_with_original } => formatter
+                .debug_struct("Invert")
+                .field("channels", channels)
+                .field("blend_with_original", blend_with_original)
+                .finish(),
+            Self::BoxBlur { radius, iterations, direction, repeat_edge_pixels } => formatter
+                .debug_struct("BoxBlur")
+                .field("radius", radius)
+                .field("iterations", iterations)
+                .field("direction", direction)
+                .field("repeat_edge_pixels", repeat_edge_pixels)
+                .finish(),
+            Self::BlackAndWhite { grade } => {
+                formatter.debug_struct("BlackAndWhite").field("grade", grade).finish()
+            }
+            Self::ShiftChannels { grade } => {
+                formatter.debug_struct("ShiftChannels").field("grade", grade).finish()
+            }
+            Self::FindEdges { grade } => {
+                formatter.debug_struct("FindEdges").field("grade", grade).finish()
+            }
+            Self::Posterize { grade } => {
+                formatter.debug_struct("Posterize").field("grade", grade).finish()
+            }
+            Self::MotionTile { grade } => {
+                formatter.debug_struct("MotionTile").field("grade", grade).finish()
+            }
+            Self::Kaleidoscope { grade } => {
+                formatter.debug_struct("Kaleidoscope").field("grade", grade).finish()
+            }
+            Self::Bevel { grade } => formatter.debug_struct("Bevel").field("grade", grade).finish(),
+            Self::Scatter { grade } => {
+                formatter.debug_struct("Scatter").field("grade", grade).finish()
+            }
+            Self::BrushStrokes { grade } => {
+                formatter.debug_struct("BrushStrokes").field("grade", grade).finish()
+            }
+            Self::Mosaic { grade } => {
+                formatter.debug_struct("Mosaic").field("grade", grade).finish()
+            }
+            Self::Threshold { grade } => {
+                formatter.debug_struct("Threshold").field("grade", grade).finish()
+            }
+            Self::Tint { grade } => formatter.debug_struct("Tint").field("grade", grade).finish(),
+            Self::Vibrance { grade } => {
+                formatter.debug_struct("Vibrance").field("grade", grade).finish()
+            }
+            Self::Tritone { grade } => {
+                formatter.debug_struct("Tritone").field("grade", grade).finish()
+            }
+            Self::RadialBlur { grade } => {
+                formatter.debug_struct("RadialBlur").field("grade", grade).finish()
+            }
+            Self::Mirror { grade } => {
+                formatter.debug_struct("Mirror").field("grade", grade).finish()
+            }
+            Self::Convolution { grade } => {
+                formatter.debug_struct("Convolution").field("grade", grade).finish()
+            }
+            Self::PolarCoordinates { grade } => {
+                formatter.debug_struct("PolarCoordinates").field("grade", grade).finish()
+            }
+            Self::Flip { grade } => formatter.debug_struct("Flip").field("grade", grade).finish(),
+            Self::Ripple { grade } => {
+                formatter.debug_struct("Ripple").field("grade", grade).finish()
+            }
+            Self::WaveWarp { grade } => {
+                formatter.debug_struct("WaveWarp").field("grade", grade).finish()
+            }
+            Self::Transform { grade } => {
+                formatter.debug_struct("Transform").field("grade", grade).finish()
+            }
+            Self::StabilizationWarp { warp } => {
+                formatter.debug_struct("StabilizationWarp").field("warp", warp).finish()
+            }
+            Self::CornerPin { grade } => {
+                formatter.debug_struct("CornerPin").field("grade", grade).finish()
+            }
+            Self::TurbulentDisplace { grade } => {
+                formatter.debug_struct("TurbulentDisplace").field("grade", grade).finish()
+            }
+            Self::Deband { grade } => {
+                formatter.debug_struct("Deband").field("grade", grade).finish()
+            }
+            Self::Ramp { grade } => formatter.debug_struct("Ramp").field("grade", grade).finish(),
+            Self::Glow { grade } => formatter.debug_struct("Glow").field("grade", grade).finish(),
+            Self::FractalNoise { grade } => {
+                formatter.debug_struct("FractalNoise").field("grade", grade).finish()
+            }
+            Self::ScreenKeyer { grade } => {
+                formatter.debug_struct("ScreenKeyer").field("grade", grade).finish()
+            }
+            Self::MatteRefine { grade } => {
+                formatter.debug_struct("MatteRefine").field("grade", grade).finish()
+            }
+            Self::Arithmetic { grade } => {
+                formatter.debug_struct("Arithmetic").field("grade", grade).finish()
+            }
+            Self::LeaveColor { grade } => {
+                formatter.debug_struct("LeaveColor").field("grade", grade).finish()
+            }
+            Self::ChangeToColor { grade } => {
+                formatter.debug_struct("ChangeToColor").field("grade", grade).finish()
+            }
+            Self::BroadcastSafe { grade } => {
+                formatter.debug_struct("BroadcastSafe").field("grade", grade).finish()
+            }
+            Self::HdrToneMapping { grade } => {
+                formatter.debug_struct("HdrToneMapping").field("grade", grade).finish()
+            }
+            Self::Choker { grade } => {
+                formatter.debug_struct("Choker").field("grade", grade).finish()
+            }
+            Self::TestSignals { grade } => {
+                formatter.debug_struct("TestSignals").field("grade", grade).finish()
+            }
+            Self::FourColorGradient { grade } => {
+                formatter.debug_struct("FourColorGradient").field("grade", grade).finish()
+            }
+            Self::ColorBalance { grade } => {
+                formatter.debug_struct("ColorBalance").field("grade", grade).finish()
+            }
+            Self::Minimax { grade } => {
+                formatter.debug_struct("Minimax").field("grade", grade).finish()
+            }
+            Self::SpillSuppressor { grade } => {
+                formatter.debug_struct("SpillSuppressor").field("grade", grade).finish()
+            }
+            Self::ChannelBlur { grade } => {
+                formatter.debug_struct("ChannelBlur").field("grade", grade).finish()
+            }
+            Self::Median { grade } => {
+                formatter.debug_struct("Median").field("grade", grade).finish()
+            }
+            Self::SelectiveColor { grade } => {
+                formatter.debug_struct("SelectiveColor").field("grade", grade).finish()
+            }
+            Self::RoughenEdges { grade } => {
+                formatter.debug_struct("RoughenEdges").field("grade", grade).finish()
+            }
+            Self::EyedropperFill { grade } => {
+                formatter.debug_struct("EyedropperFill").field("grade", grade).finish()
+            }
+            Self::Checkerboard { grade } => {
+                formatter.debug_struct("Checkerboard").field("grade", grade).finish()
+            }
+            Self::CellPattern { grade } => {
+                formatter.debug_struct("CellPattern").field("grade", grade).finish()
+            }
+            Self::Fractal { grade } => {
+                formatter.debug_struct("Fractal").field("grade", grade).finish()
+            }
+            Self::Grid { grade } => formatter.debug_struct("Grid").field("grade", grade).finish(),
+            Self::CircleEllipse { grade } => {
+                formatter.debug_struct("CircleEllipse").field("grade", grade).finish()
+            }
+            Self::CircleEllipseV2 { grade } => {
+                formatter.debug_struct("CircleEllipseV2").field("grade", grade).finish()
+            }
+            Self::Stroke { grade } => {
+                formatter.debug_struct("Stroke").field("grade", grade).finish()
+            }
+            Self::ParticleSystem { particles, blend, paths } => formatter
+                .debug_struct("ParticleSystem")
+                .field("particles", &particles.len())
+                .field("path_bytes", &paths.as_ref().map(|p| p.retained_bytes()))
+                .field("blend", blend)
+                .finish(),
+            Self::MaskPathStroke { geometry } => {
+                formatter.debug_struct("MaskPathStroke").field("geometry", geometry).finish()
+            }
+            Self::ContourLights { grade, masks } => formatter
+                .debug_struct("ContourLights")
+                .field("grade", grade)
+                .field("masks", &masks.len())
+                .finish(),
+            Self::Fill { grade } => formatter.debug_struct("Fill").field("grade", grade).finish(),
+            Self::DustScratches { grade } => {
+                formatter.debug_struct("DustScratches").field("grade", grade).finish()
+            }
+            Self::KeyCleaner { grade } => {
+                formatter.debug_struct("KeyCleaner").field("grade", grade).finish()
+            }
+            Self::LensDistortion { grade } => {
+                formatter.debug_struct("LensDistortion").field("grade", grade).finish()
+            }
+            Self::LensFlare { grade } => {
+                formatter.debug_struct("LensFlare").field("grade", grade).finish()
+            }
+            Self::Bulge { grade } => formatter.debug_struct("Bulge").field("grade", grade).finish(),
+            Self::Split { grade } => formatter.debug_struct("Split").field("grade", grade).finish(),
+            Self::LinearColorKey { grade } => {
+                formatter.debug_struct("LinearColorKey").field("grade", grade).finish()
+            }
+            Self::Extract { grade } => {
+                formatter.debug_struct("Extract").field("grade", grade).finish()
+            }
+            Self::ColorOffset { grade } => {
+                formatter.debug_struct("ColorOffset").field("grade", grade).finish()
+            }
+            Self::BrightnessContrast { grade } => {
+                formatter.debug_struct("BrightnessContrast").field("grade", grade).finish()
+            }
+            Self::Levels { grade } => {
+                formatter.debug_struct("Levels").field("grade", grade).finish()
+            }
+            Self::Offset { grade } => {
+                formatter.debug_struct("Offset").field("grade", grade).finish()
+            }
+            Self::Twirl { grade } => formatter.debug_struct("Twirl").field("grade", grade).finish(),
+            Self::Spherize { grade } => {
+                formatter.debug_struct("Spherize").field("grade", grade).finish()
+            }
+            Self::Magnify { grade } => {
+                formatter.debug_struct("Magnify").field("grade", grade).finish()
+            }
+            Self::Dent { grade } => formatter.debug_struct("Dent").field("grade", grade).finish(),
+            Self::Warp { grade } => formatter.debug_struct("Warp").field("grade", grade).finish(),
+            Self::GridWarp { grade } => {
+                formatter.debug_struct("GridWarp").field("grade", grade).finish()
+            }
+            Self::BezierWarp { grade } => {
+                formatter.debug_struct("BezierWarp").field("grade", grade).finish()
+            }
+            Self::VrConverter { grade } => {
+                formatter.debug_tuple("VrConverter").field(grade).finish()
+            }
+            Self::VrRotateSphere { grade } => {
+                formatter.debug_struct("VrRotateSphere").field("grade", grade).finish()
+            }
+            Self::VrSphereToPlane { grade } => {
+                formatter.debug_struct("VrSphereToPlane").field("grade", grade).finish()
+            }
+            Self::VrProject2D { grade } => {
+                formatter.debug_struct("VrProject2D").field("grade", grade).finish()
+            }
+            Self::WireRemoval { grade } => {
+                formatter.debug_struct("WireRemoval").field("grade", grade).finish()
+            }
+            Self::Noise { grade } => formatter.debug_struct("Noise").field("grade", grade).finish(),
+            Self::ColorEmboss { grade } => {
+                formatter.debug_struct("ColorEmboss").field("grade", grade).finish()
+            }
+            Self::Emboss { grade } => {
+                formatter.debug_struct("Emboss").field("grade", grade).finish()
+            }
+            Self::DropShadow { grade } => {
+                formatter.debug_struct("DropShadow").field("grade", grade).finish()
+            }
+            Self::ChannelMixer { grade } => {
+                formatter.debug_struct("ChannelMixer").field("grade", grade).finish()
+            }
+            Self::DirectionalBlur { length, direction_degrees } => formatter
+                .debug_struct("DirectionalBlur")
+                .field("length", length)
+                .field("direction_degrees", direction_degrees)
+                .finish(),
+            Self::HueSaturation { grade } => {
+                formatter.debug_struct("HueSaturation").field("grade", grade).finish()
+            }
+            Self::UnsharpMask { gain, radius, threshold } => formatter
+                .debug_struct("UnsharpMask")
+                .field("gain", gain)
+                .field("radius", radius)
+                .field("threshold", threshold)
+                .finish(),
             Self::Crop { left, top, right, bottom } => formatter
                 .debug_struct("Crop")
                 .field("left", left)
@@ -934,10 +2396,295 @@ impl std::fmt::Debug for EffectRenderOp {
                 .field("sample_offset", sample_offset)
                 .field("mix", mix)
                 .finish(),
-            Self::Lut3D { lut, intensity } => formatter
+            Self::TemporalFrameResample { first, following, weight } => formatter
+                .debug_struct("TemporalFrameResample")
+                .field("first", first)
+                .field("following", following)
+                .field("weight", weight)
+                .finish(),
+            Self::TemporalGrain { grade } => {
+                formatter.debug_tuple("TemporalGrain").field(grade).finish()
+            }
+            Self::MotionBlur { grade } => formatter.debug_tuple("MotionBlur").field(grade).finish(),
+            Self::MotionInterpolate { grade } => {
+                formatter.debug_tuple("MotionInterpolate").field(grade).finish()
+            }
+            Self::MotionDeblur { grade } => {
+                formatter.debug_tuple("MotionDeblur").field(grade).finish()
+            }
+            Self::Deflicker { grade } => {
+                formatter.debug_struct("Deflicker").field("grade", grade).finish()
+            }
+            Self::SimpleWireRemoval { grade, frame_shift } => formatter
+                .debug_struct("SimpleWireRemoval")
+                .field("grade", grade)
+                .field("frame_shift", frame_shift)
+                .finish(),
+            Self::SpatialGrain { grade } => {
+                formatter.debug_tuple("SpatialGrain").field(grade).finish()
+            }
+            Self::RemoveColorMatting { grade } => {
+                formatter.debug_struct("RemoveColorMatting").field("grade", grade).finish()
+            }
+            Self::PhotoFilter { grade } => {
+                formatter.debug_struct("PhotoFilter").field("grade", grade).finish()
+            }
+            Self::JpegDamage { grade } => {
+                formatter.debug_struct("JpegDamage").field("grade", grade).finish()
+            }
+            Self::PaletteMap { grade } => {
+                formatter.debug_struct("PaletteMap").field("grade", grade).finish()
+            }
+            Self::ChannelCombiner { grade } => {
+                formatter.debug_struct("ChannelCombiner").field("grade", grade).finish()
+            }
+            Self::BilateralBlur { grade } => {
+                formatter.debug_struct("BilateralBlur").field("grade", grade).finish()
+            }
+            Self::SmartBlur { grade } => {
+                formatter.debug_struct("SmartBlur").field("grade", grade).finish()
+            }
+            Self::Deinterlace { grade } => {
+                formatter.debug_struct("Deinterlace").field("grade", grade).finish()
+            }
+            Self::Watercolor { grade } => {
+                formatter.debug_struct("Watercolor").field("grade", grade).finish()
+            }
+            Self::Scanlines { grade } => {
+                formatter.debug_struct("Scanlines").field("grade", grade).finish()
+            }
+            Self::Abstraction { grade } => {
+                formatter.debug_struct("Abstraction").field("grade", grade).finish()
+            }
+            Self::Cartoon { grade } => {
+                formatter.debug_struct("Cartoon").field("grade", grade).finish()
+            }
+            Self::LightLeak { grade } => {
+                formatter.debug_struct("LightLeak").field("grade", grade).finish()
+            }
+            Self::Highlight { grade } => {
+                formatter.debug_struct("Highlight").field("grade", grade).finish()
+            }
+            Self::ColorDifferenceKey { grade } => {
+                formatter.debug_struct("ColorDifferenceKey").field("grade", grade).finish()
+            }
+            Self::CineonConverter { grade } => {
+                formatter.debug_struct("CineonConverter").field("grade", grade).finish()
+            }
+            Self::ChromaticAdaptation { grade } => {
+                formatter.debug_struct("ChromaticAdaptation").field("grade", grade).finish()
+            }
+            Self::StarBurst { grade } => {
+                formatter.debug_struct("StarBurst").field("grade", grade).finish()
+            }
+            Self::ColorSpaceTransform { grade } => {
+                formatter.debug_struct("ColorSpaceTransform").field("grade", grade).finish()
+            }
+            Self::OcioColorSpaceTransform { route } => {
+                formatter.debug_struct("OcioColorSpaceTransform").field("route", route).finish()
+            }
+            Self::ColorProfileConverter { lut, sqrt_input } => formatter
+                .debug_struct("ColorProfileConverter")
+                .field("lut", lut)
+                .field("sqrt_input", sqrt_input)
+                .finish(),
+            Self::AcesTransform { grade } => {
+                formatter.debug_struct("AcesTransform").field("grade", grade).finish()
+            }
+            Self::LightSweep { grade } => {
+                formatter.debug_struct("LightSweep").field("grade", grade).finish()
+            }
+            Self::Beam { grade } => formatter.debug_struct("Beam").field("grade", grade).finish(),
+            Self::Strobe { grade } => {
+                formatter.debug_struct("Strobe").field("grade", grade).finish()
+            }
+            Self::RadialShadow { grade } => {
+                formatter.debug_struct("RadialShadow").field("grade", grade).finish()
+            }
+            Self::FilmLook { grade } => {
+                formatter.debug_struct("FilmLook").field("grade", grade).finish()
+            }
+            Self::ZoomBlur { grade } => {
+                formatter.debug_struct("ZoomBlur").field("grade", grade).finish()
+            }
+            Self::PageTurn { grade } => {
+                formatter.debug_struct("PageTurn").field("grade", grade).finish()
+            }
+            Self::DifferenceMatte { grade } => {
+                formatter.debug_struct("DifferenceMatte").field("grade", grade).finish()
+            }
+            Self::Blend { grade } => formatter.debug_struct("Blend").field("grade", grade).finish(),
+            Self::SetChannels { grade } => {
+                formatter.debug_struct("SetChannels").field("grade", grade).finish()
+            }
+            Self::AnaglyphStereo { grade } => {
+                formatter.debug_struct("AnaglyphStereo").field("grade", grade).finish()
+            }
+            Self::Calculations { grade } => {
+                formatter.debug_struct("Calculations").field("grade", grade).finish()
+            }
+            Self::CompoundArithmetic { grade } => {
+                formatter.debug_struct("CompoundArithmetic").field("grade", grade).finish()
+            }
+            Self::CompoundBlur { grade } => {
+                formatter.debug_struct("CompoundBlur").field("grade", grade).finish()
+            }
+            Self::Texturize { grade } => {
+                formatter.debug_struct("Texturize").field("grade", grade).finish()
+            }
+            Self::PictureInPicture { grade } => {
+                formatter.debug_struct("PictureInPicture").field("grade", grade).finish()
+            }
+            Self::InnerOuterKey { grade } => {
+                formatter.debug_struct("InnerOuterKey").field("grade", grade).finish()
+            }
+            Self::Shape { grade } => formatter.debug_struct("Shape").field("grade", grade).finish(),
+            Self::SolidComposite { grade } => {
+                formatter.debug_struct("SolidComposite").field("grade", grade).finish()
+            }
+            Self::ChromaticAberrationRemoval { grade } => formatter
+                .debug_struct("ChromaticAberrationRemoval")
+                .field("grade", grade)
+                .finish(),
+            Self::Basic3D { grade } => {
+                formatter.debug_struct("Basic3D").field("grade", grade).finish()
+            }
+            Self::CameraView { grade } => {
+                formatter.debug_struct("CameraView").field("grade", grade).finish()
+            }
+            Self::BlankingFill { grade } => {
+                formatter.debug_struct("BlankingFill").field("grade", grade).finish()
+            }
+            Self::SetMatte { grade } => {
+                formatter.debug_struct("SetMatte").field("grade", grade).finish()
+            }
+            Self::DisplacementMap { grade } => {
+                formatter.debug_struct("DisplacementMap").field("grade", grade).finish()
+            }
+            Self::GrowBounds { grade } => {
+                formatter.debug_struct("GrowBounds").field("grade", grade).finish()
+            }
+            Self::Smear { grade } => formatter.debug_struct("Smear").field("grade", grade).finish(),
+            Self::Reshape { grade } => {
+                formatter.debug_struct("Reshape").field("grade", grade).finish()
+            }
+            Self::DetailPreservingUpscale { grade } => {
+                formatter.debug_struct("DetailPreservingUpscale").field("grade", grade).finish()
+            }
+            Self::VectorBlur { grade } => {
+                formatter.debug_struct("VectorBlur").field("grade", grade).finish()
+            }
+            Self::LightRays { grade } => {
+                formatter.debug_struct("LightRays").field("grade", grade).finish()
+            }
+            Self::CameraLensBlur { grade } => {
+                formatter.debug_struct("CameraLensBlur").field("grade", grade).finish()
+            }
+            Self::DepthBlur { grade } => {
+                formatter.debug_struct("DepthBlur").field("grade", grade).finish()
+            }
+            Self::AdvancedLightning { grade } => {
+                formatter.debug_struct("AdvancedLightning").field("grade", grade).finish()
+            }
+            Self::EnvironmentMap { grade } => {
+                formatter.debug_struct("EnvironmentMap").field("grade", grade).finish()
+            }
+            Self::SurfaceMap { grade } => {
+                formatter.debug_struct("SurfaceMap").field("grade", grade).finish()
+            }
+            Self::LightingEffects { grade } => {
+                formatter.debug_struct("LightingEffects").field("grade", grade).finish()
+            }
+            Self::Paint { grade } => formatter.debug_struct("Paint").field("grade", grade).finish(),
+            Self::Liquify { grade } => {
+                formatter.debug_struct("Liquify").field("grade", grade).finish()
+            }
+            Self::FilmDamage { grade } => {
+                formatter.debug_struct("FilmDamage").field("grade", grade).finish()
+            }
+            Self::TimeDisplacement { grade } => {
+                formatter.debug_tuple("TimeDisplacement").field(grade).finish()
+            }
+            Self::WaveWorld { grade } => {
+                formatter.debug_struct("WaveWorld").field("grade", grade).finish()
+            }
+            Self::Fog3D { grade } => formatter.debug_struct("Fog3D").field("grade", grade).finish(),
+            Self::ChannelExtract { grade } => {
+                formatter.debug_struct("ChannelExtract").field("grade", grade).finish()
+            }
+            Self::AmbientOcclusion { grade } => {
+                formatter.debug_struct("AmbientOcclusion").field("grade", grade).finish()
+            }
+            Self::MultiIdMatte { grade, .. } => {
+                formatter.debug_struct("MultiIdMatte").field("grade", grade).finish()
+            }
+            Self::DataMatte { grade } => {
+                formatter.debug_struct("DataMatte").field("grade", grade).finish()
+            }
+            Self::FieldDepth { grade } => {
+                formatter.debug_struct("FieldDepth").field("grade", grade).finish()
+            }
+            Self::CleanPlate { grade } => {
+                formatter.debug_struct("CleanPlate").field("grade", grade).finish()
+            }
+            Self::DeadPixelFixer { grade } => {
+                formatter.debug_struct("DeadPixelFixer").field("grade", grade).finish()
+            }
+            Self::Glass { grade, lighting, projection } => formatter
+                .debug_struct("Glass")
+                .field("grade", grade)
+                .field("lighting", lighting)
+                .field("projection", projection)
+                .finish(),
+            Self::Caustics { grade } => {
+                formatter.debug_struct("Caustics").field("grade", grade).finish()
+            }
+            Self::MotionWarp { grade } => {
+                formatter.debug_struct("MotionWarp").field("grade", grade).finish()
+            }
+            Self::PointTrails { grade } => {
+                formatter.debug_struct("PointTrails").field("grade", grade).finish()
+            }
+            Self::Foam { grade } => {
+                formatter.debug_struct("Foam").field("bubbles", &grade.bubble_count()).finish()
+            }
+            Self::CardField { grade } => {
+                formatter.debug_struct("CardField").field("grade", grade).finish()
+            }
+            Self::Shatter { grade } => {
+                formatter.debug_struct("Shatter").field("grade", grade).finish()
+            }
+            Self::VideoCollage { grade } => {
+                formatter.debug_struct("VideoCollage").field("grade", grade).finish()
+            }
+            Self::Equalize { grade } => {
+                formatter.debug_struct("Equalize").field("grade", grade).finish()
+            }
+            Self::AutoCorrect { grade } => {
+                formatter.debug_struct("AutoCorrect").field("grade", grade).finish()
+            }
+            Self::AutoCorrectTemporal { grade, plan } => formatter
+                .debug_struct("AutoCorrectTemporal")
+                .field("grade", grade)
+                .field("plan", plan)
+                .finish(),
+            Self::PaintBucket { grade } => {
+                formatter.debug_struct("PaintBucket").field("grade", grade).finish()
+            }
+            Self::PixelBurst { grade } => {
+                formatter.debug_struct("PixelBurst").field("grade", grade).finish()
+            }
+            Self::SphereGrid { grade } => {
+                formatter.debug_struct("SphereGrid").field("grade", grade).finish()
+            }
+            Self::Plasma { grade } => {
+                formatter.debug_struct("Plasma").field("grade", grade).finish()
+            }
+            Self::Lut3D { lut, intensity, options } => formatter
                 .debug_struct("Lut3D")
                 .field("semantic_fingerprint", lut.semantic_fingerprint())
                 .field("intensity", intensity)
+                .field("options", options)
                 .finish(),
             Self::Custom { key, params, cache_key, cache_policy, processor } => formatter
                 .debug_struct("Custom")
@@ -1504,186 +3251,11 @@ impl EffectRenderPlan {
 }
 
 impl EffectRenderOp {
-    pub fn hash_signature<H: std::hash::Hasher>(&self, state: &mut H) {
-        use std::hash::Hash;
-
-        match self {
-            EffectRenderOp::ColorAdjust {
-                exposure,
-                contrast,
-                saturation,
-                working_color_space,
-            } => {
-                // Tag 0 included lossy neutral contrast and saturation round trips.
-                21u8.hash(state);
-                exposure.to_bits().hash(state);
-                contrast.to_bits().hash(state);
-                saturation.to_bits().hash(state);
-                working_color_space.hash(state);
-            }
-            EffectRenderOp::WhiteBalance { grade } => {
-                10u8.hash(state);
-                for value in grade.matrix().into_iter().flatten() {
-                    value.to_bits().hash(state);
-                }
-            }
-            EffectRenderOp::Primaries { grade } => {
-                11u8.hash(state);
-                for value in grade
-                    .offset()
-                    .into_iter()
-                    .chain(grade.lift_delta())
-                    .chain(grade.inverse_gamma())
-                    .chain(grade.gain())
-                {
-                    value.to_bits().hash(state);
-                }
-            }
-            EffectRenderOp::HdrGrading { grade } => {
-                18u8.hash(state);
-                grade.semantic_fingerprint().hash(state);
-            }
-            EffectRenderOp::AscCdl { grade } => {
-                12u8.hash(state);
-                for value in grade
-                    .slope()
-                    .into_iter()
-                    .chain(grade.offset())
-                    .chain(grade.power())
-                    .chain([grade.saturation()])
-                {
-                    value.to_bits().hash(state);
-                }
-            }
-            EffectRenderOp::GamutCompression { grade } => {
-                16u8.hash(state);
-                grade.amount().to_bits().hash(state);
-                grade.working_color_space().hash(state);
-            }
-            EffectRenderOp::HighlightRecovery { grade } => {
-                17u8.hash(state);
-                grade.threshold().to_bits().hash(state);
-                grade.rolloff().to_bits().hash(state);
-                grade.strength().to_bits().hash(state);
-                for value in grade.luminance_coefficients() {
-                    value.to_bits().hash(state);
-                }
-            }
-            EffectRenderOp::ColorCurves { curves } => {
-                13u8.hash(state);
-                curves.semantic_fingerprint().hash(state);
-            }
-            EffectRenderOp::HueSaturationLightness { grade } => {
-                19u8.hash(state);
-                for value in grade.controls() {
-                    value.to_bits().hash(state);
-                }
-            }
-            EffectRenderOp::Qualifier { qualifier } => {
-                14u8.hash(state);
-                qualifier.semantic_fingerprint().hash(state);
-            }
-            EffectRenderOp::ChromaKey { keyer } => {
-                20u8.hash(state);
-                for value in keyer.controls() {
-                    value.to_bits().hash(state);
-                }
-            }
-            EffectRenderOp::MattePreview { invert } => {
-                15u8.hash(state);
-                invert.hash(state);
-            }
-            EffectRenderOp::GaussianBlur { radius } => {
-                1u8.hash(state);
-                radius.to_bits().hash(state);
-            }
-            EffectRenderOp::Sharpen { amount } => {
-                2u8.hash(state);
-                amount.to_bits().hash(state);
-            }
-            EffectRenderOp::Vignette { intensity, feather } => {
-                3u8.hash(state);
-                intensity.to_bits().hash(state);
-                feather.to_bits().hash(state);
-            }
-            EffectRenderOp::ChromaticAberration { amount } => {
-                4u8.hash(state);
-                amount.to_bits().hash(state);
-            }
-            EffectRenderOp::Grain { amount } => {
-                5u8.hash(state);
-                amount.to_bits().hash(state);
-            }
-            EffectRenderOp::Crop { left, top, right, bottom } => {
-                9u8.hash(state);
-                left.to_bits().hash(state);
-                top.to_bits().hash(state);
-                right.to_bits().hash(state);
-                bottom.to_bits().hash(state);
-            }
-            EffectRenderOp::TemporalFrameBlend { sample_offset, mix } => {
-                8u8.hash(state);
-                sample_offset.hash(state);
-                mix.to_bits().hash(state);
-            }
-            EffectRenderOp::Lut3D { lut, intensity } => {
-                6u8.hash(state);
-                lut.semantic_fingerprint().hash(state);
-                intensity.to_bits().hash(state);
-            }
-            EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
-                7u8.hash(state);
-                key.hash(state);
-                processor.as_ref().map(CustomEffectProcessorBinding::revision).hash(state);
-                processor.as_ref().map(CustomEffectProcessorBinding::alpha_contract).hash(state);
-                processor
-                    .as_ref()
-                    .map(CustomEffectProcessorBinding::image_scale_requirement)
-                    .hash(state);
-                processor
-                    .as_ref()
-                    .and_then(CustomEffectProcessorBinding::project_geometry)
-                    .hash(state);
-                processor
-                    .as_ref()
-                    .and_then(CustomEffectProcessorBinding::runtime_owner_revision)
-                    .hash(state);
-                processor
-                    .as_ref()
-                    .map(CustomEffectProcessorBinding::requires_input_service)
-                    .hash(state);
-                cache_policy.hash(state);
-                // `cache_key` identifies stable external/custom implementation
-                // semantics; it never replaces the evaluated frame parameters.
-                // Omitting `params` here would let animated values reuse a
-                // compiled graph containing an earlier frame's payload.
-                hash_json_value(params, state);
-                if let Some(values) =
-                    processor.as_ref().and_then(|binding| binding.binary_parameters())
-                {
-                    // The following cache-key tag is 0 or 1. A distinct tag
-                    // keeps the ordinary parameter signature unchanged.
-                    2u8.hash(state);
-                    values.len().hash(state);
-                    for (id, parameter) in values {
-                        id.hash(state);
-                        parameter.value.sha256().hash(state);
-                        parameter.curve.as_ref().map(|curve| curve.digest).hash(state);
-                    }
-                }
-                if let Some(cache_key) = cache_key {
-                    1u8.hash(state);
-                    cache_key.hash(state);
-                } else {
-                    0u8.hash(state);
-                }
-            }
-        }
-    }
-
     pub fn cache_policy(&self) -> EffectCachePolicy {
         match self {
-            EffectRenderOp::Grain { .. } => EffectCachePolicy::FrameDependent,
+            EffectRenderOp::Grain { .. } | EffectRenderOp::FilmGrain { .. } => {
+                EffectCachePolicy::FrameDependent
+            }
             EffectRenderOp::Custom { processor: Some(binding), .. }
                 if binding.requires_input_service() =>
             {
@@ -1696,28 +3268,253 @@ impl EffectRenderOp {
 
     pub fn estimated_cost(&self) -> u32 {
         match self {
-            EffectRenderOp::ColorAdjust { .. } => 1,
+            EffectRenderOp::ColorAdjust { .. } | EffectRenderOp::ExposureGrade { .. } => 1,
             EffectRenderOp::WhiteBalance { .. }
+            | EffectRenderOp::WhiteBalanceWorkbook { .. }
             | EffectRenderOp::Primaries { .. }
             | EffectRenderOp::AscCdl { .. }
-            | EffectRenderOp::GamutCompression { .. }
             | EffectRenderOp::HighlightRecovery { .. } => 1,
+            EffectRenderOp::GamutLimiter { grade } => grade.estimated_cost(),
+            EffectRenderOp::ShadowHighlight { .. } => crate::SHADOW_HIGHLIGHT_ESTIMATED_COST,
+            // Stage-B: the Stage-A per-frame pipeline cost plus one pass
+            // equivalent for every additional sampled frame's auto/scene scans.
+            EffectRenderOp::ShadowHighlightTemporal { plan, .. } => {
+                crate::SHADOW_HIGHLIGHT_ESTIMATED_COST
+                    .saturating_add(u32::from(plan.len()).saturating_sub(1))
+            }
+            EffectRenderOp::ColorCompressor { grade } => grade.estimated_cost(),
+            EffectRenderOp::GamutMapping { grade } => grade.estimated_cost(),
+            EffectRenderOp::ThreeWayColor { grade } => grade.estimated_cost(),
+            EffectRenderOp::IntegratedColor { grade } => grade.estimated_cost(),
             EffectRenderOp::HdrGrading { .. } => 2,
             EffectRenderOp::ColorCurves { .. } => 3,
             EffectRenderOp::HueSaturationLightness { .. } => 2,
             EffectRenderOp::Qualifier { qualifier } => {
                 4 + qualifier.denoise_radius() + qualifier.input_halo()
             }
+            EffectRenderOp::QualifierKeyer { .. } => {
+                crate::qualifier_keyer::QUALIFIER_KEYER_ESTIMATED_COST
+            }
             EffectRenderOp::ChromaKey { .. } => 2,
+            EffectRenderOp::ChromaKeyWorkbook { .. } => 3,
+            EffectRenderOp::LumaKeyMatte { prepared } => 2 + prepared.required_input_halo_pixels(),
             EffectRenderOp::MattePreview { .. } => 1,
             EffectRenderOp::Vignette { .. } => 1,
+            EffectRenderOp::VignetteControlled { .. } => 1,
             EffectRenderOp::Grain { .. } => 2,
+            EffectRenderOp::FilmGrain { .. } => 2,
             EffectRenderOp::Crop { .. } => 1,
-            EffectRenderOp::Lut3D { .. } => 2,
-            EffectRenderOp::GaussianBlur { .. } => 4,
+            EffectRenderOp::CropControlled { .. } => 2,
+            EffectRenderOp::Invert { .. } => 1,
+            EffectRenderOp::BoxBlur { .. } => 4,
+            EffectRenderOp::BlackAndWhite { .. } => 2,
+            EffectRenderOp::ShiftChannels { .. } => 1,
+            EffectRenderOp::DirectionalBlur { .. } => 4,
+            EffectRenderOp::ChannelMixer { .. } => 2,
+            EffectRenderOp::DropShadow { .. } => 6,
+            EffectRenderOp::FindEdges { .. } => 4,
+            EffectRenderOp::Threshold { .. } => 1,
+            EffectRenderOp::Equalize { .. } => 2,
+            EffectRenderOp::AutoCorrect { .. } => 2,
+            EffectRenderOp::AutoCorrectTemporal { plan, .. } => 1 + u32::from(plan.len()),
+            EffectRenderOp::PaintBucket { .. } => 2,
+            // Each active piece evaluates sixteen subpixel contributions.
+            EffectRenderOp::PixelBurst { grade } => {
+                if grade.time_seconds() < grade.start_time() {
+                    1
+                } else {
+                    16
+                }
+            }
+            EffectRenderOp::SphereGrid { .. } => 2,
+            EffectRenderOp::Plasma { .. } => 10,
+            EffectRenderOp::Tint { .. } => 1,
+            EffectRenderOp::Vibrance { .. } => 1,
+            EffectRenderOp::Tritone { .. } => 1,
+            EffectRenderOp::RadialBlur { .. } => 5,
+            EffectRenderOp::Mirror { .. } => 3,
+            EffectRenderOp::Convolution { .. } => 3,
+            EffectRenderOp::PolarCoordinates { .. } => 3,
+            EffectRenderOp::Flip { .. } => 1,
+            EffectRenderOp::Ripple { .. } => 2,
+            EffectRenderOp::WaveWarp { .. } => 3,
+            EffectRenderOp::Transform { .. } => 4,
+            EffectRenderOp::StabilizationWarp { .. } => 3,
+            EffectRenderOp::CornerPin { .. } => 4,
+            EffectRenderOp::TurbulentDisplace { .. } => 5,
+            EffectRenderOp::Deband { .. } => 3,
+            EffectRenderOp::Ramp { .. } => 1,
+            EffectRenderOp::Glow { .. } => 4,
+            EffectRenderOp::FractalNoise { .. } => 5,
+            EffectRenderOp::ScreenKeyer { .. } => 5,
+            EffectRenderOp::MatteRefine { .. } => 6,
+            EffectRenderOp::Arithmetic { .. } => 1,
+            EffectRenderOp::LeaveColor { .. } => 2,
+            EffectRenderOp::ChangeToColor { .. } => 2,
+            EffectRenderOp::BroadcastSafe { .. } => 1,
+            EffectRenderOp::HdrToneMapping { .. } => 2,
+            EffectRenderOp::Choker { .. } => 2,
+            EffectRenderOp::TestSignals { .. } => 1,
+            EffectRenderOp::FourColorGradient { .. } => 1,
+            EffectRenderOp::ColorBalance { .. } => 1,
+            EffectRenderOp::Minimax { .. } => 5,
+            EffectRenderOp::SpillSuppressor { .. } => 2,
+            EffectRenderOp::ChannelBlur { .. } => 3,
+            EffectRenderOp::LensDistortion { .. } => 4,
+            EffectRenderOp::LensFlare { .. } => 4,
+            EffectRenderOp::Bulge { .. } => 4,
+            EffectRenderOp::Split { .. } => 3,
+            EffectRenderOp::LinearColorKey { .. } => 2,
+            EffectRenderOp::Extract { .. } => 1,
+            EffectRenderOp::BrightnessContrast { .. } => 1,
+            EffectRenderOp::Levels { .. } => 1,
+            EffectRenderOp::ColorOffset { grade } => 1 + grade.source_taps(),
+            EffectRenderOp::Offset { grade } => {
+                if grade.may_require_filtering() {
+                    4
+                } else {
+                    2
+                }
+            }
+            EffectRenderOp::Twirl { .. } => 3,
+            EffectRenderOp::Noise { .. } => 1,
+            EffectRenderOp::Spherize { .. } => 3,
+            EffectRenderOp::Magnify { grade } => grade.scaling().texel_bound(),
+            EffectRenderOp::Dent { .. } => 3,
+            EffectRenderOp::Warp { .. } => 3,
+            EffectRenderOp::GridWarp { .. } => 3,
+            EffectRenderOp::BezierWarp { .. } => 6,
+            EffectRenderOp::VrConverter { .. } => 8,
+            EffectRenderOp::VrRotateSphere { .. } => 5,
+            EffectRenderOp::VrSphereToPlane { .. } => 5,
+            EffectRenderOp::VrProject2D { .. } => 6,
+            EffectRenderOp::WireRemoval { .. } => 4,
+            EffectRenderOp::Median { .. } => 4,
+            EffectRenderOp::SelectiveColor { .. } => 2,
+            EffectRenderOp::RoughenEdges { .. } => 4,
+            EffectRenderOp::EyedropperFill { .. } => 5,
+            EffectRenderOp::Checkerboard { .. } => 1,
+            EffectRenderOp::CellPattern { .. } => 4,
+            EffectRenderOp::Fractal { grade } => {
+                1 + grade.effective_iterations() / 8 + grade.oversample_side().pow(2) / 4
+            }
+            EffectRenderOp::Grid { .. } => 1,
+            EffectRenderOp::CircleEllipse { .. } | EffectRenderOp::CircleEllipseV2 { .. } => 1,
+            EffectRenderOp::ParticleSystem { .. } => 8,
+            EffectRenderOp::MaskPathStroke { .. } => 8,
+            // Full-frame contour tracing plus up to 250 dashed slabs; a fixed
+            // planning estimate only (never a compute budget or clamp).
+            EffectRenderOp::ContourLights { .. } => 16,
+            EffectRenderOp::Stroke { .. } => 5,
+            EffectRenderOp::Fill { .. } => 1,
+            EffectRenderOp::SetMatte { .. } => 2,
+            EffectRenderOp::DisplacementMap { .. } => 5,
+            EffectRenderOp::GrowBounds { .. } => 2,
+            EffectRenderOp::Smear { .. } | EffectRenderOp::Reshape { .. } => 48,
+            EffectRenderOp::DetailPreservingUpscale { .. } => 32,
+            EffectRenderOp::Glass { .. } => 24,
+            EffectRenderOp::VectorBlur { .. } => 32,
+            EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
+            EffectRenderOp::CameraLensBlur { .. } | EffectRenderOp::DepthBlur { .. } => 192,
+            EffectRenderOp::AdvancedLightning { grade } => grade.estimated_cost(),
+            EffectRenderOp::EnvironmentMap { .. } => 16,
+            EffectRenderOp::SurfaceMap { .. } => 76,
+            EffectRenderOp::LightingEffects { .. } => 35,
+            EffectRenderOp::Paint { grade } => grade.estimated_cost(),
+            EffectRenderOp::Liquify { grade } => grade.estimated_cost(),
+            EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
+            EffectRenderOp::MultiIdMatte { grade, .. } => grade.estimated_cost(),
+            EffectRenderOp::DataMatte { grade } => grade.estimated_cost(),
+            EffectRenderOp::ChannelExtract { grade } => grade.estimated_cost(),
+            EffectRenderOp::AmbientOcclusion { grade } => grade.estimated_cost(),
+            EffectRenderOp::TimeDisplacement { .. } => 1,
+            EffectRenderOp::WaveWorld { .. } => 22,
+            EffectRenderOp::Fog3D { .. } => 16,
+            EffectRenderOp::FieldDepth { grade } => grade.estimated_cost(),
+            EffectRenderOp::CleanPlate { .. } => 1,
+            EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
+            EffectRenderOp::Caustics { grade } => grade.estimated_cost(),
+            EffectRenderOp::CardField { grade } => grade.estimated_cost(),
+            EffectRenderOp::Shatter { grade } => 48 + grade.tiles().len().div_ceil(128) as u32,
+            EffectRenderOp::Foam { grade } => grade.estimated_cost(),
+            EffectRenderOp::PointTrails { grade } => grade.estimated_cost(),
+            EffectRenderOp::MotionWarp { grade } => grade.estimated_cost(),
+            EffectRenderOp::VideoCollage { .. } => 8,
+            EffectRenderOp::DustScratches { .. } => 4,
+            // Three passes, four when the chatter softening is enabled.
+            EffectRenderOp::KeyCleaner { grade } => grade.cost(),
+            EffectRenderOp::Mosaic { .. } => 2,
+            EffectRenderOp::Posterize { .. } => 1,
+            EffectRenderOp::MotionTile { .. } => 3,
+            EffectRenderOp::Kaleidoscope { .. } => 3,
+            EffectRenderOp::Bevel { .. } => 2,
+            EffectRenderOp::Scatter { .. } => 3,
+            EffectRenderOp::BrushStrokes { .. } => 5,
+            EffectRenderOp::ColorEmboss { .. } => 4,
+            EffectRenderOp::Emboss { .. } => 4,
+            EffectRenderOp::HueSaturation { .. } => 2,
+            EffectRenderOp::UnsharpMask { .. } => 4,
+            EffectRenderOp::Lut3D { .. } | EffectRenderOp::ColorProfileConverter { .. } => 2,
+            EffectRenderOp::GaussianBlur { .. } | EffectRenderOp::GaussianBlurControlled { .. } => {
+                4
+            }
             EffectRenderOp::Sharpen { .. } => 4,
             EffectRenderOp::ChromaticAberration { .. } => 4,
+            // Planner weight only: premultiply/dispersion, both Gaussian axes
+            // and the final unpremultiply/vignette write. No throughput claim.
+            EffectRenderOp::PrismBlur { .. } => 5,
             EffectRenderOp::TemporalFrameBlend { .. } => 2,
+            EffectRenderOp::TemporalFrameResample { .. } => 2,
+            EffectRenderOp::TemporalGrain { .. } => 3,
+            EffectRenderOp::MotionBlur { grade } => grade.estimated_cost(),
+            EffectRenderOp::MotionInterpolate { grade } => grade.estimated_cost(),
+            EffectRenderOp::MotionDeblur { grade } => grade.estimated_cost(),
+            EffectRenderOp::Deflicker { .. } => 2,
+            EffectRenderOp::SimpleWireRemoval { .. } => 6,
+            EffectRenderOp::SpatialGrain { .. } => 3,
+            EffectRenderOp::RemoveColorMatting { .. } => 1,
+            EffectRenderOp::PhotoFilter { .. } => 1,
+            EffectRenderOp::JpegDamage { .. } => 1,
+            EffectRenderOp::PaletteMap { .. } => 2,
+            EffectRenderOp::ChannelCombiner { .. } => 1,
+            EffectRenderOp::SmartBlur { .. } => 3,
+            EffectRenderOp::Deinterlace { .. } => 1,
+            EffectRenderOp::Watercolor { .. } => 2,
+            EffectRenderOp::Scanlines { .. } => 1,
+            EffectRenderOp::Abstraction { .. } => 3,
+            EffectRenderOp::Cartoon { .. } => 3,
+            EffectRenderOp::LightLeak { .. } => 1,
+            EffectRenderOp::Highlight { .. } => 4,
+            EffectRenderOp::ColorDifferenceKey { .. } => 1,
+            EffectRenderOp::CineonConverter { .. } => 1,
+            EffectRenderOp::ChromaticAdaptation { .. } => 2,
+            EffectRenderOp::StarBurst { .. } => 2,
+            EffectRenderOp::ColorSpaceTransform { .. } => 4,
+            EffectRenderOp::OcioColorSpaceTransform { route } => 4 * route.pass_count() as u32,
+            EffectRenderOp::AcesTransform { .. } => 5,
+            EffectRenderOp::LightSweep { .. } => 1,
+            EffectRenderOp::Beam { .. } => 2,
+            EffectRenderOp::Strobe { .. } => 1,
+            EffectRenderOp::RadialShadow { .. } => 4,
+            EffectRenderOp::FilmLook { .. } => 3,
+            EffectRenderOp::ZoomBlur { .. } => 3,
+            EffectRenderOp::PageTurn { .. } => 3,
+            EffectRenderOp::DifferenceMatte { .. } => 3,
+            EffectRenderOp::Blend { .. } => 1,
+            EffectRenderOp::CompoundArithmetic { .. } => 1,
+            EffectRenderOp::Calculations { .. } => 1,
+            EffectRenderOp::SetChannels { .. } => 1,
+            EffectRenderOp::AnaglyphStereo { .. } => 1,
+            EffectRenderOp::CompoundBlur { .. } => 5,
+            EffectRenderOp::Texturize { .. } => 3,
+            EffectRenderOp::PictureInPicture { .. } => 5,
+            EffectRenderOp::InnerOuterKey { .. } => 4,
+            EffectRenderOp::Shape { .. } => 1,
+            EffectRenderOp::SolidComposite { .. } => 1,
+            EffectRenderOp::BilateralBlur { .. } => 12,
+            EffectRenderOp::ChromaticAberrationRemoval { .. } => 3,
+            EffectRenderOp::Basic3D { .. } | EffectRenderOp::CameraView { .. } => 5,
+            EffectRenderOp::BlankingFill { .. } => 8,
             EffectRenderOp::Custom { .. } => 5,
         }
     }
@@ -1776,6 +3573,8 @@ enum EffectEvaluatorFactory {
         complete_image_processor: bool,
     },
     Prepared(EffectGraphPreparer),
+    /// Owned by the title source, before the pixel graph is built.
+    VectorGeometry,
     ImageInputs(Arc<image_input_preparation::ImageInputFactory>),
     Transition(transition_definition::TransitionFactory),
 }
@@ -2223,7 +4022,6 @@ impl EffectDefinition {
         &self.category_path
     }
 
-    #[cfg(test)]
     pub(crate) fn default_properties(&self) -> &PropertyBag {
         &self.default_properties
     }
@@ -2234,6 +4032,7 @@ impl EffectDefinition {
             Some(
                 EffectEvaluatorFactory::Frame { .. }
                     | EffectEvaluatorFactory::Prepared(_)
+                    | EffectEvaluatorFactory::VectorGeometry
                     | EffectEvaluatorFactory::ImageInputs(_)
             )
         )
@@ -2282,6 +4081,10 @@ impl EffectDefinition {
 
     pub(crate) const fn definition_registry_revision(&self) -> u64 {
         self.definition_registry_revision
+    }
+
+    pub(crate) const fn is_registered_builtin(&self) -> bool {
+        self.definition_registry_revision == BUILTIN_EFFECT_DEFINITION_REVISION
     }
 
     pub(crate) fn retained_bytes_estimate(&self) -> usize {
@@ -2434,6 +4237,14 @@ impl EffectDefinition {
             });
         }
         match factory {
+            EffectEvaluatorFactory::VectorGeometry => {
+                Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: self.key.clone(),
+                    effect_id: effect.id,
+                    reason: "Vector Motion requires title geometry before the first raster effect"
+                        .into(),
+                })
+            }
             EffectEvaluatorFactory::Transition(_) => {
                 Err(EffectGraphBuildError::EvaluationUnsupported {
                     effect_key: self.key.clone(),
@@ -2469,107 +4280,14 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 19] {
-    [
-        EffectType::BasicCorrection,
-        EffectType::WhiteBalance,
-        EffectType::Lut3D,
-        EffectType::ColorWheel,
-        EffectType::HdrGrading,
-        EffectType::AscCdl,
-        EffectType::Curves,
-        EffectType::GamutCompression,
-        EffectType::HighlightRecovery,
-        EffectType::Qualifier,
-        EffectType::HueSaturationLightness,
-        EffectType::Crop,
-        EffectType::GaussianBlur,
-        EffectType::Sharpen,
-        EffectType::Vignette,
-        EffectType::ChromaticAberration,
-        EffectType::Grain,
-        EffectType::ChromaKey,
-        EffectType::LumaKey,
-    ]
-}
-
-/// Global effect definition registry. Entries are retained until process exit;
-/// replacing a definition advances its registry revision. This registry does
-/// not implement the future Extension installation or unload lifecycle.
-fn effect_registry() -> &'static RwLock<HashMap<String, Arc<EffectDefinition>>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<String, Arc<EffectDefinition>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        let mut definitions = HashMap::new();
-        for effect_type in builtin_effect_types() {
-            let mut definition = builtin_effect_definition(effect_type);
-            definition.definition_registry_revision = 1;
-            definition
-                .validate()
-                .unwrap_or_else(|error| panic!("invalid built-in effect definition: {error}"));
-            definitions.insert(definition.key.clone(), Arc::new(definition));
-        }
-        RwLock::new(definitions)
-    })
-}
-
-fn effect_registry_revision_counter() -> &'static AtomicU64 {
-    static REVISION: AtomicU64 = AtomicU64::new(1);
-    &REVISION
-}
-
-/// Process-local revision of the effect definition registry.
-///
-/// Prepared-program cache identity includes this value so replacing any effect
-/// definition conservatively invalidates previously bound code and resources.
-pub fn effect_registry_revision() -> u64 {
-    effect_registry_revision_counter().load(Ordering::Acquire)
-}
-
-pub fn register_effect_definition(
-    definition: EffectDefinition,
-) -> Result<(), EffectDefinitionError> {
-    publish_effect_definition(definition, true).map(|_| ())
-}
-
-/// Discover an installed definition without replacing an existing owner of
-/// the same key or advancing its registry revision.
-pub fn register_effect_definition_if_absent(
-    definition: EffectDefinition,
-) -> Result<bool, EffectDefinitionError> {
-    publish_effect_definition(definition, false)
-}
-
-fn publish_effect_definition(
-    mut definition: EffectDefinition,
-    replace_existing: bool,
-) -> Result<bool, EffectDefinitionError> {
-    definition.validate()?;
-    let key = definition.key.clone();
-    let mut registry = effect_registry().write().unwrap_or_else(|e| e.into_inner());
-    if !replace_existing && registry.contains_key(&key) {
-        return Ok(false);
-    }
-    let previous_revision = effect_registry_revision_counter()
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
-            revision.checked_add(1)
-        })
-        .map_err(|_| EffectDefinitionError::RegistryRevisionExhausted)?;
-    definition.definition_registry_revision = previous_revision + 1;
-    if let Some(EffectEvaluatorFactory::Transition(factory)) = &mut definition.evaluator_factory {
-        factory.revision = NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel);
-    }
-    registry.insert(key, Arc::new(definition));
-    Ok(true)
-}
-
-pub fn effect_definition(effect_type: &EffectType) -> Option<Arc<EffectDefinition>> {
-    effect_definition_by_key(&effect_type.key())
-}
-
-/// Resolve the original definition without assigning a Clip EffectType family.
-pub fn effect_definition_by_key(key: &str) -> Option<Arc<EffectDefinition>> {
-    effect_registry().read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
-}
+mod registry;
+#[cfg(any(test, feature = "test-support"))]
+pub use registry::isolated_effect_registry;
+pub use registry::{
+    effect_definition, effect_definition_by_key, effect_registry_revision,
+    register_effect_definition, register_effect_definition_if_absent,
+};
+use registry::{with_definitions, BUILTIN_EFFECT_DEFINITION_REVISION};
 
 /// Instantiate one Effect author node from the current registered definition.
 ///
@@ -2605,22 +4323,25 @@ fn instantiate_effect_node_in_project(
         return Err(EffectInstantiationError::DefinitionNotAuthorable { effect_key });
     }
     let (properties, params) = definition.instantiate_author_state(project_geometry)?;
-    Ok(EffectNode {
+    let mut node = EffectNode {
         id: EffectId::new(),
         effect_type,
         properties,
         params,
         is_enabled: true,
-    })
+    };
+    authoring::initialize_instance(&mut node, project_geometry)?;
+    Ok(node)
 }
 
 pub fn effect_library_types() -> Vec<EffectType> {
-    let registry = effect_registry().read().unwrap_or_else(|e| e.into_inner());
-    let mut effects = registry
-        .values()
-        .filter(|definition| definition.supports_visual_evaluation())
-        .map(|definition| EffectType::from_key(definition.key()))
-        .collect::<Vec<_>>();
+    let mut effects = with_definitions(|registry| {
+        registry
+            .values()
+            .filter(|definition| definition.supports_visual_evaluation())
+            .map(|definition| EffectType::from_key(definition.key()))
+            .collect::<Vec<_>>()
+    });
     effects.sort_by(|a, b| a.display_name().cmp(b.display_name()));
     effects
 }
@@ -2635,23 +4356,24 @@ pub struct EffectCategoryNode {
 
 /// Build a hierarchical category tree from all registered effects.
 pub fn effect_category_tree() -> Vec<EffectCategoryNode> {
-    let registry = effect_registry().read().unwrap_or_else(|e| e.into_inner());
     let mut roots: Vec<EffectCategoryNode> = Vec::new();
 
-    for definition in registry.values() {
-        if !definition.supports_visual_evaluation() {
-            continue;
-        }
-        let effect_type = EffectType::from_key(definition.key());
-        let path = definition.category_path();
+    with_definitions(|registry| {
+        for definition in registry.values() {
+            if !definition.supports_visual_evaluation() {
+                continue;
+            }
+            let effect_type = EffectType::from_key(definition.key());
+            let path = definition.category_path();
 
-        if path.is_empty() {
-            // No category: add to a default "其他" root
-            insert_effect_into_tree(&mut roots, &["其他".to_string()], &effect_type);
-        } else {
-            insert_effect_into_tree(&mut roots, path, &effect_type);
+            if path.is_empty() {
+                // No category: add to a default "其他" root
+                insert_effect_into_tree(&mut roots, &["其他".to_string()], &effect_type);
+            } else {
+                insert_effect_into_tree(&mut roots, path, &effect_type);
+            }
         }
-    }
+    });
 
     // Sort each level alphabetically
     sort_category_tree(&mut roots);
@@ -2759,636 +4481,811 @@ impl EffectNodeExt for EffectNode {
 
 // PropertyHost impl for EffectNode moved to mondrian_core::effect_data
 
-fn default_properties_for(effect_type: EffectType) -> PropertyBag {
-    let mut properties = PropertyBag::default();
+pub(crate) fn default_properties_for(effect_type: EffectType) -> PropertyBag {
+    authoring::properties(&effect_type)
+}
 
-    match &effect_type {
-        EffectType::BasicCorrection => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "exposure",
-                "基础校正",
-                "曝光",
-                PropertyValue::Float(0.0),
-                Some(-4.0),
-                Some(4.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "contrast",
-                "基础校正",
-                "对比度",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(3.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "saturation",
-                "基础校正",
-                "饱和度",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(3.0),
-                Some(0.01),
-            );
-        }
-        EffectType::WhiteBalance => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "temperature",
-                "白平衡",
-                "色温",
-                PropertyValue::Float(0.0),
-                Some(-1.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "tint",
-                "白平衡",
-                "色调",
-                PropertyValue::Float(0.0),
-                Some(-1.0),
-                Some(1.0),
-                Some(0.01),
-            );
-        }
-        EffectType::Lut3D => {
-            define_builtin_enum_property(
-                &mut properties,
-                &effect_type,
-                "processing_space",
-                "LUT",
-                "处理色彩空间",
-                "unassigned",
-                lut_processing_space_options(),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "path",
-                "LUT",
-                "LUT 文件",
-                PropertyValue::Resource(ParameterResourceReference::Unbound),
-                None,
-                None,
-                None,
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "intensity",
-                "LUT",
-                "LUT 强度",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-        }
-        EffectType::ColorWheel => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "offset",
-                "Primaries",
-                "Offset",
-                PropertyValue::Vec3(glam::Vec3::ZERO),
-                Some(-2.0),
-                Some(2.0),
-                Some(0.001),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "lift",
-                "Primaries",
-                "Lift",
-                PropertyValue::Vec3(glam::Vec3::ONE),
-                Some(0.0),
-                Some(2.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "gamma",
-                "Primaries",
-                "Gamma",
-                PropertyValue::Vec3(glam::Vec3::ONE),
-                Some(0.01),
-                Some(4.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "gain",
-                "Primaries",
-                "Gain",
-                PropertyValue::Vec3(glam::Vec3::ONE),
-                Some(0.0),
-                Some(4.0),
-                Some(0.01),
-            );
-        }
-        EffectType::HdrGrading => {
-            for (parameter, label, value, minimum, maximum, step) in [
-                ("global_exposure", "曝光", 0.0, -8.0, 8.0, 0.01),
-                ("global_saturation", "饱和度", 1.0, 0.0, 4.0, 0.01),
-            ] {
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "HDR · Global",
-                    label,
-                    PropertyValue::Float(value),
-                    Some(minimum),
-                    Some(maximum),
-                    Some(step),
-                );
-            }
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "global_balance",
-                "HDR · Global",
-                "色彩平衡",
-                PropertyValue::Vec3(glam::Vec3::ZERO),
-                Some(-1.0),
-                Some(1.0),
-                Some(0.001),
-            );
-            for zone in crate::HdrGradingZone::ALL {
-                let prefix = zone.parameter_prefix();
-                let group = format!("HDR · {}", hdr_zone_display_name(zone));
-                for (suffix, label, value, minimum, maximum, step) in [
-                    (
-                        "center",
-                        "中心",
-                        zone.default_center_stops(),
-                        -16.0,
-                        16.0,
-                        0.1,
-                    ),
-                    ("width", "范围", zone.default_width_stops(), 0.25, 12.0, 0.1),
-                    ("exposure", "曝光", 0.0, -8.0, 8.0, 0.01),
-                    ("saturation", "饱和度", 1.0, 0.0, 4.0, 0.01),
-                ] {
-                    define_builtin_property(
-                        &mut properties,
-                        &effect_type,
-                        &format!("{prefix}_{suffix}"),
-                        &group,
-                        label,
-                        PropertyValue::Float(value),
-                        Some(minimum),
-                        Some(maximum),
-                        Some(step),
-                    );
-                }
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    &format!("{prefix}_balance"),
-                    &group,
-                    "色彩平衡",
-                    PropertyValue::Vec3(glam::Vec3::ZERO),
-                    Some(-1.0),
-                    Some(1.0),
-                    Some(0.001),
-                );
-            }
-        }
-        EffectType::AscCdl => {
-            for (parameter, label, default, min, max) in [
-                ("slope", "Slope", glam::Vec3::ONE, 0.0, 4.0),
-                ("offset", "Offset", glam::Vec3::ZERO, -2.0, 2.0),
-                ("power", "Power", glam::Vec3::ONE, 0.01, 4.0),
-            ] {
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "ASC CDL",
-                    label,
-                    PropertyValue::Vec3(default),
-                    Some(min),
-                    Some(max),
-                    Some(0.001),
-                );
-            }
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "saturation",
-                "ASC CDL",
-                "Saturation",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(4.0),
-                Some(0.01),
-            );
-        }
-        EffectType::Curves => {
-            define_builtin_enum_property(
-                &mut properties,
-                &effect_type,
-                "mode",
-                "曲线",
-                "Master 模式",
-                "rgb",
-                vec![
-                    ParameterEnumOption::new("rgb", "RGB", "mondrian.effect.curves.mode.rgb"),
-                    ParameterEnumOption::new("yrgb", "YRGB", "mondrian.effect.curves.mode.yrgb"),
-                ],
-            );
-            for (parameter, label, neutral_delta) in [
-                ("master", "Master", false),
-                ("red", "Red", false),
-                ("green", "Green", false),
-                ("blue", "Blue", false),
-                ("hue_vs_hue", "Hue vs Hue", true),
-                ("hue_vs_saturation", "Hue vs Saturation", true),
-                ("hue_vs_luma", "Hue vs Luma", true),
-                ("luma_vs_saturation", "Luma vs Saturation", true),
-                ("saturation_vs_saturation", "Saturation vs Saturation", true),
-                ("saturation_vs_luma", "Saturation vs Luma", true),
-            ] {
-                define_builtin_curve_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "曲线",
-                    label,
-                    if neutral_delta {
-                        NormalizedCurve::flat(0.5).expect("valid neutral curve")
-                    } else {
-                        NormalizedCurve::identity()
-                    },
-                );
-            }
-        }
-        EffectType::GamutCompression => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "amount",
-                "色域压缩",
-                "强度",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-        }
-        EffectType::HighlightRecovery => {
-            for (parameter, label, default, minimum, maximum, step) in [
-                ("threshold", "起始阈值", 1.0, 0.0, 16.0, 0.01),
-                ("rolloff", "过渡宽度", 1.0, 0.01, 16.0, 0.01),
-                ("strength", "恢复强度", 1.0, 0.0, 1.0, 0.01),
-            ] {
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "高光恢复",
-                    label,
-                    PropertyValue::Float(default),
-                    Some(minimum),
-                    Some(maximum),
-                    Some(step),
-                );
-            }
-        }
-        EffectType::Qualifier => {
-            define_builtin_enum_property(
-                &mut properties,
-                &effect_type,
-                "mode",
-                "Qualifier",
-                "选择模式",
-                "hsl",
-                vec![
-                    ParameterEnumOption::new("hsl", "HSL", "mondrian.effect.qualifier.mode.hsl"),
+fn define_particle_properties(properties: &mut PropertyBag, kind: &EffectType) {
+    use crate::particle_system::{
+        PARTICLE_BLEND_OPTIONS, PARTICLE_GROUP, PARTICLE_SCALARS, PARTICLE_SHAPE_OPTIONS,
+    };
+    define_builtin_property(
+        properties,
+        kind,
+        "emitter_position",
+        PARTICLE_GROUP,
+        "发射器位置",
+        PropertyValue::Vec2(glam::Vec2::splat(0.5)),
+        None,
+        None,
+        None,
+    );
+    for (key, label, options) in [
+        ("emitter_shape", "发射形状", PARTICLE_SHAPE_OPTIONS),
+        ("blend", "混合方式", PARTICLE_BLEND_OPTIONS),
+    ] {
+        define_builtin_enum_property(
+            properties,
+            kind,
+            key,
+            PARTICLE_GROUP,
+            label,
+            options[0].0,
+            options
+                .iter()
+                .map(|&(option, label)| {
                     ParameterEnumOption::new(
-                        "three_dimensional",
-                        "3D",
-                        "mondrian.effect.qualifier.mode.three_dimensional",
-                    ),
-                ],
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "samples",
-                "Qualifier · 3D",
-                "采样颜色",
-                PropertyValue::QualifierSamples(
-                    mondrian_core::automation::QualifierSampleSet::green_screen(),
-                ),
-                None,
-                None,
-                None,
-            );
-            for (parameter, label, default, minimum, maximum, step) in [
-                ("hue_center", "色相中心", 120.0, 0.0, 360.0, 1.0),
-                ("hue_width", "色相宽度", 80.0, 0.0, 360.0, 1.0),
-                ("hue_softness", "色相柔化", 20.0, 0.0, 180.0, 1.0),
-                ("saturation_low", "饱和度低", 0.2, 0.0, 1.0, 0.01),
-                ("saturation_high", "饱和度高", 1.0, 0.0, 1.0, 0.01),
-                ("saturation_softness", "饱和度柔化", 0.1, 0.0, 1.0, 0.01),
-                ("luminance_low", "亮度低", 0.0, 0.0, 1.0, 0.01),
-                ("luminance_high", "亮度高", 1.0, 0.0, 1.0, 0.01),
-                ("luminance_softness", "亮度柔化", 0.1, 0.0, 1.0, 0.01),
-                ("three_d_tolerance", "3D 容差", 0.12, 0.0, 2.0, 0.01),
-                ("three_d_softness", "3D 柔化", 0.08, 0.0, 2.0, 0.01),
-                (
-                    "blur_radius",
-                    "Matte 羽化",
-                    0.0,
-                    0.0,
-                    crate::MAX_QUALIFIER_BLUR_RADIUS as f64,
-                    0.1,
-                ),
-                ("clean_black", "Clean Black", 0.0, 0.0, 0.49, 0.01),
-                ("clean_white", "Clean White", 0.0, 0.0, 0.49, 0.01),
-            ] {
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "Qualifier",
-                    label,
-                    PropertyValue::Float(default as f32),
-                    Some(minimum),
-                    Some(maximum),
-                    Some(step),
-                );
-            }
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "denoise_radius",
-                "Qualifier · Matte",
-                "Denoise 半径",
-                PropertyValue::Int(0),
-                Some(0.0),
-                Some(crate::MAX_QUALIFIER_DENOISE_RADIUS as f64),
-                Some(1.0),
-            );
-            for (parameter, label) in [("invert", "反转 Matte"), ("matte_preview", "Matte 预览")]
-            {
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "Qualifier · Matte",
-                    label,
-                    PropertyValue::Bool(false),
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-        EffectType::HueSaturationLightness => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "hue",
-                "HSL",
-                "色相",
-                PropertyValue::Float(0.0),
-                Some(-180.0),
-                Some(180.0),
-                Some(1.0),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "saturation",
-                "HSL",
-                "饱和度",
-                PropertyValue::Float(1.0),
-                Some(0.0),
-                Some(2.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "lightness",
-                "HSL",
-                "明度",
-                PropertyValue::Float(0.0),
-                Some(-1.0),
-                Some(1.0),
-                Some(0.01),
-            );
-        }
-        EffectType::Crop => {
-            for (parameter, label) in [
-                ("left", "左侧"),
-                ("top", "顶部"),
-                ("right", "右侧"),
-                ("bottom", "底部"),
-            ] {
-                define_builtin_property(
-                    &mut properties,
-                    &effect_type,
-                    parameter,
-                    "裁切",
-                    label,
-                    PropertyValue::Float(0.0),
-                    Some(0.0),
-                    Some(100.0),
-                    Some(0.1),
-                );
-            }
-        }
-        EffectType::GaussianBlur => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "radius",
-                "模糊",
-                "模糊半径",
-                PropertyValue::Float(12.0),
-                Some(0.0),
-                Some(GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS as f64),
-                Some(0.1),
-            );
-        }
-        EffectType::Sharpen => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "amount",
-                "锐化",
-                "锐化强度",
-                PropertyValue::Float(0.0),
-                Some(0.0),
-                Some(4.0),
-                Some(0.01),
-            );
-        }
-        EffectType::Vignette => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "intensity",
-                "暗角",
-                "暗角强度",
-                PropertyValue::Float(0.35),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "feather",
-                "暗角",
-                "暗角羽化",
-                PropertyValue::Float(0.6),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-        }
-        EffectType::ChromaticAberration => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "amount",
-                "色差",
-                "色差强度",
-                PropertyValue::Float(0.0),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-        }
-        EffectType::Grain => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "amount",
-                "颗粒",
-                "颗粒强度",
-                PropertyValue::Float(0.0),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "size",
-                "颗粒",
-                "颗粒尺寸",
-                PropertyValue::Float(1.0),
-                Some(0.1),
-                Some(4.0),
-                Some(0.01),
-            );
-        }
-        EffectType::ChromaKey => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "key_color",
-                "抠像",
-                "抠像颜色",
-                PropertyValue::Color(Color::from_hex(0x00FF00)),
-                None,
-                None,
-                None,
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "similarity",
-                "抠像",
-                "相似度",
-                PropertyValue::Float(0.2),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "blend",
-                "抠像",
-                "边缘混合",
-                PropertyValue::Float(0.1),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "invert",
-                "抠像",
-                "保留键色",
-                PropertyValue::Bool(false),
-                None,
-                None,
-                None,
-            );
-        }
-        EffectType::LumaKey => {
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "threshold",
-                "亮度键",
-                "阈值",
-                PropertyValue::Float(0.5),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "softness",
-                "亮度键",
-                "柔化",
-                PropertyValue::Float(0.1),
-                Some(0.0),
-                Some(1.0),
-                Some(0.01),
-            );
-            define_builtin_property(
-                &mut properties,
-                &effect_type,
-                "invert",
-                "亮度键",
-                "保留暗部",
-                PropertyValue::Bool(false),
-                None,
-                None,
-                None,
-            );
-        }
-        EffectType::External(_) => {}
+                        option,
+                        label,
+                        format!("mondrian.effect.particle_system.{key}.{option}"),
+                    )
+                })
+                .collect(),
+        );
     }
+    define_builtin_property(
+        properties,
+        kind,
+        "emitter_mask",
+        PARTICLE_GROUP,
+        "发射蒙版",
+        PropertyValue::MaskReference(None),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        properties,
+        kind,
+        "texture_layer",
+        PARTICLE_GROUP,
+        "贴图图层",
+        PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+        None,
+        None,
+        None,
+    );
+    let defaults = crate::particle_system::ParticleEmitter::default();
+    for scalar in PARTICLE_SCALARS {
+        define_builtin_property(
+            properties,
+            kind,
+            scalar.key,
+            PARTICLE_GROUP,
+            scalar.label,
+            PropertyValue::Float((scalar.read)(&defaults) * scalar.scale),
+            Some(f64::from(scalar.bounds[0])),
+            Some(f64::from(scalar.bounds[1])),
+            Some(scalar.step),
+        );
+    }
+    define_builtin_property(
+        properties,
+        kind,
+        "color",
+        PARTICLE_GROUP,
+        "粒子颜色",
+        PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        properties,
+        kind,
+        "seed",
+        PARTICLE_GROUP,
+        "随机种子",
+        PropertyValue::Int(0),
+        Some(0.0),
+        Some(9999.0),
+        Some(1.0),
+    );
+}
 
-    properties
+fn define_blanking_fill_properties(properties: &mut PropertyBag, kind: &EffectType) {
+    const SOURCE: &str = "遮幅填充源";
+    const EXTENT: &str = "填充范围";
+    const LOOK: &str = "填充外观";
+    const SHADOW: &str = "下拉阴影";
+    const STRETCH: &str = "边缘拉伸";
+    let defaults = crate::BlankingFillParameters::default();
+    let edge = crate::BLANKING_FILL_MAX_EDGE;
+    for (key, label, value, range) in [
+        (
+            "source_zoom",
+            "缩放",
+            PropertyValue::Float(defaults.source_zoom),
+            Some(crate::BLANKING_FILL_SOURCE_ZOOM_RANGE),
+        ),
+        (
+            "split_lr",
+            "左右拆分",
+            PropertyValue::Bool(defaults.crop_split[0]),
+            None,
+        ),
+        (
+            "crop_left",
+            "裁切左侧",
+            PropertyValue::Float(defaults.crop[0]),
+            Some([0.0, edge]),
+        ),
+        (
+            "crop_right",
+            "裁切右侧",
+            PropertyValue::Float(defaults.crop[2]),
+            Some([0.0, edge]),
+        ),
+        (
+            "split_tb",
+            "上下拆分",
+            PropertyValue::Bool(defaults.crop_split[1]),
+            None,
+        ),
+        (
+            "crop_top",
+            "裁切顶部",
+            PropertyValue::Float(defaults.crop[1]),
+            Some([0.0, edge]),
+        ),
+        (
+            "crop_bottom",
+            "裁切底部",
+            PropertyValue::Float(defaults.crop[3]),
+            Some([0.0, edge]),
+        ),
+        ("center", "居中", PropertyValue::Bool(defaults.center), None),
+    ] {
+        define_builtin_property(
+            properties,
+            kind,
+            key,
+            SOURCE,
+            label,
+            value,
+            range.map(|[min, _]| f64::from(min)),
+            range.map(|[_, max]| f64::from(max)),
+            range.map(|_| 0.01),
+        );
+    }
+    define_builtin_enum_property(
+        properties,
+        kind,
+        "zoom_mode",
+        EXTENT,
+        "缩放模式",
+        defaults.mode.key(),
+        crate::BlankingFillMode::ALL
+            .into_iter()
+            .zip(["拉伸至画面", "缩放至画面", "手动", "拉伸前景边缘", "镜像"])
+            .map(|(mode, label)| {
+                let key = mode.key();
+                ParameterEnumOption::new(
+                    key,
+                    label,
+                    format!("mondrian.effect.blanking_fill.zoom_mode.{key}"),
+                )
+            })
+            .collect(),
+    );
+    let [fr, fg, fb, fa] = defaults.fade_color;
+    let [sr, sg, sb, sa] = defaults.shadow_color;
+    for (key, group, label, value, range) in [
+        (
+            "expand",
+            EXTENT,
+            "扩展",
+            PropertyValue::Float(defaults.expand),
+            Some(crate::BLANKING_FILL_MANUAL_RANGE),
+        ),
+        (
+            "aspect",
+            EXTENT,
+            "宽高比",
+            PropertyValue::Float(defaults.aspect),
+            Some(crate::BLANKING_FILL_MANUAL_RANGE),
+        ),
+        (
+            "blend_edges",
+            LOOK,
+            "混合边缘",
+            PropertyValue::Float(defaults.blend_edges),
+            Some([0.0, 1.0]),
+        ),
+        (
+            "background_blur",
+            LOOK,
+            "模糊背景",
+            PropertyValue::Float(defaults.background_blur),
+            Some([0.0, 1.0]),
+        ),
+        (
+            "fade",
+            LOOK,
+            "渐变量",
+            PropertyValue::Float(defaults.fade),
+            Some([0.0, 1.0]),
+        ),
+        (
+            "fade_color",
+            LOOK,
+            "渐变色彩",
+            PropertyValue::Color(Color { r: fr, g: fg, b: fb, a: fa }),
+            None,
+        ),
+        (
+            "shadow_strength",
+            SHADOW,
+            "阴影强度",
+            PropertyValue::Float(defaults.shadow_strength),
+            Some([0.0, 1.0]),
+        ),
+        (
+            "shadow_angle",
+            SHADOW,
+            "投影角度",
+            PropertyValue::Float(defaults.shadow_angle),
+            Some([-180.0, 180.0]),
+        ),
+        (
+            "shadow_distance",
+            SHADOW,
+            "投影距离",
+            PropertyValue::Float(defaults.shadow_distance),
+            Some([0.0, 1.0]),
+        ),
+        (
+            "shadow_blur",
+            SHADOW,
+            "阴影模糊",
+            PropertyValue::Float(defaults.shadow_blur),
+            Some([0.0, 1.0]),
+        ),
+        (
+            "shadow_color",
+            SHADOW,
+            "阴影色彩",
+            PropertyValue::Color(Color { r: sr, g: sg, b: sb, a: sa }),
+            None,
+        ),
+        (
+            "stretch_split_lr",
+            STRETCH,
+            "左右拆分",
+            PropertyValue::Bool(defaults.stretch_split[0]),
+            None,
+        ),
+        (
+            "stretch_left",
+            STRETCH,
+            "左侧边缘",
+            PropertyValue::Float(defaults.stretch[0]),
+            Some([-edge, 0.0]),
+        ),
+        (
+            "stretch_right",
+            STRETCH,
+            "右侧边缘",
+            PropertyValue::Float(defaults.stretch[2]),
+            Some([-edge, 0.0]),
+        ),
+        (
+            "stretch_split_tb",
+            STRETCH,
+            "上下拆分",
+            PropertyValue::Bool(defaults.stretch_split[1]),
+            None,
+        ),
+        (
+            "stretch_top",
+            STRETCH,
+            "顶部边缘",
+            PropertyValue::Float(defaults.stretch[1]),
+            Some([-edge, 0.0]),
+        ),
+        (
+            "stretch_bottom",
+            STRETCH,
+            "底部边缘",
+            PropertyValue::Float(defaults.stretch[3]),
+            Some([-edge, 0.0]),
+        ),
+    ] {
+        define_builtin_property(
+            properties,
+            kind,
+            key,
+            group,
+            label,
+            value,
+            range.map(|[min, _]| f64::from(min)),
+            range.map(|[_, max]| f64::from(max)),
+            range.map(|_| if key == "shadow_angle" { 0.1 } else { 0.01 }),
+        );
+    }
+}
+
+fn define_glass_properties(properties: &mut PropertyBag, effect_type: &EffectType) {
+    let surface = "玻璃表面";
+    let light = "玻璃灯光";
+    let shading = "玻璃着色";
+    let color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+    let enum_options = |parameter, options: &[(&str, &str)]| {
+        options
+            .iter()
+            .map(|(key, label)| {
+                ParameterEnumOption::new(
+                    *key,
+                    *label,
+                    format!("mondrian.effect.glass.{parameter}.{key}"),
+                )
+            })
+            .collect()
+    };
+    define_builtin_property(
+        properties,
+        effect_type,
+        "bump_map",
+        surface,
+        "凹凸图层",
+        PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+        None,
+        None,
+        None,
+    );
+    define_builtin_enum_property(
+        properties,
+        effect_type,
+        "channel",
+        surface,
+        "高度通道",
+        "lightness",
+        enum_options(
+            "channel",
+            &crate::GlassChannel::OPTIONS.map(|(key, label, _)| (key, label)),
+        ),
+    );
+    for (key, label, default, min, max) in [
+        ("softness", "柔化", 20.0, 0.0, 500.0),
+        ("height", "高度", 25.0, -100.0, 100.0),
+        ("displacement", "折射位移", 100.0, -500.0, 500.0),
+    ] {
+        define_builtin_property(
+            properties,
+            effect_type,
+            key,
+            surface,
+            label,
+            PropertyValue::Float(default),
+            Some(min),
+            Some(max),
+            Some(0.1),
+        );
+    }
+    define_builtin_enum_property(
+        properties,
+        effect_type,
+        "lighting",
+        light,
+        "光源",
+        "effect",
+        enum_options(
+            "lighting",
+            &[("effect", "效果灯"), ("composition", "合成灯")],
+        ),
+    );
+    define_builtin_property(
+        properties,
+        effect_type,
+        "light_intensity",
+        light,
+        "灯光强度",
+        PropertyValue::Float(100.0),
+        Some(0.0),
+        Some(1000.0),
+        Some(0.1),
+    );
+    define_builtin_property(
+        properties,
+        effect_type,
+        "light_color",
+        light,
+        "灯光颜色",
+        PropertyValue::Color(color),
+        None,
+        None,
+        None,
+    );
+    define_builtin_enum_property(
+        properties,
+        effect_type,
+        "light_type",
+        light,
+        "灯光类型",
+        "distant",
+        enum_options("light_type", &[("distant", "平行光"), ("point", "点光")]),
+    );
+    define_builtin_property(
+        properties,
+        effect_type,
+        "light_height",
+        light,
+        "灯光高度",
+        PropertyValue::Float(65.0),
+        Some(-100.0),
+        Some(100.0),
+        Some(0.1),
+    );
+    define_builtin_property(
+        properties,
+        effect_type,
+        "light_position",
+        light,
+        "灯光位置",
+        PropertyValue::Vec2(glam::Vec2::splat(0.5)),
+        None,
+        None,
+        None,
+    );
+    define_builtin_property(
+        properties,
+        effect_type,
+        "light_direction",
+        light,
+        "灯光方向",
+        PropertyValue::Float(-45.0),
+        None,
+        None,
+        None,
+    );
+    for (key, label, default, min, max, step) in [
+        ("ambient", "环境光", 50.0, 0.0, 200.0, 0.1),
+        ("diffuse", "漫反射", 50.0, 0.0, 100.0, 0.1),
+        ("specular", "镜面高光", 50.0, 0.0, 100.0, 0.1),
+        (
+            "roughness",
+            "粗糙度",
+            crate::glass::GLASS_ROUGHNESS_DEFAULT,
+            f64::from(crate::glass::GLASS_ROUGHNESS_MIN),
+            0.5,
+            0.0001,
+        ),
+        ("metal", "金属度", 100.0, 0.0, 100.0, 0.1),
+    ] {
+        define_builtin_property(
+            properties,
+            effect_type,
+            key,
+            shading,
+            label,
+            PropertyValue::Float(default),
+            Some(min),
+            Some(max),
+            Some(step),
+        );
+    }
+}
+
+fn define_video_collage_properties(properties: &mut PropertyBag, effect_type: &EffectType) {
+    use crate::{video_collage_source_key, VideoCollagePlayback, COLLAGE_MAX_AXIS};
+    let group = "拼贴布局";
+    for (key, label, default) in [("columns", "网格列数", 3), ("rows", "网格行数", 2)] {
+        define_builtin_property(
+            properties,
+            effect_type,
+            key,
+            group,
+            label,
+            PropertyValue::Int(default),
+            Some(1.0),
+            Some(f64::from(COLLAGE_MAX_AXIS)),
+            Some(1.0),
+        );
+    }
+    for (key, label, default, maximum) in [
+        ("spacing", "间距", 8.0, 100.0),
+        ("roundness", "圆角", 0.0, 100.0),
+        ("border_width", "边框宽度", 0.0, 20.0),
+    ] {
+        define_builtin_property(
+            properties,
+            effect_type,
+            key,
+            group,
+            label,
+            PropertyValue::Float(default),
+            Some(0.0),
+            Some(maximum),
+            Some(0.1),
+        );
+    }
+    define_builtin_property(
+        properties,
+        effect_type,
+        "border_color",
+        group,
+        "边框颜色",
+        PropertyValue::Color(Color::BLACK),
+        None,
+        None,
+        None,
+    );
+    define_builtin_enum_property(
+        properties,
+        effect_type,
+        "playback",
+        "播放",
+        "播放模式",
+        "sequential",
+        VideoCollagePlayback::OPTIONS
+            .into_iter()
+            .map(|(key, label, _)| {
+                ParameterEnumOption::new(
+                    key,
+                    label,
+                    format!("mondrian.effect.video_collage.playback.{key}"),
+                )
+            })
+            .collect(),
+    );
+    define_builtin_property(
+        properties,
+        effect_type,
+        "tile_delay",
+        "播放",
+        "逐格延迟（秒）",
+        PropertyValue::Float(0.0),
+        Some(0.0),
+        Some(2.0),
+        Some(0.001),
+    );
+    for row in 0..COLLAGE_MAX_AXIS {
+        for column in 0..COLLAGE_MAX_AXIS {
+            define_builtin_property(
+                properties,
+                effect_type,
+                &video_collage_source_key(column, row),
+                "拼贴来源",
+                &format!("第 {} 行第 {} 列", row + 1, column + 1),
+                PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+                None,
+                None,
+                None,
+            );
+        }
+    }
+}
+
+/// Bind same-frame picture ports in declaration order. Sharing is local to the
+/// consumer and compares the sampling, role and reference (including retime). Missing
+/// ports retain their positions so the kernel can apply each role's default.
+pub(crate) fn visual_source_ports<const N: usize>(
+    graph: &mut EffectGraphBuilderState,
+    effect: &EffectNode,
+    op: &crate::MultiSourceEffect,
+    ids: [&ParameterId; N],
+) -> Result<[Option<crate::EffectGraphNodeId>; N], EffectGraphBuildError> {
+    let specs = op.ports();
+    if specs.len() != N {
+        return Err(EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason: format!("expected {} picture ports, got {N}", specs.len()),
+        });
+    }
+    let references = ids.map(|id| effect.evaluate_visual_source_parameter(id));
+    let mut ports = [None; N];
+    let format = crate::EffectValueFormat::new(
+        crate::EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        mondrian_core::ColorFrameAlpha::StraightCoverage,
+    );
+    for (index, (id, spec)) in ids.into_iter().zip(specs).enumerate() {
+        let reference =
+            references[index].ok_or_else(|| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: format!("visual source parameter `{id}` is absent or invalid"),
+            })?;
+        if reference == mondrian_core::VisualSourceReference::Unbound {
+            continue;
+        }
+        ports[index] =
+            match references[..index].iter().zip(op.ports()).position(|(other, prior)| {
+                prior.role() == spec.role()
+                    && prior.sampling() == spec.sampling()
+                    && *other == Some(reference)
+            }) {
+                Some(previous) => ports[previous],
+                None => Some(graph.append_visual_source_input(
+                    effect,
+                    id,
+                    format,
+                    EffectColorDomainContract::SCENE_LINEAR,
+                )?),
+            };
+    }
+    Ok(ports)
+}
+
+fn video_collage_graph_builder() -> EffectGraphBuilder {
+    let kind = EffectType::VideoCollage;
+    let [spacing, roundness, border_width, border_color] =
+        ["spacing", "roundness", "border_width", "border_color"]
+            .map(|key| builtin_parameter_id(&kind, key));
+    Arc::new(move |effect, context, graph| {
+        let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
+        };
+        let Some(PropertyValue::Color(border)) =
+            effect.evaluate_parameter(&border_color, context.time)
+        else {
+            return Err(invalid("invalid Video Collage border color".into()));
+        };
+        let authoring = crate::video_collage::video_collage_sources(effect)
+            .map_err(|error| invalid(error.to_string()))?;
+        let number = |id, default| effect.evaluate_f32_parameter(id, context.time, default);
+        let grade = crate::VideoCollageGrade::new(
+            authoring.columns,
+            authoring.rows,
+            number(&spacing, 8.0),
+            number(&roundness, 0.0),
+            number(&border_width, 0.0),
+            [border.r, border.g, border.b, border.a],
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let format = crate::EffectValueFormat::new(
+            crate::EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            mondrian_core::ColorFrameAlpha::StraightCoverage,
+        );
+        let mut producers = HashMap::new();
+        let mut history = HashMap::new();
+        let sources = authoring
+            .tiles
+            .iter()
+            .map(|tile| {
+                if tile.reference == mondrian_core::VisualSourceReference::Unbound {
+                    if tile.offset == TimelineTime::ZERO {
+                        return Ok(None);
+                    }
+                    if let Some(&producer) = history.get(&tile.offset) {
+                        return Ok(Some(producer));
+                    }
+                    let producer = graph.append_effect_input_history(format, tile.offset)?;
+                    history.insert(tile.offset, producer);
+                    return Ok(Some(producer));
+                }
+                let reference =
+                    tile.effective_reference().map_err(|error| invalid(error.to_string()))?;
+                if let Some(&producer) = producers.get(&reference) {
+                    return Ok(Some(producer));
+                }
+                let producer = graph.append_visual_source_input_at(
+                    effect,
+                    &tile.parameter,
+                    format,
+                    EffectColorDomainContract::SCENE_LINEAR,
+                    tile.offset,
+                )?;
+                producers.insert(reference, producer);
+                Ok(Some(producer))
+            })
+            .collect::<Result<Vec<_>, EffectGraphBuildError>>()?;
+        graph.append_video_collage(grade, sources);
+        Ok(())
+    })
+}
+
+fn glass_graph_builder(effect_type: &EffectType) -> EffectGraphBuilder {
+    let [bump_map, channel, softness, height, displacement, lighting, light_intensity, light_color, light_type, light_height, light_position, light_direction, ambient, diffuse, specular, roughness, metal] =
+        [
+            "bump_map",
+            "channel",
+            "softness",
+            "height",
+            "displacement",
+            "lighting",
+            "light_intensity",
+            "light_color",
+            "light_type",
+            "light_height",
+            "light_position",
+            "light_direction",
+            "ambient",
+            "diffuse",
+            "specular",
+            "roughness",
+            "metal",
+        ]
+        .map(|key| builtin_parameter_id(effect_type, key));
+    Arc::new(move |effect, context, graph| {
+        let invalid = |reason| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
+        };
+        let number = |id, fallback| effect.evaluate_f32_parameter(id, context.time, fallback);
+        let menu = |id| effect.evaluate_enum_parameter(id, context.time);
+        let channel = menu(&channel)
+            .as_deref()
+            .and_then(crate::GlassChannel::from_key)
+            .ok_or_else(|| invalid("invalid Glass height channel".into()))?;
+        let composition_lights = match menu(&lighting).as_deref() {
+            Some("effect") => false,
+            Some("composition") => true,
+            _ => return Err(invalid("invalid Glass lighting mode".into())),
+        };
+        let light_z = number(&light_height, 65.0);
+        let effect_light = match menu(&light_type).as_deref() {
+            Some("distant") => crate::GlassEffectLight::Distant {
+                direction_degrees: number(&light_direction, -45.0),
+                height: light_z,
+            },
+            Some("point") => {
+                let Some(PropertyValue::Vec2(position)) =
+                    effect.evaluate_parameter(&light_position, context.time)
+                else {
+                    return Err(invalid("invalid Glass light position".into()));
+                };
+                crate::GlassEffectLight::Point { position: position.to_array(), height: light_z }
+            }
+            _ => return Err(invalid("invalid Glass effect light".into())),
+        };
+        let Some(PropertyValue::Color(color)) =
+            effect.evaluate_parameter(&light_color, context.time)
+        else {
+            return Err(invalid("invalid Glass light color".into()));
+        };
+        let grade = crate::GlassGrade::new(
+            channel,
+            number(&softness, 20.0),
+            number(&height, 25.0),
+            number(&displacement, 100.0),
+            number(&light_intensity, 100.0),
+            [color.r, color.g, color.b],
+            effect_light,
+            crate::GlassMaterial {
+                ambient: number(&ambient, 50.0),
+                diffuse: number(&diffuse, 50.0),
+                specular: number(&specular, 50.0),
+                roughness: number(&roughness, crate::glass::GLASS_ROUGHNESS_DEFAULT),
+                metal: number(&metal, 100.0),
+            },
+            composition_lights,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let op = EffectRenderOp::Glass { grade, lighting: None, projection: None };
+        match effect.evaluate_visual_source_parameter(&bump_map) {
+            Some(mondrian_core::VisualSourceReference::Unbound) => {
+                graph.append_unary(op);
+            }
+            Some(_) => {
+                let auxiliary = graph.append_visual_source_input(
+                    effect,
+                    &bump_map,
+                    crate::EffectValueFormat::new(
+                        crate::EffectWorkingPrecision::Float32,
+                        EffectColorDomain::SceneLinearRgb,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    ),
+                    EffectColorDomainContract::SCENE_LINEAR,
+                )?;
+                let output = graph.add_auxiliary_effect(
+                    graph.current_output(),
+                    auxiliary,
+                    op,
+                    crate::AuxiliaryRole::Map,
+                    crate::AuxiliarySampling::PRIMARY_GRID_LINEAR_CLAMP,
+                );
+                graph.set_current_output(output);
+            }
+            None => return Err(invalid("invalid Glass bump map".into())),
+        }
+        Ok(())
+    })
 }
 
 fn define_builtin_property(
@@ -3412,9 +5309,18 @@ fn define_builtin_property(
                 effect_type.key()
             )
         });
+        // Camera Z has no fixed scene scale. Give the inspector a useful
+        // starting span without capping direct entry in physical units.
+        let soft_range = if *effect_type == EffectType::DepthBlur
+            && matches!(parameter, "source_z_focus" | "source_z_width")
+        {
+            ParameterNumericRange::new(0., 100.).expect("valid depth range")
+        } else {
+            hard_range
+        };
         let numeric = ParameterNumericContract::new(
             hard_range,
-            hard_range,
+            soft_range,
             step,
             ParameterInvalidValuePolicy::Reject,
         )
@@ -3426,16 +5332,111 @@ fn define_builtin_property(
         });
         descriptor = descriptor
             .with_numeric_contract(builtin_parameter_unit(effect_type, parameter), numeric);
+    } else {
+        descriptor = descriptor.with_unit(builtin_parameter_unit(effect_type, parameter));
     }
-    if matches!(effect_type, EffectType::Lut3D) && parameter == "path" {
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::Lut3D, "path") | (EffectType::IntegratedColor, "input_lut")
+    ) {
         descriptor = descriptor
+            .with_animatable(false)
             .with_cache_impact(ParameterCacheImpact::Resource)
             .with_resource_contract(mondrian_core::ParameterResourceContract::external_file(
                 vec!["cube".to_owned()],
             ));
     }
-    if matches!(effect_type, EffectType::Qualifier) && parameter == "matte_preview" {
+    if *effect_type == EffectType::OcioColorSpaceTransform {
+        descriptor = descriptor
+            .with_animatable(false)
+            .with_cache_impact(ParameterCacheImpact::Resource);
+    }
+    if *effect_type == EffectType::ColorProfileConverter {
+        descriptor = descriptor.with_animatable(false);
+        if matches!(parameter, "input_profile" | "output_profile") {
+            descriptor = descriptor
+                .with_cache_impact(ParameterCacheImpact::Resource)
+                .with_resource_contract(mondrian_core::ParameterResourceContract::external_file(
+                    vec!["icc".to_owned(), "icm".to_owned()],
+                ));
+        }
+    }
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::Qualifier, "matte_preview") | (EffectType::Scribble, "all_masks")
+    ) {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
+    }
+    if matches!(
+        (effect_type, parameter),
+        (
+            EffectType::AmbientOcclusion,
+            "focal_x" | "focal_y" | "center_x" | "center_y"
+        ) | (EffectType::IdMatte, "use_coverage")
+            | (EffectType::MultiIdMatte, "id_list")
+            | (EffectType::DepthBlur, "source_z_part" | "source_z_channel")
+            | (
+                EffectType::IntegratedColor,
+                "auto_balance" | "face_detection"
+            )
+    ) {
+        descriptor = descriptor
+            .with_animatable(false)
+            .with_cache_impact(ParameterCacheImpact::Topology);
+    }
+    if matches!(effect_type, EffectType::IntegratedColor)
+        && matches!(
+            parameter,
+            "basic_enabled"
+                | "creative_enabled"
+                | "curves_enabled"
+                | "wheels_enabled"
+                | "hsl_enabled"
+                | "vignette_enabled"
+                | "high_dynamic_range"
+                | "hsl_show_mask"
+                | "hsl_invert_mask"
+        )
+    {
+        // COL-01: section switches and the remaining toggles are
+        // Bool static toggles, matching the workbook "all Float/Color rows
+        // animate; Bool and Enum rows do not" contract.
+        descriptor = descriptor.with_animatable(false);
+    }
+    if matches!(
+        effect_type,
+        EffectType::Stabilizer | EffectType::PointTracker
+    ) {
+        descriptor = descriptor.with_animatable(false);
+    }
+    if clip_motion::static_control(effect_type, parameter)
+        || (*effect_type == EffectType::Plasma
+            && matches!(
+                parameter,
+                "phase_speed"
+                    | "fixed_aperture"
+                    | "aperture_width"
+                    | "aperture_height"
+                    | "pixel_aspect"
+            ))
+        || (*effect_type == EffectType::Grain && parameter == "sample_frame")
+        || (*effect_type == EffectType::ColorWheel && parameter == "split_view")
+    {
+        descriptor = descriptor.with_animatable(false);
+    }
+    if *effect_type == EffectType::RadioWaves && parameter == "frequency" {
+        use mondrian_core::automation::ParameterInterpolation::{Hold, Linear};
+        // Phase inversion requires the rate to stay between its nonnegative keys.
+        descriptor.schema.allowed_interpolations = vec![Hold, Linear];
+    }
+    if (matches!(effect_type, EffectType::VideoCollage)
+        && matches!(parameter, "columns" | "rows" | "tile_delay"))
+        || (*effect_type == EffectType::Stabilizer
+            && matches!(parameter, "fill_history" | "local_strength"))
+    {
+        descriptor = descriptor
+            .with_cache_impact(ParameterCacheImpact::Topology)
+            .with_animatable(false);
     }
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
         group_name: Some(group.to_string()),
@@ -3464,8 +5465,83 @@ fn define_builtin_enum_property(
             .with_parameter_id(builtin_parameter_id(effect_type, parameter))
             .with_enum_options(options)
             .with_animatable(false);
+    if matches!(
+        (effect_type, parameter),
+        (EffectType::AmbientOcclusion, "camera" | "eye" | "output")
+            | (EffectType::DepthBlur, "depth_source")
+            | (EffectType::MultiIdMatte, "mode")
+            | (EffectType::VideoCollage, "playback")
+            | (EffectType::Stabilizer, "framing")
+            | (EffectType::RadioWaves, "shape")
+            | (EffectType::IdMatte | EffectType::ChannelExtract, "channel")
+            | (EffectType::OcioColorSpaceTransform, "mode")
+            | (EffectType::IntegratedColor, "face_model")
+    ) {
+        descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
+    }
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
         group_name: Some(group.to_owned()),
+        supports_spatial: false,
+        initially_disabled: false,
+        hidden_in_inspector: false,
+        display_order: Some(properties.iter().count() as u32),
+        parametric_channel_labels: None,
+        parametric_background: None,
+    };
+    properties.define(descriptor);
+}
+
+fn plasma_enum_options(
+    options: &[crate::PlasmaOption],
+    parameter: &str,
+) -> Vec<ParameterEnumOption> {
+    options
+        .iter()
+        .map(|option| {
+            ParameterEnumOption::new(
+                option.key.to_string(),
+                option.zh.to_string(),
+                format!("mondrian.effect.plasma.{parameter}.{}", option.key),
+            )
+        })
+        .collect()
+}
+
+/// Plasma centers are the repository's authored f64 3-vector property.
+///
+/// X/Y accept the project-defined normalized canvas interval; the unused Z
+/// slot has its own singleton contract so authored non-zero Z values are
+/// rejected by schema-aware editors while the graph builder additionally
+/// validates every evaluated value.
+fn define_builtin_plasma_center_property(
+    properties: &mut PropertyBag,
+    effect_type: &EffectType,
+    parameter: &str,
+    group: &str,
+    name: &str,
+    center: [f64; 3],
+) {
+    let contract = |min: f64, max: f64, step: Option<f64>| {
+        let range = ParameterNumericRange::new(min, max)
+            .unwrap_or_else(|error| panic!("invalid plasma {parameter} hard range: {error}"));
+        ParameterNumericContract::new(range, range, step, ParameterInvalidValuePolicy::Reject)
+            .unwrap_or_else(|error| panic!("invalid plasma {parameter} numeric contract: {error}"))
+    };
+    let xy = contract(
+        crate::PLASMA_MIN_CENTER,
+        crate::PLASMA_MAX_CENTER,
+        Some(0.01),
+    );
+    let z = contract(0.0, 0.0, None);
+    let mut descriptor = PropertyDescriptor::new(
+        effect_type.property_path(parameter),
+        name,
+        PropertyValue::DoubleVec3(center),
+    )
+    .with_parameter_id(builtin_parameter_id(effect_type, parameter))
+    .with_channel_numeric_contracts(ParameterUnit::Unitless, [xy, xy, z]);
+    descriptor.ui_metadata = AnimatablePropertyUiMetadata {
+        group_name: Some(group.to_string()),
         supports_spatial: false,
         initially_disabled: false,
         hidden_in_inspector: false,
@@ -3579,7 +5655,170 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
 
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
-        (EffectType::BasicCorrection, "exposure") => ParameterUnit::Stops,
+        (EffectType::LensFlare, "centre_x" | "centre_y") => ParameterUnit::Pixels,
+        (EffectType::LensFlare, "brightness" | "blend_with_original") => ParameterUnit::Percent,
+        // COL-09 Stage A three-way wheel blocks: the two angle rows of each
+        // block are Degrees, the saturation row is Percent. Everything else
+        // (tonal thresholds/softness, levels and pickers) is Unitless.
+        (
+            EffectType::ColorWheel,
+            "master_hue_angle"
+            | "master_balance_angle"
+            | "shadow_hue_angle"
+            | "shadow_balance_angle"
+            | "midtone_hue_angle"
+            | "midtone_balance_angle"
+            | "highlight_hue_angle"
+            | "highlight_balance_angle",
+        ) => ParameterUnit::Degrees,
+        (
+            EffectType::ColorWheel,
+            "master_saturation"
+            | "shadow_saturation"
+            | "midtone_saturation"
+            | "highlight_saturation"
+            | "split_percent",
+        ) => ParameterUnit::Percent,
+        (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
+        (EffectType::Vignette, "pin_highlights") => ParameterUnit::Percent,
+        (EffectType::Vignette, "amount" | "center_x" | "center_y") => ParameterUnit::Unitless,
+        (EffectType::AutoCorrect, "temporal_smoothing") => ParameterUnit::TimelineTime,
+        (EffectType::AutoCorrect, "scene_detection") => ParameterUnit::Unitless,
+        (EffectType::AutoCorrect, "trim_black" | "trim_white" | "blend_with_original") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::AutoCorrect, "neutral_midtones") => ParameterUnit::Normalized,
+        // Shadow/Highlight radii are measured in rendered-frame pixels.
+        // the two trims and the final mix are workbook percentages. The
+        // remaining amounts/widths/corrections are plain numbers.
+        (EffectType::HighlightRecovery, "shadow_radius" | "highlight_radius") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::HighlightRecovery, "black_clip" | "white_clip" | "blend_with_original") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::HighlightRecovery, "temporal_smoothing") => ParameterUnit::TimelineTime,
+        (EffectType::HighlightRecovery, "scene_detection") => ParameterUnit::Unitless,
+        (EffectType::PaintBucket, "fill_point" | "context") => ParameterUnit::Pixels,
+        (EffectType::PaintBucket, "tolerance") => ParameterUnit::Unitless,
+        (EffectType::PaintBucket, "view_threshold" | "invert_fill") => ParameterUnit::Normalized,
+        (EffectType::PaintBucket, "opacity") => ParameterUnit::Percent,
+        (EffectType::PixelBurst, "force" | "gravity" | "object" | "start_time") => {
+            ParameterUnit::Unitless
+        }
+        (EffectType::PixelBurst, "spinning") => ParameterUnit::Degrees,
+        (EffectType::PixelBurst, "force_center" | "grid_spacing") => ParameterUnit::Pixels,
+        (EffectType::PixelBurst, "direction_randomness" | "speed_randomness") => {
+            ParameterUnit::Normalized
+        }
+        (EffectType::SphereGrid, "grid_spacing" | "scatter" | "displace") => ParameterUnit::Pixels,
+        (EffectType::SphereGrid, "ball_size") => ParameterUnit::Percent,
+        (EffectType::SphereGrid, "scatter_motion" | "twist_angle" | "rotation") => {
+            ParameterUnit::Degrees
+        }
+        (
+            EffectType::SphereGrid,
+            "coloring" | "shading" | "displace_property" | "twist_property" | "rotation_axis",
+        ) => ParameterUnit::Unitless,
+        (
+            EffectType::Plasma,
+            "alpha_phase" | "phase" | "phase_speed" | "red_phase" | "green_phase" | "blue_phase",
+        ) => ParameterUnit::Unitless,
+        (EffectType::Plasma, "aperture_width" | "aperture_height") => ParameterUnit::Pixels,
+        (EffectType::Plasma, "fixed_aperture" | "pixel_aspect") => ParameterUnit::Unitless,
+        (EffectType::Plasma, "circle_1" | "circle_2" | "circle_3" | "circle_4") => {
+            ParameterUnit::Normalized
+        }
+        (
+            EffectType::Plasma,
+            "circle_1_center" | "circle_2_center" | "circle_3_center" | "circle_4_center"
+            | "circle_1_scale" | "circle_2_scale" | "circle_3_scale" | "circle_4_scale" | "depth"
+            | "circle_1_type" | "circle_2_type" | "circle_3_type" | "circle_4_type" | "operation",
+        ) => ParameterUnit::Unitless,
+        (EffectType::TimeDisplacement, "max_displacement_time") => ParameterUnit::TimelineTime,
+        (EffectType::TimeDisplacement, _) => ParameterUnit::Unitless,
+        (EffectType::VectorMotion, "position" | "anchor") => ParameterUnit::Normalized,
+        (EffectType::VectorMotion, "scale" | "scale_width") => ParameterUnit::Percent,
+        (EffectType::VectorMotion, "rotation") => ParameterUnit::Degrees,
+        (EffectType::VectorMotion, _) => ParameterUnit::Unitless,
+        (EffectType::Timewarp, "speed" | "red_weight" | "green_weight" | "blue_weight") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::MotionBlur, "shutter_angle") => ParameterUnit::Degrees,
+        (EffectType::Timewarp, "shutter_angle" | "shutter_phase") => ParameterUnit::Degrees,
+        (EffectType::Timewarp, "source_frame") => ParameterUnit::Frames,
+        (EffectType::Timewarp, "warp_left" | "warp_right" | "warp_bottom" | "warp_top") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Timewarp, "error_threshold" | "block_size") => ParameterUnit::Pixels,
+        (EffectType::MotionBlur, _) => ParameterUnit::Unitless,
+        (EffectType::MotionDeblur, "duration") => ParameterUnit::Frames,
+        (EffectType::MotionDeblur, "strength" | "sensitivity") => ParameterUnit::Percent,
+        (EffectType::MotionDeblur, _) => ParameterUnit::Unitless,
+        (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
+        (EffectType::PlanarTracker | EffectType::AutoReframe, "reference_frame") => {
+            ParameterUnit::Frames
+        }
+        (
+            EffectType::PlanarTracker
+            | EffectType::AutoReframe
+            | EffectType::RollingShutterRepair
+            | EffectType::SphericalStabilizer,
+            "rate" | "detail" | "smoothing" | "precision" | "expansion" | "sensitivity"
+            | "max_zoom",
+        ) => ParameterUnit::Percent,
+        (EffectType::PointTracker, "reference_frame" | "smoothing") => ParameterUnit::Frames,
+        (EffectType::PointTracker, "search_radius") => ParameterUnit::Pixels,
+        (EffectType::CameraTracker, "point_size" | "target_size") => ParameterUnit::Percent,
+        (EffectType::CameraTracker, "horizontal_fov") => ParameterUnit::Degrees,
+        (
+            EffectType::Stabilizer,
+            "smoothness" | "max_zoom" | "additional_zoom" | "action_safe_margin" | "crop_balance"
+            | "readout" | "local_strength",
+        ) => ParameterUnit::Percent,
+        (EffectType::Stabilizer, "fill_history") => ParameterUnit::TimelineTime,
+        (EffectType::Stabilizer, "fill_feather") => ParameterUnit::Pixels,
+        (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
+        (
+            EffectType::Scribble,
+            "width"
+            | "edge_width"
+            | "spacing"
+            | "spacing_variation"
+            | "path_overlap"
+            | "path_overlap_variation",
+        ) => ParameterUnit::Pixels,
+        (EffectType::Scribble, "start" | "end") => ParameterUnit::Percent,
+        (EffectType::WriteOn, "position" | "size") => ParameterUnit::Pixels,
+        (EffectType::WriteOn, "duration" | "spacing") => ParameterUnit::TimelineTime,
+        (EffectType::WriteOn, "hardness" | "opacity") => ParameterUnit::Normalized,
+        (EffectType::RadioWaves, "position" | "start_width" | "end_width" | "pre_blur") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::RadioWaves, "source_center") => ParameterUnit::Normalized,
+        (EffectType::RadioWaves, "orientation" | "direction") => ParameterUnit::Degrees,
+        (EffectType::RadioWaves, "lifespan" | "fade_in" | "fade_out") => {
+            ParameterUnit::TimelineTime
+        }
+        (EffectType::RadioWaves, "opacity" | "reflection" | "curve_size" | "curve_bend") => {
+            ParameterUnit::Normalized
+        }
+        (EffectType::Scribble, "opacity" | "curvature" | "curvature_variation") => {
+            ParameterUnit::Normalized
+        }
+        (EffectType::ParticleSystem, "emitter_size" | "size") => ParameterUnit::Pixels,
+        (EffectType::ParticleSystem, "direction" | "spread" | "rotation" | "rotation_random") => {
+            ParameterUnit::Degrees
+        }
+        (
+            EffectType::ParticleSystem,
+            "lifetime_random" | "speed_random" | "size_random" | "color_variation"
+            | "opacity_variation",
+        ) => ParameterUnit::Percent,
+        (
+            EffectType::BasicCorrection,
+            "master_exposure" | "red_exposure" | "green_exposure" | "blue_exposure",
+        ) => ParameterUnit::Stops,
         (EffectType::HdrGrading, parameter)
             if parameter == "global_exposure"
                 || parameter.ends_with("_center")
@@ -3592,9 +5831,581 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Qualifier, "hue_center" | "hue_width" | "hue_softness") => {
             ParameterUnit::Degrees
         }
-        (EffectType::Qualifier, "blur_radius" | "denoise_radius") => ParameterUnit::Pixels,
+        (EffectType::Qualifier, "blur_radius" | "denoise_radius" | "morph_radius") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Qualifier, "garbage_matte_rotation") => ParameterUnit::Degrees,
+        (
+            EffectType::Qualifier,
+            "in_out_ratio"
+            | "black_clip"
+            | "white_clip"
+            | "pre_filter"
+            | "post_filter"
+            | "shadow"
+            | "midtone"
+            | "highlight"
+            | "garbage_matte_center"
+            | "garbage_matte_width"
+            | "garbage_matte_height"
+            | "garbage_matte_softness",
+        ) => ParameterUnit::Unitless,
         (EffectType::Crop, "left" | "top" | "right" | "bottom") => ParameterUnit::Percent,
+        (EffectType::Crop, "feather") => ParameterUnit::Pixels,
         (EffectType::GaussianBlur, "radius") => ParameterUnit::Pixels,
+        (EffectType::Invert, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::BoxBlur, "radius") => ParameterUnit::Pixels,
+        (EffectType::DirectionalBlur, "length") => ParameterUnit::Pixels,
+        (EffectType::DropShadow, "direction") => ParameterUnit::Degrees,
+        (EffectType::DropShadow, "distance" | "softness") => ParameterUnit::Pixels,
+        (EffectType::ChannelMixer, "red_red" | "red_green" | "red_blue" | "red_constant")
+        | (
+            EffectType::ChannelMixer,
+            "green_red" | "green_green" | "green_blue" | "green_constant",
+        )
+        | (EffectType::ChannelMixer, "blue_red" | "blue_green" | "blue_blue" | "blue_constant") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::DirectionalBlur, "direction") => ParameterUnit::Degrees,
+        (EffectType::Flip, "centre_x" | "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Flip, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::Ripple, "radius") => ParameterUnit::Percent,
+        (EffectType::Ripple, "centre_x" | "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Ripple, "wave_width" | "wave_height") => ParameterUnit::Pixels,
+        (EffectType::WaveWarp, "wave_width" | "wave_height") => ParameterUnit::Pixels,
+        (EffectType::WaveWarp, "direction" | "phase") => ParameterUnit::Degrees,
+        (EffectType::Transform, "anchor_x" | "anchor_y" | "position_x" | "position_y") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Transform, "uniform_scale" | "scale_width" | "scale_height" | "opacity") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Transform, "skew" | "skew_axis" | "rotation" | "shutter_angle") => {
+            ParameterUnit::Degrees
+        }
+        (EffectType::LensDistortion, "fov") => ParameterUnit::Degrees,
+        (EffectType::LensDistortion, "centre_x" | "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Mirror, "angle") => ParameterUnit::Degrees,
+        (EffectType::Mirror, "centre_x") => ParameterUnit::Pixels,
+        (EffectType::Mirror, "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Split, "point_a_x" | "point_a_y" | "point_b_x" | "point_b_y" | "split") => {
+            ParameterUnit::Pixels
+        }
+        (
+            EffectType::WireRemoval,
+            "point_a_x" | "point_a_y" | "point_b_x" | "point_b_y" | "thickness",
+        ) => ParameterUnit::Pixels,
+        (EffectType::WireRemoval, "mirror_blend") => ParameterUnit::Normalized,
+        (
+            EffectType::SimpleWireRemoval,
+            "point_a_x" | "point_a_y" | "point_b_x" | "point_b_y" | "thickness",
+        ) => ParameterUnit::Pixels,
+        (EffectType::SimpleWireRemoval, "mirror_blend") => ParameterUnit::Normalized,
+        (EffectType::RoughenEdges, "border" | "offset") => ParameterUnit::Pixels,
+        (EffectType::EyedropperFill, "sample_x" | "sample_y" | "sample_radius") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::EyedropperFill, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::RoughenEdges, "scale" | "stretch") => ParameterUnit::Percent,
+        (EffectType::RoughenEdges, "evolution") => ParameterUnit::Degrees,
+        (EffectType::Ramp, "start" | "end") => ParameterUnit::Pixels,
+        (EffectType::FourColorGradient, "point_1" | "point_2" | "point_3" | "point_4") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::FourColorGradient, "blend") => ParameterUnit::Pixels,
+        (EffectType::FourColorGradient, "opacity") => ParameterUnit::Percent,
+        (
+            EffectType::Checkerboard,
+            "anchor" | "corner" | "width" | "height" | "feather_width" | "feather_height",
+        ) => ParameterUnit::Pixels,
+        (EffectType::Checkerboard, "opacity") => ParameterUnit::Percent,
+        (EffectType::CellPattern, "size" | "offset") => ParameterUnit::Pixels,
+        (EffectType::Fractal, "hue" | "cycle_offset") => ParameterUnit::Degrees,
+        (EffectType::Fractal, "overlay" | "transparency" | "edge_highlight") => {
+            ParameterUnit::Normalized
+        }
+        (
+            EffectType::Grid,
+            "anchor" | "corner" | "width" | "height" | "border" | "feather_width"
+            | "feather_height",
+        ) => ParameterUnit::Pixels,
+        (EffectType::Grid, "opacity") => ParameterUnit::Percent,
+        (
+            EffectType::CircleEllipse,
+            "center" | "radius" | "radius_y" | "feather_outer" | "feather_inner",
+        ) => ParameterUnit::Pixels,
+        (EffectType::CircleEllipse, "opacity") => ParameterUnit::Percent,
+        (EffectType::ColorOffset, "red_phase" | "green_phase" | "blue_phase") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::LinearColorKey, "tolerance" | "softness") => ParameterUnit::Percent,
+        (EffectType::Sharpen | EffectType::UnsharpMask, "amount") => ParameterUnit::Percent,
+        (EffectType::UnsharpMask, "radius") => ParameterUnit::Pixels,
+        (EffectType::HueSaturation, "hue") => ParameterUnit::Degrees,
+        (EffectType::HueSaturation, "saturation") => ParameterUnit::Percent,
+        (EffectType::HueSaturation, "lightness") => ParameterUnit::Percent,
+        (EffectType::HueSaturation, "tint_hue") => ParameterUnit::Degrees,
+        (EffectType::HueSaturation, "tint_saturation") => ParameterUnit::Percent,
+        (EffectType::HueSaturation, "tint_lightness") => ParameterUnit::Percent,
+        (EffectType::Kaleidoscope, "center_x") => ParameterUnit::Pixels,
+        (EffectType::Kaleidoscope, "center_y") => ParameterUnit::Pixels,
+        (EffectType::Kaleidoscope, "size") => ParameterUnit::Percent,
+        (EffectType::Kaleidoscope, "rotation") => ParameterUnit::Degrees,
+        (EffectType::Scatter, "amount") => ParameterUnit::Pixels,
+        (EffectType::BrushStrokes, "size") | (EffectType::BrushStrokes, "length") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::BrushStrokes, "angle") => ParameterUnit::Degrees,
+        (EffectType::BrushStrokes, "blend_with_original") => ParameterUnit::Normalized,
+        (EffectType::Tint, "amount") => ParameterUnit::Percent,
+        (EffectType::Vibrance, "vibrance") => ParameterUnit::Percent,
+        (EffectType::Vibrance, "saturation") => ParameterUnit::Percent,
+        (EffectType::Tritone, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::RadialBlur, "centre_x") => ParameterUnit::Pixels,
+        (EffectType::RadialBlur, "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Convolution, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::Offset, "shift_x") => ParameterUnit::Pixels,
+        (EffectType::Offset, "shift_y") => ParameterUnit::Pixels,
+        (EffectType::Offset, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::Twirl, "angle") => ParameterUnit::Degrees,
+        (EffectType::Twirl, "radius") => ParameterUnit::Percent,
+        (EffectType::Twirl, "centre_x") => ParameterUnit::Pixels,
+        (EffectType::Twirl, "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Spherize, "radius") => ParameterUnit::Pixels,
+        (EffectType::Spherize, "centre_x") => ParameterUnit::Pixels,
+        (EffectType::Spherize, "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Magnify, "centre_x" | "centre_y" | "size" | "feather") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Magnify, "magnification" | "opacity") => ParameterUnit::Percent,
+        (EffectType::Magnify, "resize_layer") => ParameterUnit::Normalized,
+        (EffectType::Dent, "centre_x" | "centre_y") => ParameterUnit::Pixels,
+        (EffectType::Dent, "size" | "strength") => ParameterUnit::Normalized,
+        (EffectType::Warp, "bend" | "horizontal_distortion" | "vertical_distortion") => {
+            ParameterUnit::Percent
+        }
+        (
+            EffectType::ChangeToColor,
+            "hue" | "lightness" | "saturation" | "softness" | "view_matte",
+        ) => ParameterUnit::Normalized,
+        (EffectType::Noise, "amount") => ParameterUnit::Percent,
+        (EffectType::Bevel, "thickness") => ParameterUnit::Pixels,
+        (EffectType::Bevel, "angle") => ParameterUnit::Degrees,
+        (EffectType::Bevel, "intensity") => ParameterUnit::Normalized,
+        (EffectType::MotionTile, "center_x") => ParameterUnit::Pixels,
+        (EffectType::MotionTile, "center_y") => ParameterUnit::Pixels,
+        (EffectType::MotionTile, "tile_width") => ParameterUnit::Percent,
+        (EffectType::MotionTile, "tile_height") => ParameterUnit::Percent,
+        (EffectType::MotionTile, "output_width") => ParameterUnit::Percent,
+        (EffectType::MotionTile, "output_height") => ParameterUnit::Percent,
+        (EffectType::MotionTile, "phase") => ParameterUnit::Pixels,
+        (EffectType::MotionTile, "horizontal_phase") => ParameterUnit::Normalized,
+        (EffectType::BlackAndWhite, "red")
+        | (EffectType::BlackAndWhite, "yellow")
+        | (EffectType::BlackAndWhite, "green")
+        | (EffectType::BlackAndWhite, "cyan")
+        | (EffectType::BlackAndWhite, "blue")
+        | (EffectType::BlackAndWhite, "magenta") => ParameterUnit::Percent,
+        (EffectType::BlackAndWhite, "tint_amount") => ParameterUnit::Normalized,
+        (EffectType::CornerPin, "top_left_x")
+        | (EffectType::CornerPin, "top_left_y")
+        | (EffectType::CornerPin, "top_right_x")
+        | (EffectType::CornerPin, "top_right_y")
+        | (EffectType::CornerPin, "bottom_left_x")
+        | (EffectType::CornerPin, "bottom_left_y")
+        | (EffectType::CornerPin, "bottom_right_x")
+        | (EffectType::CornerPin, "bottom_right_y") => ParameterUnit::Normalized,
+        (EffectType::TurbulentDisplace, "amount")
+        | (EffectType::TurbulentDisplace, "size")
+        | (EffectType::TurbulentDisplace, "offset_x")
+        | (EffectType::TurbulentDisplace, "offset_y") => ParameterUnit::Pixels,
+        (EffectType::Glow, "radius") => ParameterUnit::Pixels,
+        (EffectType::Glow, "color_phase") => ParameterUnit::Degrees,
+        (EffectType::FractalNoise, "offset_turbulence") => ParameterUnit::Pixels,
+        (EffectType::FractalNoise, "rotation" | "sub_rotation" | "evolution") => {
+            ParameterUnit::Degrees
+        }
+        (EffectType::ScreenKeyer, "preblur" | "edge_shrink" | "edge_feather") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::ScreenKeyer, "inner_matte" | "outer_matte") => ParameterUnit::Percent,
+        (
+            EffectType::MatteRefine,
+            "other_edge_radius" | "smooth" | "feather" | "shift_edge" | "expand_radius",
+        ) => ParameterUnit::Pixels,
+        (EffectType::MatteRefine, "contrast" | "clean_amount" | "tremor_amount") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::MatteRefine, "shutter_angle_degrees") => ParameterUnit::Degrees,
+        (EffectType::Choker, "choke") => ParameterUnit::Pixels,
+        (EffectType::ColorBalance, "shadow_red" | "shadow_green" | "shadow_blue")
+        | (EffectType::ColorBalance, "midtone_red" | "midtone_green" | "midtone_blue")
+        | (EffectType::ColorBalance, "highlight_red" | "highlight_green" | "highlight_blue") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Minimax, "radius") => ParameterUnit::Pixels,
+        (EffectType::Median, "radius") => ParameterUnit::Pixels,
+        (EffectType::ChannelBlur, "red_blur" | "green_blur" | "blue_blur" | "alpha_blur") => {
+            ParameterUnit::Pixels
+        }
+        (
+            EffectType::SpillSuppressor,
+            "suppression"
+            | "tolerance"
+            | "desaturation"
+            | "spill_range"
+            | "colour_correction"
+            | "luminance_correction",
+        ) => ParameterUnit::Percent,
+        (
+            EffectType::MatteRefine,
+            "edge_detail" | "view_edge_region" | "view_map" | "more_motion_blur",
+        ) => ParameterUnit::Normalized,
+        (EffectType::Stroke | EffectType::MaskPathStroke, "brush_size") => ParameterUnit::Pixels,
+        (EffectType::Stroke | EffectType::MaskPathStroke, "brush_hardness" | "opacity") => {
+            ParameterUnit::Normalized
+        }
+        (EffectType::MaskPathStroke, "start" | "end" | "spacing") => ParameterUnit::Percent,
+        (EffectType::ContourLights, "width" | "preblur" | "tolerance") => ParameterUnit::Pixels,
+        (EffectType::ContourLights, "rotation") => ParameterUnit::Degrees,
+        (
+            EffectType::ContourLights,
+            "hardness" | "start_opacity" | "mid_opacity" | "mid_position" | "end_opacity"
+            | "length" | "random_phase",
+        ) => ParameterUnit::Normalized,
+        (
+            EffectType::ContourLights,
+            "threshold" | "path" | "selected_contour" | "segments" | "random_seed",
+        ) => ParameterUnit::Unitless,
+        (EffectType::Fill, "feather_x" | "feather_y") => ParameterUnit::Pixels,
+        (EffectType::Fill, "all_masks" | "opacity") => ParameterUnit::Normalized,
+        (EffectType::DustScratches, "radius") => ParameterUnit::Pixels,
+        (EffectType::DustScratches, "threshold") => ParameterUnit::Normalized,
+        (
+            EffectType::Denoise,
+            "detail_radius" | "matte_blur" | "sample_size" | "preview_width" | "preview_height"
+            | "preview_center",
+        ) => ParameterUnit::Pixels,
+        (EffectType::Denoise, key) if denoise::SAMPLE_POINTS.contains(&key) => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Denoise, "blend_amount" | "temporal_amount") => ParameterUnit::Percent,
+        (EffectType::Deflicker, "black_point" | "midpoint" | "white_point" | "sample_size") => {
+            ParameterUnit::Pixels
+        }
+        (
+            EffectType::Denoise,
+            "texture" | "solid_cleanup" | "motion_sensitivity" | "detail_threshold"
+            | "match_tolerance" | "match_softness",
+        ) => ParameterUnit::Normalized,
+        (EffectType::Grain, "blend_amount" | "source_match") => ParameterUnit::Percent,
+        (EffectType::Grain, "sample_frame") => ParameterUnit::Frames,
+        (EffectType::Grain, "matte_blur") => ParameterUnit::Pixels,
+        (EffectType::Grain, "preview_center" | "preview_width" | "preview_height") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Grain, "match_tolerance" | "match_softness") => ParameterUnit::Normalized,
+        (EffectType::KeyCleaner, "other_edge_radius") => ParameterUnit::Pixels,
+        (EffectType::KeyCleaner, "reduce_chatter") => ParameterUnit::Normalized,
+        (EffectType::KeyCleaner, "alpha_contrast" | "strength") => ParameterUnit::Percent,
+        // The window radius is in pixels and the gate is a percentage of the
+        // normalised luma range, matching the dump's "阈值 0.1–100".
+        (EffectType::SmartBlur | EffectType::BilateralBlur, "radius") => ParameterUnit::Pixels,
+        (EffectType::SmartBlur | EffectType::BilateralBlur, "threshold") => ParameterUnit::Percent,
+        (EffectType::ChromaticAberrationRemoval, "lateral" | "longitudinal") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::ChromaticAberrationRemoval, "centre") => ParameterUnit::Normalized,
+        // Prism Blur v2: the canonical centre and the radial dispersion
+        // distance are normalized to the frame; the three optical strengths
+        // and the vignette size/sharpness stay unitless.
+        (EffectType::ChromaticAberration, "position" | "aberration_distance") => {
+            ParameterUnit::Normalized
+        }
+        (EffectType::Basic3D, "swivel" | "tilt") => ParameterUnit::Degrees,
+        (EffectType::Basic3D, "distance") => ParameterUnit::Pixels,
+        (EffectType::Basic3D, "specular") => ParameterUnit::Normalized,
+        (EffectType::CameraView, "longitude" | "latitude" | "roll") => ParameterUnit::Degrees,
+        (EffectType::CameraView, "focal_length") => ParameterUnit::Pixels,
+        (EffectType::CameraView, "zoom") => ParameterUnit::Percent,
+        (EffectType::CameraView, "fill_alpha") => ParameterUnit::Normalized,
+        (EffectType::BlankingFill, "shadow_angle") => ParameterUnit::Degrees,
+        (
+            EffectType::BlankingFill,
+            "crop_left" | "crop_right" | "crop_top" | "crop_bottom" | "blend_edges"
+            | "background_blur" | "fade" | "shadow_strength" | "shadow_distance" | "shadow_blur"
+            | "stretch_left" | "stretch_right" | "stretch_top" | "stretch_bottom",
+        ) => ParameterUnit::Normalized,
+        // The patch points are authored in a reference box, not in frame pixels,
+        // and the quality option is an iteration count, so neither carries a unit.
+        (EffectType::BezierWarp, _) => ParameterUnit::Unitless,
+        (
+            EffectType::VrRotateSphere,
+            "horizontal_fov" | "vertical_fov" | "tilt_x" | "pan_y" | "roll_z",
+        ) => ParameterUnit::Degrees,
+        (EffectType::VrConverter, "output_width") => ParameterUnit::Pixels,
+        (EffectType::VrConverter, "fov" | "tilt_x" | "pan_y" | "roll_z") => ParameterUnit::Degrees,
+        (EffectType::VrConverter, _) => ParameterUnit::Unitless,
+        (EffectType::VrRotateSphere, _) => ParameterUnit::Unitless,
+        (
+            EffectType::VrSphereToPlane,
+            "horizontal_fov" | "projection_tilt_x" | "projection_tilt_y" | "projection_tilt_z",
+        ) => ParameterUnit::Degrees,
+        (EffectType::VrSphereToPlane, _) => ParameterUnit::Unitless,
+        (
+            EffectType::VrProject2D,
+            "horizontal_fov" | "vertical_fov" | "scale" | "stereo_disparity" | "source_tilt_x"
+            | "source_pan_y" | "source_roll_z" | "projection_tilt_x" | "projection_pan_y"
+            | "projection_roll_z",
+        ) => ParameterUnit::Degrees,
+        (EffectType::VrProject2D, "feather") => ParameterUnit::Percent,
+        (EffectType::VrProject2D, _) => ParameterUnit::Unitless,
+        (EffectType::PhotoFilter, "density") => ParameterUnit::Percent,
+        (EffectType::DisplacementMap, "horizontal_amount" | "vertical_amount")
+        | (EffectType::GrowBounds, "pixels") => ParameterUnit::Pixels,
+        (EffectType::Smear, "mask_offset") => ParameterUnit::Normalized,
+        (EffectType::Smear, "mask_rotation") => ParameterUnit::Degrees,
+        (EffectType::Smear | EffectType::Reshape, "percent") => ParameterUnit::Percent,
+        (EffectType::DetailPreservingUpscale, "scale" | "reduce_noise" | "detail") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Glass, "height" | "displacement" | "softness" | "light_height") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::Glass, "light_direction") => ParameterUnit::Degrees,
+        (EffectType::VectorBlur, "amount" | "map_softness") => ParameterUnit::Pixels,
+        (EffectType::VectorBlur, "angle_offset") => ParameterUnit::Degrees,
+        (EffectType::LightRays, "angle") => ParameterUnit::Degrees,
+        (EffectType::LightRays, "center") => ParameterUnit::Normalized,
+        (EffectType::CameraLensBlur, "radius") => ParameterUnit::Pixels,
+        (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
+        (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
+        (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
+        (EffectType::AmbientOcclusion, "focal_x" | "focal_y" | "center_x" | "center_y") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::MultiIdMatte, "edge_expansion") | (EffectType::IdMatte, "feather") => {
+            ParameterUnit::Pixels
+        }
+        (EffectType::FieldDepth, "max_radius") => ParameterUnit::Pixels,
+        (EffectType::DepthBlur, "radius_x" | "radius_y") => ParameterUnit::Pixels,
+        (EffectType::DepthBlur, "focal_point" | "depth_of_field") => ParameterUnit::Normalized,
+        (EffectType::DepthBlur, "z_scale") => ParameterUnit::Percent,
+        (EffectType::EnvironmentMap, "horizontal_pan") => ParameterUnit::Degrees,
+        (EffectType::EnvironmentMap, "lens_distortion") => ParameterUnit::Percent,
+        (EffectType::SurfaceMap, "radius" | "offset") => ParameterUnit::Pixels,
+        (
+            EffectType::SurfaceMap,
+            "rotation_x" | "rotation_y" | "rotation_z" | "light_direction",
+        ) => ParameterUnit::Degrees,
+        (
+            EffectType::SurfaceMap,
+            "light_height" | "light_intensity" | "ambient" | "diffuse" | "specular" | "metal"
+            | "reflective",
+        ) => ParameterUnit::Percent,
+        (EffectType::LightingEffects, key) => lighting_effects::parameter_unit(key),
+        (EffectType::Paint, key) => paint::parameter_unit(key),
+        (EffectType::Liquify, key) => liquify::parameter_unit(key),
+        (EffectType::FilmDamage, key) => film_damage::parameter_unit(key),
+        (EffectType::CleanPlate, "edge_extension") => ParameterUnit::Pixels,
+        (EffectType::ObjectRemoval, "edge_extension" | "blend_soften") => ParameterUnit::Pixels,
+        (EffectType::DeadPixelFixer, "patch_size") => ParameterUnit::Pixels,
+        (EffectType::DeadPixelFixer, "patch_feather") => ParameterUnit::Percent,
+        (EffectType::AdvancedLightning, "origin" | "context" | "forking" | "decay_main_core") => {
+            ParameterUnit::Normalized
+        }
+        (
+            EffectType::AdvancedLightning,
+            "core_radius" | "glow_radius" | "minimum_fork_distance",
+        ) => ParameterUnit::Pixels,
+        (
+            EffectType::AdvancedLightning,
+            "core_opacity"
+            | "glow_opacity"
+            | "alpha_obstacle"
+            | "termination_threshold"
+            | "core_drain"
+            | "fork_strength"
+            | "fork_variation",
+        ) => ParameterUnit::Percent,
+        (EffectType::Caustics, key) => caustics::parameter_unit(key),
+        (EffectType::CardField, key) => card_field::parameter_unit(key),
+        (EffectType::Shatter, key) => shatter::parameter_unit(key),
+        (EffectType::Foam, key) => foam::parameter_unit(key),
+        (
+            EffectType::WaveWorld,
+            "yaw" | "pitch" | "source_1_angle" | "source_2_angle" | "source_1_phase"
+            | "source_2_phase",
+        ) => ParameterUnit::Degrees,
+        (EffectType::WaveWorld, "preroll") => ParameterUnit::TimelineTime,
+        (EffectType::WaveWorld, "source_1_position" | "source_2_position") => ParameterUnit::Pixels,
+        (EffectType::Fog3D, "opacity" | "scattering" | "layer_contribution") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::Fog3D, "fog_background") => ParameterUnit::Normalized,
+        (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
+        (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
+        (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
+        (EffectType::Glass, "light_intensity" | "ambient" | "diffuse" | "specular" | "metal") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::PaletteMap, "phase_shift") => ParameterUnit::Degrees,
+        (EffectType::PaletteMap, "blend_with_original") => ParameterUnit::Percent,
+        (
+            EffectType::PaletteMap,
+            "modify_alpha"
+            | "change_empty_pixels"
+            | "matching_tolerance"
+            | "matching_softness"
+            | "composite_on_layer",
+        ) => ParameterUnit::Normalized,
+        (EffectType::LightSweep, "width" | "edge_thickness") => ParameterUnit::Pixels,
+        (EffectType::LightSweep, "direction") => ParameterUnit::Degrees,
+        (EffectType::LightSweep, "sweep_intensity" | "edge_intensity") => ParameterUnit::Percent,
+        (EffectType::Beam, "thickness_start" | "thickness_end") => ParameterUnit::Pixels,
+        (EffectType::Beam, "start" | "end") => ParameterUnit::Normalized,
+        // The visible length, the highlight phase, the falloff, the
+        // perspective scale and the compositing weight are plain numbers.
+        (EffectType::Beam, "length" | "time" | "softness" | "perspective" | "composite") => {
+            ParameterUnit::Unitless
+        }
+        (EffectType::Strobe, "blend_with_original" | "random_probability") => {
+            ParameterUnit::Percent
+        }
+        // The schedule and the seed are plain numbers; the labels carry the
+        // seconds, so no unit is attached here.
+        (EffectType::Strobe, "duration" | "interval" | "random_seed") => ParameterUnit::Unitless,
+        (EffectType::Cartoon, "detail_radius" | "width") => ParameterUnit::Pixels,
+        (
+            EffectType::Cartoon,
+            "detail_threshold" | "shadow_smoothness" | "threshold" | "softness" | "opacity"
+            | "edge_enhance",
+        ) => ParameterUnit::Percent,
+        // The step count, the black level offset, the contrast ratio and the
+        // render mode are plain numbers, so they carry no unit.
+        (EffectType::Cartoon, "shadow_steps" | "edge_black_level" | "edge_contrast" | "render") => {
+            ParameterUnit::Unitless
+        }
+        // The light point is normalized to the frame; the projection distance
+        // is the depth of the shadow plane and the softness is a percentage of
+        // the shorter frame side.
+        (EffectType::RadialShadow, "light") => ParameterUnit::Normalized,
+        (EffectType::RadialShadow, "projection_distance") => ParameterUnit::Pixels,
+        (EffectType::RadialShadow, "softness") => ParameterUnit::Percent,
+        // The opacity, the colour weight and the toggles are plain numbers that
+        // already carry their own scale.
+        (EffectType::RadialShadow, "opacity" | "color_influence" | "resize_layer") => {
+            ParameterUnit::Unitless
+        }
+        // The strength, the grain, the halation, the glow and the fade are
+        // percentages; the contrast excursion is a signed plain-number offset.
+        (EffectType::FilmLook, "strength" | "grain" | "halation" | "glow" | "fade") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::FilmLook, "contrast") => ParameterUnit::Unitless,
+        // The smoothing, the zoom amount, the centre exclusion and the four
+        // channel strengths are percentages of their documented scale; the
+        // legacy and current centres are normalized to the frame.
+        (EffectType::ZoomBlur, "smoothness" | "zoom" | "centre_exclusion") => {
+            ParameterUnit::Percent
+        }
+        (
+            EffectType::ZoomBlur,
+            "relative_red" | "relative_green" | "relative_blue" | "relative_alpha",
+        ) => ParameterUnit::Percent,
+        (EffectType::ZoomBlur, "x_position" | "y_position" | "position") => {
+            ParameterUnit::Normalized
+        }
+        // The menus and the inert toggles are plain numbers that already carry
+        // their own scale.
+        (
+            EffectType::ZoomBlur,
+            "blur_type" | "channel_adjust" | "center_position" | "advanced_controls" | "quality"
+            | "border_type" | "follow_sizing" | "blur_alpha",
+        ) => ParameterUnit::Unitless,
+        // The fold position is normalized to the frame; the two directions are
+        // degrees, the fold radius is pixels and the back page opacity is a
+        // percentage. The menus, the back page offset and the paper colour are
+        // plain numbers that already carry their own scale.
+        (EffectType::PageTurn, "fold_position") => ParameterUnit::Normalized,
+        (EffectType::PageTurn, "fold_direction" | "light_direction") => ParameterUnit::Degrees,
+        (EffectType::PageTurn, "fold_radius") => ParameterUnit::Pixels,
+        (EffectType::PageTurn, "back_opacity") => ParameterUnit::Percent,
+        (EffectType::PageTurn, "controls" | "render" | "back_page" | "paper_colour") => {
+            ParameterUnit::Unitless
+        }
+        // The layer is a slot number and the size mode is a menu; both carry
+        // their own scale. The two matte controls are percentages and the blur
+        // radius is measured in pixels.
+        (EffectType::DifferenceMatte, "layer" | "size_mode") => ParameterUnit::Unitless,
+        (EffectType::DifferenceMatte, "tolerance" | "softness") => ParameterUnit::Percent,
+        (EffectType::DifferenceMatte, "blur") => ParameterUnit::Pixels,
+        // The layer is a slot number, the two menus carry their own scale and
+        // the mix with the original image is already authored in `0..=1`, so
+        // nothing is a percentage here.
+        (EffectType::Blend, "layer" | "mode" | "blend_with_original" | "size_mode") => {
+            ParameterUnit::Unitless
+        }
+        // The layer is a slot number, the four menus carry their own scale and
+        // the mix with the original image is authored in percent.
+        (
+            EffectType::CompoundArithmetic,
+            "layer" | "operator" | "channels" | "overflow" | "stretch",
+        ) => ParameterUnit::Unitless,
+        (EffectType::CompoundArithmetic, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::Calculations, "second_opacity") => ParameterUnit::Normalized,
+        // The layer is a slot number, the size mode is a menu and the invert
+        // flag is a toggle; the radius is measured in pixels.
+        (EffectType::CompoundBlur, "blur_layer" | "size_mode" | "invert_blur") => {
+            ParameterUnit::Unitless
+        }
+        (EffectType::CompoundBlur, "max_blur") => ParameterUnit::Pixels,
+        // The layer is a slot number, the contrast is a scale and the placement
+        // is a menu; the light direction is measured in degrees.
+        (EffectType::Texturize, "texture_layer" | "texture_contrast" | "texture_placement") => {
+            ParameterUnit::Unitless
+        }
+        (EffectType::Texturize, "light_direction") => ParameterUnit::Degrees,
+        // The softness is the only length the window honours in pixels; the
+        // rotation and the shadow angle stay in degrees and the rest are
+        // fractions of the frame or of the window.
+        (EffectType::PictureInPicture, "anti_alias") => ParameterUnit::Pixels,
+        (EffectType::PictureInPicture, "rotation" | "shadow_angle") => ParameterUnit::Degrees,
+        (EffectType::InnerOuterKey, "foreground_point" | "background_point") => {
+            ParameterUnit::Normalized
+        }
+        (EffectType::InnerOuterKey, "choke" | "feather") => ParameterUnit::Pixels,
+        // Shape dimensions are pixels, its centre is normalized, rotation is
+        // degrees, inner ratio is unitless and opacity values are percentages.
+        (EffectType::Shape, "size" | "corner_radius" | "stroke_width") => ParameterUnit::Pixels,
+        (EffectType::Shape, "position") => ParameterUnit::Normalized,
+        (EffectType::Shape, "fill_opacity" | "opacity") => ParameterUnit::Percent,
+        (EffectType::SolidComposite, "source_opacity" | "opacity") => ParameterUnit::Percent,
+        (EffectType::Shape, "inner_ratio") => ParameterUnit::Unitless,
+        (EffectType::Shape, "rotation") => ParameterUnit::Degrees,
+        (EffectType::LumaKey, "threshold_levels" | "tolerance_levels") => ParameterUnit::Unitless,
+        (EffectType::LumaKey, "edge_thin" | "edge_feather") => ParameterUnit::Pixels,
+        // COL-01: the HDR white point carries nits, exposure carries stops and
+        // the basic/creative/HSL-correction saturation rows are percentages; the
+        // remaining Floats are plain numbers and the Bool/Color rows carry no
+        // unit.
+        (EffectType::IntegratedColor, "basic_hdr_white" | "wheels_hdr_white" | "hdr_range") => {
+            ParameterUnit::Nits
+        }
+        (
+            EffectType::IntegratedColor,
+            "exposure" | "shadow_exposure" | "midtone_exposure" | "highlight_exposure"
+            | "specular_exposure",
+        ) => ParameterUnit::Stops,
+        (EffectType::IntegratedColor, "auto_balance_strength") => ParameterUnit::Percent,
+        (
+            EffectType::IntegratedColor,
+            "basic_saturation"
+            | "look_intensity"
+            | "creative_saturation"
+            | "hsl_correction_saturation",
+        ) => ParameterUnit::Percent,
+        (EffectType::IntegratedColor, _) => ParameterUnit::Unitless,
         _ => ParameterUnit::Unitless,
     }
 }
@@ -3609,29 +6420,161 @@ fn builtin_parameter_id(effect_type: &EffectType, parameter: &str) -> ParameterI
 }
 
 fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
-    let category = effect_type.category_path().into_iter().map(str::to_owned).collect();
-    let definition = EffectDefinition::new(
-        effect_type.key(),
-        builtin_display_name(&effect_type),
-        default_properties_for(effect_type.clone()),
-        EffectColorDomainContract::SCENE_LINEAR,
-    )
-    .with_category(category)
-    .with_execution_contract(builtin_effect_execution_contract(&effect_type));
-    if let Some(graph_preparer) = builtin_graph_preparer_for(&effect_type) {
-        definition.with_prepared_graph_builder(graph_preparer)
-    } else if let Some(graph_builder) = builtin_graph_builder_for(&effect_type) {
-        if matches!(
-            effect_type,
-            EffectType::Qualifier | EffectType::LumaKey | EffectType::ChromaKey
-        ) {
-            definition.with_branching_graph_builder(graph_builder)
-        } else {
-            definition.with_graph_builder(graph_builder)
+    authoring::definition(effect_type)
+}
+
+/// Evaluate the five controls at the exact author time and return the
+/// prepared matte with its independent feather radius.
+pub(crate) fn luma_key_parameters(
+    effect: &EffectNode,
+    time: mondrian_core::TimelineTime,
+) -> Result<(crate::LumaKeyMattePrepared, f32), String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::LumaKey, name);
+        effect
+            .evaluate_parameter(&id, time)
+            .ok_or_else(|| format!("Luma Key {name} could not be evaluated"))
+    };
+    let key_type = match value("key_type")? {
+        PropertyValue::Enum(key) => {
+            crate::LumaKeyType::from_key(&key).map_err(|e| e.to_string())?
         }
-    } else {
-        definition
+        _ => return Err("Luma Key key_type must be an Enum property value".to_owned()),
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(f64::from(number)),
+        _ => Err(format!("Luma Key {name} must be a Float property value")),
+    };
+    let threshold = number("threshold_levels")?;
+    let tolerance = number("tolerance_levels")?;
+    let thin = number("edge_thin")?;
+    let feather = number("edge_feather")?;
+    if !feather.is_finite() || !(0.0..=100.0).contains(&feather) {
+        return Err(format!(
+            "invalid Luma Key edge_feather {feather}: expected a finite value in [0, 100]"
+        ));
     }
+    let prepared = crate::LumaKeyMattePrepared::new(key_type, threshold, tolerance, thin)
+        .map_err(|error| error.to_string())?;
+    Ok((prepared, feather as f32))
+}
+
+/// Evaluate all six key controls at the exact graph time.
+pub(crate) fn chroma_key_parameters(
+    effect: &EffectNode,
+    time: mondrian_core::TimelineTime,
+) -> Result<crate::PreparedChromaKeyWorkbook, String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::ChromaKey, name);
+        effect
+            .evaluate_parameter(&id, time)
+            .ok_or_else(|| format!("Chroma Key {name} could not be evaluated"))
+    };
+    let color = match value("key_color")? {
+        PropertyValue::Color(color) => color,
+        _ => return Err("Chroma Key key_color must be a Color property value".to_owned()),
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(format!("Chroma Key {name} must be a Float property value")),
+    };
+    let similarity = number("similarity")?;
+    let blend = number("blend")?;
+    let threshold = number("threshold")?;
+    let cutoff = number("cutoff")?;
+    let smoothing = match value("smoothing")? {
+        PropertyValue::Enum(key) => key,
+        _ => return Err("Chroma Key smoothing must be an Enum property value".to_owned()),
+    };
+    crate::PreparedChromaKeyWorkbook::new(color, similarity, blend, threshold, cutoff, &smoothing)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn white_balance_parameters(
+    effect: &EffectNode,
+    working_color_space: WorkingColorSpace,
+    time: TimelineTime,
+) -> Result<crate::WhiteBalanceWorkbookGrade, String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::WhiteBalance, name);
+        effect
+            .evaluate_parameter(&id, time)
+            .ok_or_else(|| format!("White Balance {name} could not be evaluated"))
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(format!(
+            "White Balance {name} must be a Float property value"
+        )),
+    };
+    let temperature = number("temperature")?;
+    let tint = number("tint")?;
+    let strength = number("strength")?;
+    let sample = match value("sample_color")? {
+        PropertyValue::Color(color) => [color.r, color.g, color.b],
+        _ => return Err("White Balance sample_color must be a Color property value".to_owned()),
+    };
+    crate::WhiteBalanceWorkbookGrade::new(temperature, tint, strength, sample, working_color_space)
+        .map_err(|error| error.to_string())
+}
+
+/// Evaluate both semi-axes, edge controls and compositing in the owner space.
+pub(crate) fn circle_ellipse_parameters(
+    effect: &EffectNode,
+    context: &EffectEvalContext,
+) -> Result<crate::CircleEllipseV2Grade, String> {
+    let value = |name: &str| {
+        let id = builtin_parameter_id(&EffectType::CircleEllipse, name);
+        effect
+            .evaluate_parameter(&id, context.time)
+            .ok_or_else(|| format!("Circle & Ellipse {name} could not be evaluated"))
+    };
+    let number = |name: &str| match value(name)? {
+        PropertyValue::Float(number) => Ok(number),
+        _ => Err(format!(
+            "Circle & Ellipse {name} must be a Float property value"
+        )),
+    };
+    let center = match value("center")? {
+        PropertyValue::Vec2(point) => [point.x, point.y],
+        _ => return Err("Circle & Ellipse center must be a Vec2 property value".to_owned()),
+    };
+    let edge_mode = match value("edge_mode")? {
+        PropertyValue::Enum(key) => crate::CircleEllipseEdgeMode::from_key(&key)
+            .ok_or_else(|| format!("Circle & Ellipse edge_mode {key} is not a declared option"))?,
+        _ => {
+            return Err("Circle & Ellipse edge_mode must be an Enum property value".to_owned());
+        }
+    };
+    let invert = match value("invert")? {
+        PropertyValue::Bool(value) => value,
+        _ => return Err("Circle & Ellipse invert must be a Bool property value".to_owned()),
+    };
+    let color = match value("color")? {
+        PropertyValue::Color(color) => [color.r, color.g, color.b],
+        _ => return Err("Circle & Ellipse color must be a Color property value".to_owned()),
+    };
+    let blend_mode = match value("blend_mode")? {
+        PropertyValue::Enum(key) => crate::fractal_noise::blend_mode_from_key(&key)
+            .ok_or_else(|| format!("Circle & Ellipse blend_mode {key} is not a declared option"))?,
+        _ => {
+            return Err("Circle & Ellipse blend_mode must be an Enum property value".to_owned());
+        }
+    };
+    crate::CircleEllipseV2Grade::new(
+        center,
+        number("radius")?,
+        number("radius_y")?,
+        edge_mode,
+        number("context_slider")?,
+        number("feather_outer")?,
+        number("feather_inner")?,
+        invert,
+        color,
+        number("opacity")?,
+        blend_mode,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutionContract {
@@ -3652,31 +6595,37 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
     match effect_type {
         EffectType::BasicCorrection
         | EffectType::WhiteBalance
-        | EffectType::ColorWheel
         | EffectType::HdrGrading
         | EffectType::AscCdl
         | EffectType::Curves
         | EffectType::GamutCompression
         | EffectType::HighlightRecovery
-        | EffectType::Qualifier
-        | EffectType::Vignette
-        | EffectType::Crop => EffectExecutionContract {
+        | EffectType::Vignette => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            roi_propagation: if matches!(effect_type, EffectType::Qualifier) {
-                EffectRoiPropagation::Expand {
-                    horizontal_pixels: crate::MAX_QUALIFIER_DENOISE_RADIUS
-                        + (crate::MAX_QUALIFIER_BLUR_RADIUS * 3.0) as u32,
-                    vertical_pixels: crate::MAX_QUALIFIER_DENOISE_RADIUS
-                        + (crate::MAX_QUALIFIER_BLUR_RADIUS * 3.0) as u32,
-                }
-            } else {
-                cpu_linear.roi_propagation
-            },
-            topology: if matches!(effect_type, EffectType::Qualifier) {
-                EffectGraphTopology::GeneralDag
-            } else {
-                cpu_linear.topology
-            },
+            ..cpu_linear
+        },
+        // The legacy four-key dialect narrows to PixelLocal. FullFrame covers
+        // the secondary refinement in three-way grading on both backends.
+        EffectType::ColorWheel => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        // Qualifier is an additive dialect family: legacy 19-key nodes keep a
+        // CPU+GPU Expand{input_halo} contract, while fresh 41/39-key HSL Keyer
+        // nodes emit `QualifierKeyer` (CPU+GPU Float32, FullFrame). The definition
+        // envelope is the union, and per-node dialect narrowing in the compiled
+        // stage binding preserves the old legacy contract and GPU admission.
+        EffectType::Qualifier => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        // Only zoom needs full-frame access. Both hard and feathered cuts are pixel-local.
+        EffectType::Crop => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
         EffectType::Grain => EffectExecutionContract {
@@ -3690,16 +6639,19 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::GaussianBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: finite_kernel_roi_contract(
                 GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS as f32,
             ),
             ..cpu_linear
         },
         EffectType::Sharpen => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: finite_kernel_roi_contract(SHARPEN_BLUR_RADIUS_PIXELS),
             ..cpu_linear
         },
         EffectType::ChromaticAberration => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -3713,7 +6665,9 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::ChromaKey => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The evaluated stage narrows this to the emitted smoothing halo.
+            roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
@@ -3722,7 +6676,909 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             ..cpu_linear
         },
         EffectType::HueSaturationLightness => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Invert => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::BoxBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The authored radius can exceed any bounded expansion, so the
+            // definition-level envelope is a full-frame input. The graph
+            // planner still narrows it per instance from the authored radius.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::FindEdges => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::FIND_EDGES_HALO_PIXELS,
+                vertical_pixels: crate::FIND_EDGES_HALO_PIXELS,
+            },
+            ..cpu_linear
+        },
+        EffectType::Posterize => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Tint => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Vibrance => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Tritone => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::RadialBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Split => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::LinearColorKey => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Extract => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::BrightnessContrast => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Levels => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Ramp => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::VectorMotion | EffectType::Transform => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::CornerPin => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::TurbulentDisplace => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Deband => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Glow => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::FractalNoise => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::ScreenKeyer => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::MatteRefine => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Echo => EffectExecutionContract {
+            // GPU Float32 is admitted only through the finite temporal device
+            // executor, which supplies the cross-time edge of every tap. A
+            // single-frame GPU plan still refuses `TemporalFrameBlend`, so this
+            // admission never turns a history read into a current-frame read.
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::Timewarp | EffectType::PosterizeTime => EffectExecutionContract {
+            // The held instant is a cross-time read, so the same admission rule
+            // as Echo applies: GPU Float32 only through the finite temporal
+            // device executor, which supplies the sampled instant. The base
+            // extent stays unbounded and is narrowed per instance to the
+            // authored step, because the finite executor refuses an unbounded
+            // primary temporal extent.
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::Arithmetic => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::LeaveColor => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::ChangeToColor => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::BroadcastSafe => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::HdrToneMapping => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::RemoveColorMatting => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // One sample in, one sample out: the grade never reads a neighbour,
+            // so the contract keeps the pixel-local ROI default.
+            ..cpu_linear
+        },
+        EffectType::PhotoFilter => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // A point multiply, so the pixel-local ROI default is exact; the
+            // preserve-luminosity rescale reads the same sample only.
+            ..cpu_linear
+        },
+        EffectType::JpegDamage => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // One sample in, one sample out; the position is read-only geometry,
+            // so the pixel-local ROI default is exact.
+            ..cpu_linear
+        },
+        EffectType::PaletteMap => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // One sample in, one sample out: the phase, palette, match and matte
+            // all read the current sample only, so the ROI stays pixel-local.
+            ..cpu_linear
+        },
+        EffectType::Blend | EffectType::Calculations | EffectType::SetChannels => {
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                // Both inputs are sampled at the same output coordinate, so the
+                // pixel-local ROI default stays exact.
+                topology: EffectGraphTopology::GeneralDag,
+                ..cpu_linear
+            }
+        }
+        EffectType::AnaglyphStereo => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Pair and shift modes sample source positions other than the output
+            // pixel, including outside a cropped input, so the whole frame is required.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::CompoundArithmetic => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The operator reads one sample of each input at the same output
+            // coordinate, so the pixel-local ROI default stays exact.
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::CompoundBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The radius reaches up to `max_blur` pixels into the frame, so the
+            // definition-level envelope cannot narrow the input to a tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::Texturize => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The texture is sampled on its own grid, so the differencing
+            // reaches one texel and the tiled placement can wrap anywhere.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::PictureInPicture => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The window resamples the whole frame at an arbitrary offset, so the
+            // definition-level envelope cannot narrow the input to a tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::InnerOuterKey => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The estimate samples the frame at an authored point, so the
+            // definition-level envelope cannot narrow the input to a tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::LinearChain,
+            ..cpu_linear
+        },
+        EffectType::SolidComposite | EffectType::Shape => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The generator decides each output pixel from its own coordinates,
+            // so the definition-level envelope stays pixel-local.
+            ..cpu_linear
+        },
+        EffectType::ChannelCombiner | EffectType::SetMatte => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Both inputs are sampled at the same output coordinate.
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::TimeDisplacement | EffectType::CleanPlate => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::ObjectRemoval => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::DifferenceMatte
+        | EffectType::DisplacementMap
+        | EffectType::VectorBlur
+        | EffectType::CameraLensBlur
+        | EffectType::DepthMatte
+        | EffectType::IdMatte
+        | EffectType::MultiIdMatte
+        | EffectType::ChannelExtract
+        | EffectType::AmbientOcclusion
+        | EffectType::ParticleSystem
+        | EffectType::RadioWaves
+        | EffectType::WaveWorld
+        | EffectType::Fog3D
+        | EffectType::DepthBlur
+        | EffectType::FieldDepth
+        | EffectType::EnvironmentMap
+        | EffectType::SurfaceMap
+        | EffectType::LightingEffects
+        | EffectType::Glass
+        | EffectType::Caustics
+        | EffectType::CardField
+        | EffectType::Shatter
+        | EffectType::Foam
+        | EffectType::VideoCollage => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::Choker => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The alpha morphology reads the whole frame, so the definition-level
+            // envelope cannot narrow the input to a pixel-local tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::TestSignals => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::FourColorGradient => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Checkerboard => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::CellPattern => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Fractal => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Grid => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::CircleEllipse => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::WriteOn => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Stabilizer
+        | EffectType::PointTracker
+        | EffectType::PlanarTracker
+        | EffectType::AutoReframe
+        | EffectType::RollingShutterRepair
+        | EffectType::CameraTracker
+        | EffectType::SphericalStabilizer => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::MaskPathStroke | EffectType::Scribble => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Brush coverage depends on authored geometry, not neighboring source pixels.
+            ..cpu_linear
+        },
+        EffectType::ContourLights => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // A bound input is an auxiliary picture layer, not a mask.
+            topology: EffectGraphTopology::GeneralDag,
+            // Pixel-square boundary tracing depends on the complete scalar raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Stroke => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The band is centred on a contour the kernel has to find by
+            // scanning the whole frame, so the definition-level envelope
+            // cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Fill => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::ColorBalance => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Minimax => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The morphology window can be as wide as the frame, so the
+            // definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::SpillSuppressor => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::ChannelBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // A blur window can be as wide as the frame, so the definition-level
+            // envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Median => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // A median window can be as wide as the frame, so the
+            // definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::DustScratches => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The repair window can be as wide as the frame and the dedicated
+            // spatial pass writes a whole-frame destination, so the
+            // definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::KeyCleaner => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The erosion window reaches 250 pixels in every direction and the
+            // dedicated spatial pass writes a whole-frame destination, so the
+            // definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::BilateralBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::SmartBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The radius reaches 100 pixels in every direction and the gate
+            // reads the source frame during both passes, so the definition-level
+            // envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Deinterlace => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The tap window reaches four retained rows out in both directions,
+            // so the definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Watercolor => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The window reaches up to four pixels out in every direction, so
+            // the definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Scanlines => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The band pattern reads only the pixel's own frame coordinate, so
+            // every output pixel depends on exactly one input pixel.
+            roi_propagation: EffectRoiPropagation::PixelLocal,
+            ..cpu_linear
+        },
+        EffectType::Abstraction => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The blur window and the edge gradient reach a bounded halo of
+            // radius plus one, so the definition-level envelope is the frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Cartoon => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The shade pre-blur and the ink edge pass reach a bounded halo of
+            // the detail radius plus the edge width, so the definition-level
+            // envelope is the whole frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::LightLeak => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The leak reads the pixel's own frame coordinate, its coverage and
+            // the frame seed; no neighbour or history enters the result.
+            determinism: EffectDeterminism::FrameSeeded,
+            roi_propagation: EffectRoiPropagation::PixelLocal,
+            ..cpu_linear
+        },
+        EffectType::Highlight => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The streak ray samples neighbours up to its own length away and
+            // the spatial pass writes a whole-frame destination, so the input
+            // tile cannot be narrowed; each frame is computed from its source.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::ColorDifferenceKey => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The matte is an algebraic function of the pixel's own colour, so
+            // no neighbour or history enters the result.
+            ..cpu_linear
+        },
+        EffectType::CineonConverter => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Each channel is remapped from its own code value, so no neighbour
+            // or history enters the result.
+            ..cpu_linear
+        },
+        EffectType::ChromaticAdaptation => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The matrix works on one pixel at a time, so no neighbour or
+            // history enters the result.
+            ..cpu_linear
+        },
+        EffectType::StarBurst => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Every star is decided from the pixel position and the lattice
+            // hash, so no neighbour or history enters the result.
+            ..cpu_linear
+        },
+        EffectType::OcioColorSpaceTransform | EffectType::ColorProfileConverter => {
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                resource_lifetime: EffectResourceLifetime::PreparedProgram,
+                ..cpu_linear
+            }
+        }
+        EffectType::ColorSpaceTransform => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Every output channel is a function of the same input pixel, the
+            // authored spaces and the mapping settings.
+            ..cpu_linear
+        },
+        EffectType::AcesTransform => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Every output channel is a function of the same input pixel, the
+            // authored ACES version, transforms and tone controls.
+            ..cpu_linear
+        },
+        EffectType::LightSweep => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The beam is evaluated from the same pixel, the authored geometry
+            // and intensities, so no neighbour or history enters the result.
+            ..cpu_linear
+        },
+        EffectType::Beam => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The beam is evaluated from the same pixel, its authored endpoints
+            // and its controls, so no neighbour or history enters the result.
+            ..cpu_linear
+        },
+        EffectType::Strobe => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The flash is evaluated from the same pixel and the authored
+            // controls, so no neighbour or history enters the result.
+            ..cpu_linear
+        },
+        EffectType::RadialShadow => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Each output samples the source at a point projected towards the
+            // light and, once softness is authored, a disc around it, so an
+            // input tile cannot be narrowed; the result is still a pure
+            // function of the current frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::FilmLook => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The grain, the halation bloom and the glow read a fixed 13-pixel
+            // halo, so an input tile grows by that fixed envelope; the result
+            // is a pure function of the current frame and its seed.
+            roi_propagation: EffectRoiPropagation::PixelLocal,
+            ..cpu_linear
+        },
+        EffectType::LightRays | EffectType::ZoomBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Each output walks a ray away from the centre, so the furthest tap
+            // can land anywhere up to the frame diagonal; an input tile cannot
+            // be narrowed, though the result is still a pure function of the
+            // current frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Paint
+        | EffectType::Liquify
+        | EffectType::FilmDamage
+        | EffectType::AdvancedLightning
+        | EffectType::DeadPixelFixer => {
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                // These passes derive their geometry from the full source raster.
+                roi_propagation: EffectRoiPropagation::FullFrame,
+                ..cpu_linear
+            }
+        }
+        EffectType::PageTurn => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Every output can sample the folded half of the frame, the lifted
+            // back page or the far side of the fold, so an input tile cannot be
+            // narrowed; the result is still a pure function of the current
+            // frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::ChromaticAberrationRemoval => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The optical centre and reference radius use the full source grid.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Basic3D
+        | EffectType::CameraView
+        | EffectType::BlankingFill
+        | EffectType::GrowBounds
+        | EffectType::Smear
+        | EffectType::Reshape
+        | EffectType::VrConverter
+        | EffectType::DetailPreservingUpscale => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::SelectiveColor => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The effect reads the whole sample to resolve ink, and the
+            // dedicated spatial pass writes a whole-frame destination, so the
+            // definition-level envelope cannot narrow the input tile.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::ColorOffset => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Equalize => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Equalization histograms and applies over the complete raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::AutoCorrect => EffectExecutionContract {
+            // Auto Correct histograms and applies over the complete raster. The
+            // static definition floor is unbounded because a temporal-capable
+            // instance specialises its finite symmetric owner-duration span in
+            // prepared.rs, while a static instance narrows to CURRENT_FRAME.
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::PaintBucket => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // The flood fill reads the complete raster before writing any pixel.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::PixelBurst => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Tiles can leave and re-enter the frame, so the complete raster is a dependency.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::SphereGrid => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Every cell mean and every ball's coverage is derived from the whole frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Plasma => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // A generator synthesizes every output pixel and reads no input image.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Bulge => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Flip => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Ripple => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::WaveWarp => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::LensDistortion => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::LensFlare => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::PolarCoordinates => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Mirror => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Convolution => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::CONVOLUTION_HALO_PIXELS,
+                vertical_pixels: crate::CONVOLUTION_HALO_PIXELS,
+            },
+            ..cpu_linear
+        },
+        EffectType::Offset => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Noise => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::Spherize => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Magnify => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Dent => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Warp => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::GridWarp => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::BezierWarp => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::VrRotateSphere => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::VrSphereToPlane => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::VrProject2D => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::WireRemoval => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::RoughenEdges => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::EyedropperFill => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Twirl => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Mosaic => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Kaleidoscope => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Scatter => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::BrushStrokes => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Bevel => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::BEVEL_HALO_PIXELS,
+                vertical_pixels: crate::BEVEL_HALO_PIXELS,
+            },
+            ..cpu_linear
+        },
+        EffectType::MotionTile => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Threshold => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::ColorEmboss => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::COLOR_EMBOSS_HALO_PIXELS,
+                vertical_pixels: crate::COLOR_EMBOSS_HALO_PIXELS,
+            },
+            ..cpu_linear
+        },
+        EffectType::Emboss => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::EMBOSS_HALO_PIXELS,
+                vertical_pixels: crate::EMBOSS_HALO_PIXELS,
+            },
+            ..cpu_linear
+        },
+        EffectType::DropShadow => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::ChannelMixer => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::DirectionalBlur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::Expand {
+                horizontal_pixels: crate::directional_blur::MAX_HALO,
+                vertical_pixels: crate::directional_blur::MAX_HALO,
+            },
+            ..cpu_linear
+        },
+        EffectType::ShiftChannels => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::BlackAndWhite => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::HueSaturation => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::UnsharpMask => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Same bounded-expansion envelope as the Gaussian blur it compares
+            // against; the radius parameter is capped at 500 pixels.
+            roi_propagation: finite_kernel_roi_contract(
+                crate::unsharp_mask::UNSHARP_MASK_AUTHOR_MAX_RADIUS_PIXELS,
+            ),
+            ..cpu_linear
+        },
+        EffectType::Denoise => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::MotionBlur | EffectType::MotionDeblur => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Deflicker => EffectExecutionContract {
+            // The finite per-instance extent comes from the Deflicker node's
+            // reference offset and owner history span. The static Definition
+            // contract keeps the same unbounded floor as Echo so a sampled
+            // evaluation can preserve identical stage contracts.
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::SimpleWireRemoval => EffectExecutionContract {
+            // Preparation narrows this floor to the current frame or an
+            // owner-bounded envelope for the Frame Offset style.
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::ColorCompressor | EffectType::GamutMapping => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            ..cpu_linear
+        },
+        EffectType::IntegratedColor => EffectExecutionContract {
+            resource_lifetime: EffectResourceLifetime::PreparedProgram,
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
     }
@@ -3735,718 +7591,115 @@ fn finite_kernel_roi_contract(radius: f32) -> EffectRoiPropagation {
     EffectRoiPropagation::Expand { horizontal_pixels: halo, vertical_pixels: halo }
 }
 
-fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPreparer> {
-    if !matches!(effect_type, EffectType::Lut3D) {
-        return None;
-    }
-    let processing_space_id = builtin_parameter_id(effect_type, "processing_space");
-    let path_id = builtin_parameter_id(effect_type, "path");
-    let intensity_id = builtin_parameter_id(effect_type, "intensity");
-    Some(Arc::new(move |effect, _working_color_space, resources| {
-        let processing_key = effect
-            .evaluate_enum_parameter(&processing_space_id, TimelineTime::ZERO)
-            .unwrap_or_else(|| "unassigned".to_owned());
-        let Some(processing_domain) = lut_processing_domain(&processing_key) else {
-            return Err(EffectGraphBuildError::ResourceUnavailable {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                parameter_id: processing_space_id.clone(),
-                recovery: EffectResourceRecovery::AuthorEdit,
-                reason: "LUT processing color space is unassigned".to_owned(),
-            });
+fn blanking_fill_graph_builder(kind: &EffectType) -> EffectGraphBuilder {
+    let id = |field| builtin_parameter_id(kind, field);
+    let number_ids = [
+        "source_zoom",
+        "expand",
+        "aspect",
+        "blend_edges",
+        "background_blur",
+        "fade",
+        "shadow_strength",
+        "shadow_angle",
+        "shadow_distance",
+        "shadow_blur",
+    ]
+    .map(id);
+    let crop = ["crop_left", "crop_top", "crop_right", "crop_bottom"].map(id);
+    let stretch = [
+        "stretch_left",
+        "stretch_top",
+        "stretch_right",
+        "stretch_bottom",
+    ]
+    .map(id);
+    let crop_split = ["split_lr", "split_tb"].map(id);
+    let stretch_split = ["stretch_split_lr", "stretch_split_tb"].map(id);
+    let center = id("center");
+    let mode = id("zoom_mode");
+    let fade_color = id("fade_color");
+    let shadow_color = id("shadow_color");
+    Arc::new(move |effect, context, graph| {
+        let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+            effect_key: effect.effect_type.key(),
+            effect_id: effect.id,
+            reason,
         };
-        let Some(ParameterResourceReference::ExternalFile { path }) =
-            effect.evaluate_resource_parameter(&path_id, TimelineTime::ZERO)
-        else {
-            return Err(EffectGraphBuildError::ResourceUnavailable {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                parameter_id: path_id.clone(),
-                recovery: EffectResourceRecovery::AuthorEdit,
-                reason: "resource is not bound to an external LUT file".to_string(),
-            });
+        let read = |id: &ParameterId| effect.evaluate_parameter(id, context.time);
+        let number = |id: &ParameterId, default| match read(id) {
+            Some(PropertyValue::Float(value)) => Ok(value),
+            Some(PropertyValue::Int(value)) => Ok(value as f32),
+            Some(_) => Err(invalid(format!("{} must be a number", id.as_str()))),
+            None => Ok(default),
         };
-        let path = path.into_native_path().map_err(|error| {
-            EffectGraphBuildError::ResourceUnavailable {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                parameter_id: path_id.clone(),
-                recovery: EffectResourceRecovery::AuthorEdit,
-                reason: error.to_string(),
-            }
-        })?;
-        if !path.is_absolute() {
-            return Err(EffectGraphBuildError::ResourceUnavailable {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                parameter_id: path_id.clone(),
-                recovery: EffectResourceRecovery::AuthorEdit,
-                reason: "LUT resource has no absolute Project directory owner".into(),
-            });
+        let boolean = |id: &ParameterId, default| match read(id) {
+            Some(PropertyValue::Bool(value)) => Ok(value),
+            Some(_) => Err(invalid(format!("{} must be a boolean", id.as_str()))),
+            None => Ok(default),
+        };
+        let color = |id: &ParameterId, default| match read(id) {
+            Some(PropertyValue::Color(value)) => Ok([value.r, value.g, value.b, value.a]),
+            Some(_) => Err(invalid(format!("{} must be a color", id.as_str()))),
+            None => Ok(default),
+        };
+        let mut p = crate::BlankingFillParameters::default();
+        for (value, id) in [
+            &mut p.source_zoom,
+            &mut p.expand,
+            &mut p.aspect,
+            &mut p.blend_edges,
+            &mut p.background_blur,
+            &mut p.fade,
+            &mut p.shadow_strength,
+            &mut p.shadow_angle,
+            &mut p.shadow_distance,
+            &mut p.shadow_blur,
+        ]
+        .into_iter()
+        .zip(&number_ids)
+        {
+            *value = number(id, *value)?;
         }
-        let prepared_lut = resources.prepare_cube_lut(&path).map_err(|error| {
-            EffectGraphBuildError::ResourceUnavailable {
-                effect_key: effect.effect_type.key(),
-                effect_id: effect.id,
-                parameter_id: path_id.clone(),
-                recovery: EffectResourceRecovery::ExternalChange,
-                reason: format!("{}: {error}", path.display()),
-            }
-        })?;
-        let fingerprint = *prepared_lut.semantic_fingerprint();
-        let evaluator_lut = Arc::clone(&prepared_lut);
-        let evaluator_intensity_id = intensity_id.clone();
-        let evaluator: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
-            let intensity =
-                effect.evaluate_f32_parameter(&evaluator_intensity_id, context.time, 1.0);
-            if intensity > 1.0e-4 {
-                graph.append_unary_in_domain(
-                    EffectRenderOp::Lut3D { lut: Arc::clone(&evaluator_lut), intensity },
-                    EffectColorDomainContract::preserving(processing_domain),
-                );
-            }
-            Ok(())
-        });
-        Ok(PreparedEffectEvaluator::new(evaluator)
-            .with_retained_resource_bytes(prepared_lut.retained_bytes_estimate())
-            .with_dependency(EffectResourceDependency::CubeLut {
-                path,
-                semantic_fingerprint: fingerprint,
-            }))
-    }))
+        for (value, id) in p.crop.iter_mut().zip(&crop).chain(p.stretch.iter_mut().zip(&stretch)) {
+            *value = number(id, *value)?;
+        }
+        for (value, id) in p
+            .crop_split
+            .iter_mut()
+            .zip(&crop_split)
+            .chain(p.stretch_split.iter_mut().zip(&stretch_split))
+        {
+            *value = boolean(id, *value)?;
+        }
+        p.center = boolean(&center, p.center)?;
+        p.fade_color = color(&fade_color, p.fade_color)?;
+        p.shadow_color = color(&shadow_color, p.shadow_color)?;
+        if let Some(value) = read(&mode) {
+            let PropertyValue::Enum(key) = value else {
+                return Err(invalid("zoom_mode must be a menu value".into()));
+            };
+            p.mode = crate::BlankingFillMode::from_key(&key)
+                .ok_or_else(|| invalid(format!("unknown zoom_mode `{key}`")))?;
+        }
+        let grade = crate::BlankingFillGrade::new(p).map_err(|error| invalid(error.to_string()))?;
+        if !grade.is_identity() {
+            graph.append_unary(EffectRenderOp::BlankingFill { grade });
+        }
+        Ok(())
+    })
 }
 
-fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuilder> {
+fn builtin_display_name(effect_type: &EffectType) -> &str {
+    // Historical library names that differ from the project fallback labels.
     match effect_type {
-        EffectType::BasicCorrection => {
-            let exposure_id = builtin_parameter_id(effect_type, "exposure");
-            let contrast_id = builtin_parameter_id(effect_type, "contrast");
-            let saturation_id = builtin_parameter_id(effect_type, "saturation");
-            Some(Arc::new(move |effect, context, graph| {
-                let exposure = effect.evaluate_f32_parameter(&exposure_id, context.time, 0.0);
-                let contrast = effect.evaluate_f32_parameter(&contrast_id, context.time, 1.0);
-                let saturation = effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0);
-                if exposure.abs() > 1.0e-4
-                    || (contrast - 1.0).abs() > 1.0e-4
-                    || (saturation - 1.0).abs() > 1.0e-4
-                {
-                    graph.append_unary(EffectRenderOp::ColorAdjust {
-                        exposure,
-                        contrast,
-                        saturation,
-                        working_color_space: context.working_color_space,
-                    });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::WhiteBalance => {
-            let temperature_id = builtin_parameter_id(effect_type, "temperature");
-            let tint_id = builtin_parameter_id(effect_type, "tint");
-            Some(Arc::new(move |effect, context, graph| {
-                let temperature = effect.evaluate_f32_parameter(&temperature_id, context.time, 0.0);
-                let tint = effect.evaluate_f32_parameter(&tint_id, context.time, 0.0);
-                let grade =
-                    crate::WhiteBalanceGrade::new(temperature, tint, context.working_color_space)
-                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: error.to_string(),
-                    })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::WhiteBalance { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::ColorWheel => {
-            let offset_id = builtin_parameter_id(effect_type, "offset");
-            let lift_id = builtin_parameter_id(effect_type, "lift");
-            let gamma_id = builtin_parameter_id(effect_type, "gamma");
-            let gain_id = builtin_parameter_id(effect_type, "gain");
-            Some(Arc::new(move |effect, context, graph| {
-                let offset = effect
-                    .evaluate_vec3_parameter(&offset_id, context.time, glam::Vec3::ZERO)
-                    .to_array();
-                let lift = effect
-                    .evaluate_vec3_parameter(&lift_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let gamma = effect
-                    .evaluate_vec3_parameter(&gamma_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let gain = effect
-                    .evaluate_vec3_parameter(&gain_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let grade =
-                    crate::PrimariesGrade::new(offset, lift, gamma, gain).map_err(|error| {
-                        EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
-                        }
-                    })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::Primaries { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::HdrGrading => {
-            let global_exposure_id = builtin_parameter_id(effect_type, "global_exposure");
-            let global_saturation_id = builtin_parameter_id(effect_type, "global_saturation");
-            let global_balance_id = builtin_parameter_id(effect_type, "global_balance");
-            let zone_ids = crate::HdrGradingZone::ALL.map(|zone| {
-                let prefix = zone.parameter_prefix();
-                [
-                    builtin_parameter_id(effect_type, &format!("{prefix}_center")),
-                    builtin_parameter_id(effect_type, &format!("{prefix}_width")),
-                    builtin_parameter_id(effect_type, &format!("{prefix}_exposure")),
-                    builtin_parameter_id(effect_type, &format!("{prefix}_saturation")),
-                    builtin_parameter_id(effect_type, &format!("{prefix}_balance")),
-                ]
-            });
-            Some(Arc::new(move |effect, context, graph| {
-                let zones = std::array::from_fn(|index| {
-                    let zone = crate::HdrGradingZone::ALL[index];
-                    let ids = &zone_ids[index];
-                    crate::HdrZoneControl {
-                        center_stops: effect.evaluate_f32_parameter(
-                            &ids[0],
-                            context.time,
-                            zone.default_center_stops(),
-                        ),
-                        width_stops: effect.evaluate_f32_parameter(
-                            &ids[1],
-                            context.time,
-                            zone.default_width_stops(),
-                        ),
-                        exposure_stops: effect.evaluate_f32_parameter(&ids[2], context.time, 0.0),
-                        saturation: effect.evaluate_f32_parameter(&ids[3], context.time, 1.0),
-                        balance: effect
-                            .evaluate_vec3_parameter(&ids[4], context.time, glam::Vec3::ZERO)
-                            .to_array(),
-                    }
-                });
-                let authoring = crate::HdrGradingAuthoring {
-                    global_exposure_stops: effect.evaluate_f32_parameter(
-                        &global_exposure_id,
-                        context.time,
-                        0.0,
-                    ),
-                    global_saturation: effect.evaluate_f32_parameter(
-                        &global_saturation_id,
-                        context.time,
-                        1.0,
-                    ),
-                    global_balance: effect
-                        .evaluate_vec3_parameter(&global_balance_id, context.time, glam::Vec3::ZERO)
-                        .to_array(),
-                    zones,
-                };
-                let grade = Arc::new(
-                    crate::PreparedHdrGrading::new(authoring, context.working_color_space)
-                        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
-                        })?,
-                );
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::HdrGrading { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::AscCdl => {
-            let slope_id = builtin_parameter_id(effect_type, "slope");
-            let offset_id = builtin_parameter_id(effect_type, "offset");
-            let power_id = builtin_parameter_id(effect_type, "power");
-            let saturation_id = builtin_parameter_id(effect_type, "saturation");
-            Some(Arc::new(move |effect, context, graph| {
-                let slope = effect
-                    .evaluate_vec3_parameter(&slope_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let offset = effect
-                    .evaluate_vec3_parameter(&offset_id, context.time, glam::Vec3::ZERO)
-                    .to_array();
-                let power = effect
-                    .evaluate_vec3_parameter(&power_id, context.time, glam::Vec3::ONE)
-                    .to_array();
-                let saturation = effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0);
-                let grade =
-                    crate::AscCdlGrade::new(slope, offset, power, saturation).map_err(|error| {
-                        EffectGraphBuildError::InvalidAuthorState {
-                            effect_key: effect.effect_type.key(),
-                            effect_id: effect.id,
-                            reason: error.to_string(),
-                        }
-                    })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::AscCdl { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::Curves => {
-            let mode_id = builtin_parameter_id(effect_type, "mode");
-            let ids = [
-                "master",
-                "red",
-                "green",
-                "blue",
-                "hue_vs_hue",
-                "hue_vs_saturation",
-                "hue_vs_luma",
-                "luma_vs_saturation",
-                "saturation_vs_saturation",
-                "saturation_vs_luma",
-            ]
-            .map(|parameter| builtin_parameter_id(effect_type, parameter));
-            Some(Arc::new(move |effect, context, graph| {
-                let identity = NormalizedCurve::identity();
-                let neutral = NormalizedCurve::flat(0.5).map_err(|error| {
-                    EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: error.to_string(),
-                    }
-                })?;
-                let values = std::array::from_fn::<_, 10, _>(|index| {
-                    effect.evaluate_curve_parameter(&ids[index], context.time).unwrap_or_else(
-                        || {
-                            if index < 4 {
-                                identity.clone()
-                            } else {
-                                neutral.clone()
-                            }
-                        },
-                    )
-                });
-                let mode = match effect.evaluate_enum_parameter(&mode_id, context.time).as_deref() {
-                    Some("yrgb") => crate::ColorCurvesMode::YRgb,
-                    _ => crate::ColorCurvesMode::Rgb,
-                };
-                let curves = Arc::new(crate::PreparedColorCurves::new(
-                    crate::ColorCurvesAuthoring {
-                        mode,
-                        master: &values[0],
-                        red: &values[1],
-                        green: &values[2],
-                        blue: &values[3],
-                        hue_vs_hue: &values[4],
-                        hue_vs_saturation: &values[5],
-                        hue_vs_luma: &values[6],
-                        luma_vs_saturation: &values[7],
-                        saturation_vs_saturation: &values[8],
-                        saturation_vs_luma: &values[9],
-                    },
-                    context.working_color_space,
-                ));
-                if !curves.is_identity() {
-                    graph.append_unary(EffectRenderOp::ColorCurves { curves });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::GamutCompression => {
-            let amount_id = builtin_parameter_id(effect_type, "amount");
-            Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 1.0);
-                let grade = crate::GamutCompressionGrade::new(amount, context.working_color_space)
-                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: error.to_string(),
-                    })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::GamutCompression { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::HighlightRecovery => {
-            let threshold_id = builtin_parameter_id(effect_type, "threshold");
-            let rolloff_id = builtin_parameter_id(effect_type, "rolloff");
-            let strength_id = builtin_parameter_id(effect_type, "strength");
-            Some(Arc::new(move |effect, context, graph| {
-                let threshold = effect.evaluate_f32_parameter(&threshold_id, context.time, 1.0);
-                let rolloff = effect.evaluate_f32_parameter(&rolloff_id, context.time, 1.0);
-                let strength = effect.evaluate_f32_parameter(&strength_id, context.time, 1.0);
-                let grade = crate::HighlightRecoveryGrade::new(
-                    threshold,
-                    rolloff,
-                    strength,
-                    context.working_color_space,
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::HighlightRecovery { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::Qualifier => {
-            let mode_id = builtin_parameter_id(effect_type, "mode");
-            let samples_id = builtin_parameter_id(effect_type, "samples");
-            let hue_center_id = builtin_parameter_id(effect_type, "hue_center");
-            let hue_width_id = builtin_parameter_id(effect_type, "hue_width");
-            let hue_softness_id = builtin_parameter_id(effect_type, "hue_softness");
-            let saturation_low_id = builtin_parameter_id(effect_type, "saturation_low");
-            let saturation_high_id = builtin_parameter_id(effect_type, "saturation_high");
-            let saturation_softness_id = builtin_parameter_id(effect_type, "saturation_softness");
-            let luminance_low_id = builtin_parameter_id(effect_type, "luminance_low");
-            let luminance_high_id = builtin_parameter_id(effect_type, "luminance_high");
-            let luminance_softness_id = builtin_parameter_id(effect_type, "luminance_softness");
-            let tolerance_id = builtin_parameter_id(effect_type, "three_d_tolerance");
-            let three_d_softness_id = builtin_parameter_id(effect_type, "three_d_softness");
-            let denoise_radius_id = builtin_parameter_id(effect_type, "denoise_radius");
-            let blur_radius_id = builtin_parameter_id(effect_type, "blur_radius");
-            let clean_black_id = builtin_parameter_id(effect_type, "clean_black");
-            let clean_white_id = builtin_parameter_id(effect_type, "clean_white");
-            let invert_id = builtin_parameter_id(effect_type, "invert");
-            let matte_preview_id = builtin_parameter_id(effect_type, "matte_preview");
-            Some(Arc::new(move |effect, context, graph| {
-                let samples = effect
-                    .evaluate_qualifier_samples_parameter(&samples_id, context.time)
-                    .unwrap_or_else(mondrian_core::automation::QualifierSampleSet::green_screen);
-                let mode = match effect.evaluate_enum_parameter(&mode_id, context.time).as_deref() {
-                    Some("three_dimensional") => crate::QualifierMode::ThreeDimensional,
-                    _ => crate::QualifierMode::Hsl,
-                };
-                let denoise_radius =
-                    match effect.evaluate_parameter(&denoise_radius_id, context.time) {
-                        Some(PropertyValue::Int(value)) => {
-                            value.clamp(0, i64::from(crate::MAX_QUALIFIER_DENOISE_RADIUS)) as u32
-                        }
-                        _ => 0,
-                    };
-                let prepared = crate::PreparedQualifier::new(
-                    crate::QualifierAuthoring {
-                        mode,
-                        hue_center_degrees: effect.evaluate_f32_parameter(
-                            &hue_center_id,
-                            context.time,
-                            120.0,
-                        ),
-                        hue_width_degrees: effect.evaluate_f32_parameter(
-                            &hue_width_id,
-                            context.time,
-                            80.0,
-                        ),
-                        hue_softness_degrees: effect.evaluate_f32_parameter(
-                            &hue_softness_id,
-                            context.time,
-                            20.0,
-                        ),
-                        saturation_low: effect.evaluate_f32_parameter(
-                            &saturation_low_id,
-                            context.time,
-                            0.2,
-                        ),
-                        saturation_high: effect.evaluate_f32_parameter(
-                            &saturation_high_id,
-                            context.time,
-                            1.0,
-                        ),
-                        saturation_softness: effect.evaluate_f32_parameter(
-                            &saturation_softness_id,
-                            context.time,
-                            0.1,
-                        ),
-                        luminance_low: effect.evaluate_f32_parameter(
-                            &luminance_low_id,
-                            context.time,
-                            0.0,
-                        ),
-                        luminance_high: effect.evaluate_f32_parameter(
-                            &luminance_high_id,
-                            context.time,
-                            1.0,
-                        ),
-                        luminance_softness: effect.evaluate_f32_parameter(
-                            &luminance_softness_id,
-                            context.time,
-                            0.1,
-                        ),
-                        samples: (mode == crate::QualifierMode::ThreeDimensional)
-                            .then_some(&samples),
-                        three_d_tolerance: effect.evaluate_f32_parameter(
-                            &tolerance_id,
-                            context.time,
-                            0.12,
-                        ),
-                        three_d_softness: effect.evaluate_f32_parameter(
-                            &three_d_softness_id,
-                            context.time,
-                            0.08,
-                        ),
-                        denoise_radius,
-                        blur_radius: effect.evaluate_f32_parameter(
-                            &blur_radius_id,
-                            context.time,
-                            0.0,
-                        ),
-                        clean_black: effect.evaluate_f32_parameter(
-                            &clean_black_id,
-                            context.time,
-                            0.0,
-                        ),
-                        clean_white: effect.evaluate_f32_parameter(
-                            &clean_white_id,
-                            context.time,
-                            0.0,
-                        ),
-                    },
-                    context.working_color_space,
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                let invert = matches!(
-                    effect.evaluate_parameter(&invert_id, context.time),
-                    Some(PropertyValue::Bool(true))
-                );
-                let matte_preview = matches!(
-                    effect.evaluate_parameter(&matte_preview_id, context.time),
-                    Some(PropertyValue::Bool(true))
-                );
-                let source = graph.current_output();
-                let matte = graph.append_unary_in_domain(
-                    EffectRenderOp::Qualifier { qualifier: Arc::new(prepared) },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::SceneLinearRgb,
-                        output: EffectColorDomain::AlphaMask,
-                    },
-                );
-                let output = if matte_preview {
-                    graph.append_unary_in_domain(
-                        EffectRenderOp::MattePreview { invert },
-                        EffectColorDomainContract {
-                            input: EffectColorDomain::AlphaMask,
-                            output: EffectColorDomain::SceneLinearRgb,
-                        },
-                    )
-                } else {
-                    graph.add_mask(source, matte, invert, crate::MaskOp::Add)
-                };
-                graph.set_current_output(output);
-                Ok(())
-            }))
-        }
-        EffectType::LumaKey => {
-            let threshold_id = builtin_parameter_id(effect_type, "threshold");
-            let softness_id = builtin_parameter_id(effect_type, "softness");
-            let invert_id = builtin_parameter_id(effect_type, "invert");
-            Some(Arc::new(move |effect, context, graph| {
-                let threshold = effect.evaluate_f32_parameter(&threshold_id, context.time, 0.5);
-                let softness = effect.evaluate_f32_parameter(&softness_id, context.time, 0.1);
-                let qualifier = crate::PreparedQualifier::new(
-                    crate::QualifierAuthoring {
-                        mode: crate::QualifierMode::Hsl,
-                        hue_center_degrees: 0.0,
-                        hue_width_degrees: 360.0,
-                        hue_softness_degrees: 0.0,
-                        saturation_low: 0.0,
-                        saturation_high: 1.0,
-                        saturation_softness: 0.0,
-                        luminance_low: threshold,
-                        luminance_high: 1.0,
-                        luminance_softness: softness,
-                        samples: None,
-                        three_d_tolerance: 0.0,
-                        three_d_softness: 0.0,
-                        denoise_radius: 0,
-                        blur_radius: 0.0,
-                        clean_black: 0.0,
-                        clean_white: 0.0,
-                    },
-                    context.working_color_space,
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                let invert = matches!(
-                    effect.evaluate_parameter(&invert_id, context.time),
-                    Some(PropertyValue::Bool(true))
-                );
-                let source = graph.current_output();
-                let matte = graph.append_unary_in_domain(
-                    EffectRenderOp::Qualifier { qualifier: Arc::new(qualifier) },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::SceneLinearRgb,
-                        output: EffectColorDomain::AlphaMask,
-                    },
-                );
-                let output = graph.add_mask(source, matte, invert, crate::MaskOp::Add);
-                graph.set_current_output(output);
-                Ok(())
-            }))
-        }
-        EffectType::ChromaKey => {
-            let color_id = builtin_parameter_id(effect_type, "key_color");
-            let similarity_id = builtin_parameter_id(effect_type, "similarity");
-            let blend_id = builtin_parameter_id(effect_type, "blend");
-            let invert_id = builtin_parameter_id(effect_type, "invert");
-            Some(Arc::new(move |effect, context, graph| {
-                let Some(PropertyValue::Color(color)) =
-                    effect.evaluate_parameter(&color_id, context.time)
-                else {
-                    return Err(EffectGraphBuildError::InvalidAuthorState {
-                        effect_key: effect.effect_type.key(),
-                        effect_id: effect.id,
-                        reason: "Chroma Key requires a color parameter".to_owned(),
-                    });
-                };
-                let keyer = crate::PreparedChromaKey::new(
-                    color,
-                    effect.evaluate_f32_parameter(&similarity_id, context.time, 0.2),
-                    effect.evaluate_f32_parameter(&blend_id, context.time, 0.1),
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                let keep_key_color = matches!(
-                    effect.evaluate_parameter(&invert_id, context.time),
-                    Some(PropertyValue::Bool(true))
-                );
-                let source = graph.current_output();
-                let matte = graph.append_unary_in_domain(
-                    EffectRenderOp::ChromaKey { keyer },
-                    EffectColorDomainContract {
-                        input: EffectColorDomain::SceneLinearRgb,
-                        output: EffectColorDomain::AlphaMask,
-                    },
-                );
-                let output = graph.add_mask(source, matte, !keep_key_color, crate::MaskOp::Add);
-                graph.set_current_output(output);
-                Ok(())
-            }))
-        }
-        EffectType::HueSaturationLightness => {
-            let hue_id = builtin_parameter_id(effect_type, "hue");
-            let saturation_id = builtin_parameter_id(effect_type, "saturation");
-            let lightness_id = builtin_parameter_id(effect_type, "lightness");
-            Some(Arc::new(move |effect, context, graph| {
-                let grade = crate::HslGrade::new(
-                    effect.evaluate_f32_parameter(&hue_id, context.time, 0.0),
-                    effect.evaluate_f32_parameter(&saturation_id, context.time, 1.0),
-                    effect.evaluate_f32_parameter(&lightness_id, context.time, 0.0),
-                )
-                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
-                    effect_key: effect.effect_type.key(),
-                    effect_id: effect.id,
-                    reason: error.to_string(),
-                })?;
-                if !grade.is_identity() {
-                    graph.append_unary(EffectRenderOp::HueSaturationLightness { grade });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::Crop => {
-            let left_id = builtin_parameter_id(effect_type, "left");
-            let top_id = builtin_parameter_id(effect_type, "top");
-            let right_id = builtin_parameter_id(effect_type, "right");
-            let bottom_id = builtin_parameter_id(effect_type, "bottom");
-            Some(Arc::new(move |effect, context, graph| {
-                let left = effect.evaluate_f32_parameter(&left_id, context.time, 0.0) / 100.0;
-                let top = effect.evaluate_f32_parameter(&top_id, context.time, 0.0) / 100.0;
-                let right = effect.evaluate_f32_parameter(&right_id, context.time, 0.0) / 100.0;
-                let bottom = effect.evaluate_f32_parameter(&bottom_id, context.time, 0.0) / 100.0;
-                if [left, top, right, bottom].into_iter().any(|inset| inset > 1.0e-6) {
-                    graph.append_unary(EffectRenderOp::Crop { left, top, right, bottom });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::GaussianBlur => {
-            let radius_id = builtin_parameter_id(effect_type, "radius");
-            Some(Arc::new(move |effect, context, graph| {
-                let radius = effect.evaluate_f32_parameter(&radius_id, context.time, 0.0);
-                if radius.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::GaussianBlur { radius });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::Sharpen => {
-            let amount_id = builtin_parameter_id(effect_type, "amount");
-            Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                if amount.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::Sharpen { amount });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::Vignette => {
-            let intensity_id = builtin_parameter_id(effect_type, "intensity");
-            let feather_id = builtin_parameter_id(effect_type, "feather");
-            Some(Arc::new(move |effect, context, graph| {
-                let intensity = effect.evaluate_f32_parameter(&intensity_id, context.time, 0.0);
-                let feather = effect.evaluate_f32_parameter(&feather_id, context.time, 0.65);
-                if intensity.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::Vignette { intensity, feather });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::ChromaticAberration => {
-            let amount_id = builtin_parameter_id(effect_type, "amount");
-            Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                if amount.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::ChromaticAberration { amount });
-                }
-                Ok(())
-            }))
-        }
-        EffectType::Grain => {
-            let amount_id = builtin_parameter_id(effect_type, "amount");
-            Some(Arc::new(move |effect, context, graph| {
-                let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                if amount.abs() > 1.0e-4 {
-                    graph.append_unary(EffectRenderOp::Grain { amount });
-                }
-                Ok(())
-            }))
-        }
-        _ => None,
-    }
-}
-
-fn builtin_display_name(effect_type: &EffectType) -> &'static str {
-    match effect_type {
-        EffectType::BasicCorrection => "基础调色",
-        EffectType::WhiteBalance => "白平衡",
         EffectType::Lut3D => "LUT",
-        EffectType::ColorWheel => "Primaries",
-        EffectType::HdrGrading => "HDR Grading",
-        EffectType::AscCdl => "ASC CDL",
-        EffectType::Curves => "曲线",
-        EffectType::GamutCompression => "色域压缩",
-        EffectType::HighlightRecovery => "高光恢复",
         EffectType::Qualifier => "HSL / 3D Qualifier",
         EffectType::HueSaturationLightness => "HSL",
-        EffectType::Crop => "裁切",
         EffectType::GaussianBlur => "模糊",
-        EffectType::Sharpen => "锐化",
-        EffectType::Vignette => "暗角",
-        EffectType::ChromaticAberration => "色差",
-        EffectType::Grain => "颗粒",
-        EffectType::ChromaKey => "色度抠像",
         EffectType::LumaKey => "亮度键",
         EffectType::External(_) => "外部效果",
+        kind => kind.display_name(),
     }
 }
 
@@ -4475,1785 +7728,7 @@ pub fn effect_display_name(effect_type: &EffectType) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::graph::EffectGraphNodeKind;
-    use mondrian_core::{
-        automation::{
-            Keyframe, PropertyHost, PropertyMutation, PropertyValue, QualifierSample,
-            QualifierSampleOperation, QualifierSampleSet,
-        },
-        TimelineTime, WorkingColorSpace,
-    };
-
-    const TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
-
-    fn tt(frame: i64) -> TimelineTime {
-        TimelineTime::new(frame, 25).expect("valid test time")
-    }
-
-    #[test]
-    fn frame_projection_preserves_exact_native_image_periods_on_sequence_grids() {
-        let geometry = EffectProjectGeometry::new(1, 1, SampleAspectRatio::SQUARE).unwrap();
-        for (rate, start) in [
-            (Rational::new(30000, 1001), 15),
-            (Rational::new(24000, 1001), 9),
-            (Rational::new(60000, 1001), -15),
-            (Rational::new(60, 1), 123),
-        ] {
-            let first = TimelineTime::new(start * rate.den, rate.num).unwrap();
-            let period = TimelineTime::new(rate.den, rate.num).unwrap();
-            let range = TimelineTimeRange::new(first, period).unwrap();
-            let context = EffectFrameContext::new(rate, geometry, range).unwrap();
-            assert_eq!(context.available_frames().unwrap(), (start, start));
-            for quarter in -1..=4 {
-                let coordinate = 4 * start + quarter;
-                let time = TimelineTime::new(coordinate * rate.den, 4 * rate.num).unwrap();
-                let projected = context.frame_coordinate(time);
-                assert_eq!(projected, coordinate as f64 / 4.0, "{rate:?} at {time:?}");
-                assert_eq!(
-                    projected >= start as f64 && projected < (start + 1) as f64,
-                    range.contains(time).unwrap(),
-                    "exact image-period ownership must survive Double lowering"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn project_geometry_validates_external_coordinates_without_raster_limits() {
-        assert_eq!(
-            EffectProjectGeometry::new(0, 7, SampleAspectRatio::SQUARE),
-            Err(EffectProjectGeometryError::EmptyExtent)
-        );
-        assert_eq!(
-            EffectProjectGeometry::new(10, 0, SampleAspectRatio::SQUARE),
-            Err(EffectProjectGeometryError::EmptyExtent)
-        );
-        let parse = |width, height, numerator, denominator| {
-            serde_json::from_value::<EffectProjectGeometry>(serde_json::json!({
-                "width": width, "height": height,
-                "pixel_aspect_ratio": {"numerator": numerator, "denominator": denominator}
-            }))
-        };
-        assert!(parse(10, 7, 0, 1).is_err());
-        assert!(parse(10, 7, 1, 0).is_err());
-        assert!(parse(0, 7, 1, 1).is_err());
-        let geometry = parse(10, 7, 4, 2).expect("equivalent ratios normalize");
-        assert_eq!(geometry.canonical_size(), [20.0, 7.0]);
-        assert_eq!(
-            geometry.pixel_aspect_ratio(),
-            SampleAspectRatio::new(2, 1).unwrap()
-        );
-        let mut wire = serde_json::to_value(geometry).expect("geometry wire");
-        assert_eq!(
-            serde_json::from_value::<EffectProjectGeometry>(wire.clone()).unwrap(),
-            geometry
-        );
-        wire["offset"] = serde_json::json!([1, 0]);
-        assert!(serde_json::from_value::<EffectProjectGeometry>(wire).is_err());
-        let huge = EffectProjectGeometry::new(
-            u32::MAX,
-            u32::MAX,
-            SampleAspectRatio::new(u32::MAX, 1).unwrap(),
-        )
-        .expect("coordinates are not allocation");
-        assert!(huge.canonical_size().iter().all(|v| v.is_finite()));
-        let invalid_ratio: SampleAspectRatio =
-            serde_json::from_value(serde_json::json!({"numerator": 1, "denominator": 0})).unwrap();
-        assert_eq!(
-            EffectProjectGeometry::new(10, 7, invalid_ratio),
-            Err(EffectProjectGeometryError::InvalidPixelAspectRatio)
-        );
-    }
-
-    #[test]
-    fn frame_context_covers_subframe_clip_range_without_dropping_it() {
-        let range = TimelineTimeRange::new(
-            TimelineTime::new(1, 100).expect("start"),
-            TimelineTime::new(1, 100).expect("duration"),
-        )
-        .expect("short range");
-        let context = EffectFrameContext::new(
-            Rational::FPS_25,
-            EffectProjectGeometry::new(10, 7, SampleAspectRatio::SQUARE).unwrap(),
-            range,
-        )
-        .expect("subframe range remains renderable");
-        assert_eq!(context.available_frames().expect("frame bounds"), (0, 0));
-        assert_eq!(context.frame_coordinate(range.start), 0.25);
-
-        let ntsc = EffectFrameContext::new(
-            Rational::FPS_23976,
-            EffectProjectGeometry::new(10, 7, SampleAspectRatio::new(4, 3).expect("sample aspect"))
-                .unwrap(),
-            TimelineTimeRange::new(
-                TimelineTime::ZERO,
-                TimelineTime::new(1001, 24000).expect("one frame"),
-            )
-            .expect("frame range"),
-        )
-        .expect("NTSC context");
-        assert_eq!(ntsc.available_frames().expect("NTSC bounds"), (0, 0));
-        assert_eq!(
-            ntsc.frame_coordinate(ntsc.available_range().end().expect("end")),
-            1.0
-        );
-        assert_eq!(ntsc.pixel_aspect_ratio().to_f64(), 4.0 / 3.0);
-    }
-
-    fn test_extension_execution_contract() -> EffectExecutionContract {
-        EffectExecutionContract {
-            execution_modes: crate::EffectExecutionModes::CPU_F32,
-            determinism: crate::EffectDeterminism::Deterministic,
-            state_model: crate::EffectStateModel::Stateless,
-            temporal_input: crate::EffectTemporalInputExtent::CURRENT_FRAME,
-            roi_propagation: crate::EffectRoiPropagation::PixelLocal,
-            resource_lifetime: crate::EffectResourceLifetime::Frame,
-            topology: crate::EffectGraphTopology::LinearChain,
-        }
-    }
-
-    fn test_custom_execution_contract() -> EffectExecutionContract {
-        EffectExecutionContract {
-            roi_propagation: crate::EffectRoiPropagation::UnknownRequiresFullFrame,
-            execution_modes: crate::EffectExecutionModes::CPU_U8,
-            ..test_extension_execution_contract()
-        }
-    }
-
-    #[test]
-    fn authored_float_custom_backend_executes_through_compiled_graph() {
-        let extension_type = EffectType::External("plugin.test.float.custom_backend".to_owned());
-        register_effect_definition(
-            EffectDefinition::new(
-                extension_type.key(),
-                "Float Custom",
-                PropertyBag::default(),
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(EffectExecutionContract {
-                roi_propagation: crate::EffectRoiPropagation::UnknownRequiresFullFrame,
-                ..test_extension_execution_contract()
-            })
-            .with_custom_float_render_backend(
-                Arc::new(|_, _| Ok(Some(serde_json::json!({ "gain": 0.25 })))),
-                None,
-                EffectCachePolicy::Deterministic,
-                Arc::new(|pixels, params, _| {
-                    pixels[0][0] += params["gain"].as_f64().unwrap_or_default() as f32;
-                    Ok(())
-                }),
-            ),
-        )
-        .expect("register float custom effect");
-        let effect = EffectNode::with_defaults(extension_type);
-        let compiled = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile float custom effect");
-        assert!(crate::compiled_effect_graph_supports_rgba_f32(&compiled));
-        assert_eq!(
-            crate::apply_compiled_effect_graph_rgba_f32(
-                crate::EffectFloatFrameView::new(
-                    crate::EffectFrameExtent::new(1, 1),
-                    crate::EffectValueFormat::new(
-                        crate::EffectWorkingPrecision::Float32,
-                        crate::EffectColorDomain::SceneLinearRgb,
-                        mondrian_core::ColorFrameAlpha::StraightCoverage
-                    ),
-                    mondrian_core::ImageSampling::UNIT_SQUARE,
-                    &[[2.0, -0.25, 0.5, 1.0]]
-                ),
-                &compiled,
-                0
-            )
-            .expect("execute float custom effect")
-            .pixels(),
-            vec![[2.25, -0.25, 0.5, 1.0]]
-        );
-    }
-
-    #[test]
-    fn production_instantiation_requires_a_registered_definition_and_forks_owner_identity() {
-        let first =
-            instantiate_effect_node(EffectType::GaussianBlur).expect("registered built-in Effect");
-        let second = instantiate_effect_node(EffectType::GaussianBlur)
-            .expect("second registered built-in Effect");
-        let first_property = first.properties.iter().next().expect("built-in property").1;
-        let second_property = second.properties.iter().next().expect("built-in property").1;
-
-        assert_ne!(first.id, second.id);
-        assert_ne!(first_property.track_id, second_property.track_id);
-        assert_eq!(first_property.descriptor, second_property.descriptor);
-        assert_eq!(
-            first_property.static_value(),
-            second_property.static_value()
-        );
-
-        let missing = EffectType::External("plugin.test.not_registered".to_owned());
-        assert!(matches!(
-            instantiate_effect_node(missing),
-            Err(EffectInstantiationError::DefinitionUnavailable { .. })
-        ));
-    }
-
-    fn emitted_op_contract_violation(
-        key: &str,
-        contract: EffectExecutionContract,
-        op: EffectRenderOp,
-    ) -> crate::EffectExecutionContractViolation {
-        let effect_type = EffectType::External(key.to_owned());
-        register_effect_definition(
-            EffectDefinition::new(
-                effect_type.key(),
-                "Contract Validation",
-                PropertyBag::default(),
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(contract)
-            .with_graph_builder(Arc::new(move |_, _, graph| {
-                graph.append_unary(op.clone());
-                Ok(())
-            })),
-        )
-        .expect("register contract validation definition");
-        match build_effect_render_graph(
-            &[EffectNode::new(effect_type)],
-            TimelineTime::ZERO,
-            TEST_WORKING_SPACE,
-        )
-        .expect_err("optimistic declaration must fail closed")
-        {
-            EffectGraphBuildError::ExecutionContractViolation { violation, .. } => *violation,
-            other => panic!("unexpected graph error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn compile_clip_effect_graph_reuses_static_identity_for_empty_clip() {
-        let first =
-            compile_clip_effect_graph(&[], &[], tt(0), TEST_WORKING_SPACE).expect("identity graph");
-        let second = compile_clip_effect_graph(&[], &[], tt(100), TEST_WORKING_SPACE)
-            .expect("identity graph");
-
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(first.graph().is_identity());
-    }
-
-    #[test]
-    fn compile_clip_effect_graph_reuses_static_identity_for_disabled_effects() {
-        let mut effect = EffectNode::with_defaults(EffectType::GaussianBlur);
-        effect.is_enabled = false;
-
-        let first = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("identity graph");
-        let second =
-            compile_clip_effect_graph(&[], &[], tt(0), TEST_WORKING_SPACE).expect("identity graph");
-
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(first.graph().is_identity());
-    }
-
-    #[test]
-    fn builtin_effect_properties_are_animatable() {
-        let mut effect = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let radius_path = EffectType::GaussianBlur.property_path("radius");
-        effect
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: radius_path.clone(),
-                keyframe: Keyframe::linear(tt(0), PropertyValue::Float(8.0)),
-            })
-            .expect("set start keyframe");
-        effect
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: radius_path.clone(),
-                keyframe: Keyframe::linear(tt(10), PropertyValue::Float(28.0)),
-            })
-            .expect("set end keyframe");
-
-        let value = effect
-            .evaluate_property(&radius_path, tt(5))
-            .and_then(|value| value.as_f32())
-            .expect("evaluate blur");
-        assert!((value - 18.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn builtin_effect_keys_and_property_namespaces_are_canonical() {
-        let builtins = builtin_effect_types();
-        for effect_type in builtins {
-            let key = effect_type.key();
-            let namespace = effect_type.property_namespace();
-            assert_eq!(
-                key.strip_prefix("builtin."),
-                Some(namespace.as_str()),
-                "builtin key and property namespace should stay in lockstep for {effect_type:?}"
-            );
-
-            let properties = default_properties_for(effect_type.clone());
-            let mut parameter_ids = std::collections::BTreeSet::new();
-            for (path, property) in properties.iter() {
-                assert!(
-                    path.starts_with(&format!("effect.{namespace}.")),
-                    "property path {path} should use canonical namespace {namespace}"
-                );
-                assert!(
-                    parameter_ids.insert(property.descriptor.parameter_id().clone()),
-                    "parameter IDs must be unique within {effect_type:?}"
-                );
-                assert!(
-                    property
-                        .descriptor
-                        .parameter_id()
-                        .as_str()
-                        .starts_with(&format!("mondrian.effect.{key}.")),
-                    "built-in parameter identity must be definition-stable"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn effect_library_exposes_only_builtins_with_executable_graphs() {
-        let expected = [
-            EffectType::BasicCorrection,
-            EffectType::WhiteBalance,
-            EffectType::Lut3D,
-            EffectType::ColorWheel,
-            EffectType::AscCdl,
-            EffectType::Curves,
-            EffectType::HdrGrading,
-            EffectType::GamutCompression,
-            EffectType::HighlightRecovery,
-            EffectType::Qualifier,
-            EffectType::LumaKey,
-            EffectType::HueSaturationLightness,
-            EffectType::ChromaKey,
-            EffectType::Crop,
-            EffectType::GaussianBlur,
-            EffectType::Sharpen,
-            EffectType::Vignette,
-            EffectType::ChromaticAberration,
-            EffectType::Grain,
-        ]
-        .into_iter()
-        .map(|effect_type| effect_type.key())
-        .collect::<std::collections::BTreeSet<_>>();
-        let actual = effect_library_types()
-            .into_iter()
-            .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
-            .map(|effect_type| effect_type.key())
-            .collect::<std::collections::BTreeSet<_>>();
-
-        assert_eq!(actual, expected);
-        for effect_type in builtin_effect_types() {
-            assert!(
-                effect_definition(&effect_type)
-                    .expect("built-in definition")
-                    .supports_visual_evaluation(),
-                "{effect_type:?} must have an executable graph"
-            );
-        }
-    }
-
-    #[test]
-    fn luma_key_keeps_bright_or_dark_pixels_with_original_alpha() {
-        let mut effect = instantiate_effect_node(EffectType::LumaKey).expect("Luma Key definition");
-        let input = [[0.02, 0.02, 0.02, 0.5], [2.0, 2.0, 2.0, 0.5]];
-        let compiled = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile Luma Key");
-        assert!(crate::compiled_effect_graph_supports_rgba_f32(&compiled));
-        let output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(2, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &compiled,
-            0,
-        )
-        .expect("execute Luma Key");
-        assert!(output[0][3] <= 1.0e-6);
-        assert!((output[1][3] - 0.5).abs() <= 1.0e-6);
-
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::LumaKey.property_path("invert"),
-                value: PropertyValue::Bool(true),
-            })
-            .expect("retain dark pixels");
-        let inverted = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile inverted Luma Key");
-        let output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(2, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &inverted,
-            0,
-        )
-        .expect("execute inverted Luma Key");
-        assert!((output[0][3] - 0.5).abs() <= 1.0e-6);
-        assert!(output[1][3] <= 1.0e-6);
-    }
-
-    #[test]
-    fn chroma_key_removes_bright_and_shadowed_green_without_keying_black() {
-        let mut effect =
-            instantiate_effect_node(EffectType::ChromaKey).expect("Chroma Key definition");
-        let input = [
-            [0.0, 0.1, 0.0, 0.5],
-            [0.0, 2.0, 0.0, 0.5],
-            [2.0, 0.0, 0.0, 0.5],
-            [0.0, 0.0, 0.0, 0.5],
-        ];
-        let compiled = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile Chroma Key");
-        assert!(crate::compiled_effect_graph_supports_rgba_f32(&compiled));
-        assert!(compiled
-            .execution_envelope()
-            .admit_single_frame_backend(
-                crate::EffectProcessingBackend::Gpu,
-                crate::EffectWorkingPrecision::Float32,
-            )
-            .is_err());
-        let output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(4, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &compiled,
-            0,
-        )
-        .expect("execute Chroma Key");
-        assert!(output[0][3] <= 1.0e-6);
-        assert!(output[1][3] <= 1.0e-6);
-        assert!((output[2][3] - 0.5).abs() <= 1.0e-6);
-        assert!((output[3][3] - 0.5).abs() <= 1.0e-6);
-
-        let saved = serde_json::to_vec(&effect).expect("save Chroma Key author state");
-        let reopened: EffectNode = serde_json::from_slice(&saved).expect("reopen Chroma Key");
-        let reopened_graph = compile_clip_effect_graph(&[reopened], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile reopened Chroma Key");
-        assert_eq!(
-            crate::apply_compiled_effect_graph_rgba_f32(
-                crate::EffectFloatFrameView::new(
-                    crate::EffectFrameExtent::new(4, 1),
-                    crate::EffectValueFormat::new(
-                        crate::EffectWorkingPrecision::Float32,
-                        crate::EffectColorDomain::SceneLinearRgb,
-                        mondrian_core::ColorFrameAlpha::StraightCoverage
-                    ),
-                    mondrian_core::ImageSampling::UNIT_SQUARE,
-                    &input
-                ),
-                &reopened_graph,
-                0
-            )
-            .expect("execute reopened Chroma Key"),
-            output,
-        );
-
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::ChromaKey.property_path("invert"),
-                value: PropertyValue::Bool(true),
-            })
-            .expect("keep key color");
-        let inverted = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile inverted Chroma Key");
-        let output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(4, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &inverted,
-            0,
-        )
-        .expect("execute inverted Chroma Key");
-        assert!((output[0][3] - 0.5).abs() <= 1.0e-6);
-        assert!(output[2][3] <= 1.0e-6);
-
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::ChromaKey.property_path("key_color"),
-                value: PropertyValue::Color(Color::BLACK),
-            })
-            .expect("author black key color");
-        assert!(matches!(
-            compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE),
-            Err(EffectGraphBuildError::InvalidAuthorState { .. })
-        ));
-    }
-
-    #[test]
-    fn authored_hsl_runs_in_float_without_clipping_hdr_or_alpha() {
-        let mut effect =
-            instantiate_effect_node(EffectType::HueSaturationLightness).expect("HSL definition");
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::HueSaturationLightness.property_path("hue"),
-                value: PropertyValue::Float(180.0),
-            })
-            .expect("author HSL hue");
-        let compiled = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile HSL");
-        assert!(crate::compiled_effect_graph_supports_rgba_f32(&compiled));
-        assert!(compiled
-            .execution_envelope()
-            .admit_single_frame_backend(
-                crate::EffectProcessingBackend::Gpu,
-                crate::EffectWorkingPrecision::Float32,
-            )
-            .is_err());
-        assert_eq!(
-            crate::apply_compiled_effect_graph_rgba_f32(
-                crate::EffectFloatFrameView::new(
-                    crate::EffectFrameExtent::new(1, 1),
-                    crate::EffectValueFormat::new(
-                        crate::EffectWorkingPrecision::Float32,
-                        crate::EffectColorDomain::SceneLinearRgb,
-                        mondrian_core::ColorFrameAlpha::StraightCoverage
-                    ),
-                    mondrian_core::ImageSampling::UNIT_SQUARE,
-                    &[[2.0, -1.0, -1.0, 0.4]]
-                ),
-                &compiled,
-                0
-            )
-            .expect("execute HSL")
-            .pixels(),
-            vec![[-1.0, 2.0, 2.0, 0.4]],
-        );
-    }
-
-    #[test]
-    fn color_curves_serialize_rebuild_and_lower_with_stable_structured_parameters() {
-        let mut effect = instantiate_effect_node(EffectType::Curves).expect("Curves definition");
-        assert_eq!(effect.properties.iter().count(), 11);
-        assert!(effect
-            .properties
-            .iter()
-            .map(|(_, property)| property)
-            .filter(|property| matches!(property.static_value(), PropertyValue::Curve(_)))
-            .all(|property| !property.descriptor.schema.is_animatable));
-
-        let mode_path = EffectType::Curves.property_path("mode");
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: mode_path,
-                value: PropertyValue::Enum("yrgb".to_owned()),
-            })
-            .expect("set YRGB mode");
-        let master = NormalizedCurve::new(vec![
-            NormalizedCurvePoint::new(0.0, 0.02),
-            NormalizedCurvePoint::new(0.4, 0.31),
-            NormalizedCurvePoint::new(1.0, 0.96),
-        ])
-        .expect("master curve");
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Curves.property_path("master"),
-                value: PropertyValue::Curve(master.clone()),
-            })
-            .expect("set master curve");
-        let hue_vs_saturation = NormalizedCurve::new(vec![
-            NormalizedCurvePoint::new(0.0, 0.5),
-            NormalizedCurvePoint::new(0.5, 0.58),
-            NormalizedCurvePoint::new(1.0, 0.5),
-        ])
-        .expect("secondary curve");
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Curves.property_path("hue_vs_saturation"),
-                value: PropertyValue::Curve(hue_vs_saturation.clone()),
-            })
-            .expect("set secondary curve");
-
-        let original_addresses = effect
-            .properties
-            .iter()
-            .map(|(_, property)| property)
-            .map(|property| {
-                (
-                    property.track_id,
-                    property.descriptor.parameter_id().clone(),
-                    property.static_value().clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let graph = build_effect_render_graph(&[effect.clone()], tt(0), TEST_WORKING_SPACE)
-            .expect("Curves graph");
-        let curves = graph
-            .nodes
-            .iter()
-            .find_map(|node| match &node.kind {
-                EffectGraphNodeKind::UnaryEffect {
-                    op: EffectRenderOp::ColorCurves { curves },
-                    ..
-                }
-                | EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::ColorCurves { curves },
-                    ..
-                } => Some(curves),
-                _ => None,
-            })
-            .expect("compiled ColorCurves op");
-        assert_eq!(curves.mode(), crate::ColorCurvesMode::YRgb);
-        assert!(!curves.secondary_identity());
-
-        let encoded = serde_json::to_vec(&effect).expect("serialize Curves effect");
-        let decoded: EffectNode = serde_json::from_slice(&encoded).expect("deserialize Curves");
-        let decoded_addresses = decoded
-            .properties
-            .iter()
-            .map(|(_, property)| property)
-            .map(|property| {
-                (
-                    property.track_id,
-                    property.descriptor.parameter_id().clone(),
-                    property.static_value().clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(decoded_addresses, original_addresses);
-
-        let rebuilt = build_effect_render_graph(&[decoded], tt(0), TEST_WORKING_SPACE)
-            .expect("rebuilt Curves graph");
-        let compiled = crate::compile_reference_render_graph(rebuilt).expect("compiled graph");
-        let gpu_plan = crate::lower_effect_graph_to_gpu_plan(&compiled).expect("Curves GPU plan");
-        assert!(matches!(
-            gpu_plan.operations(),
-            [crate::EffectGpuPointOp::ColorCurves { curves }]
-                if curves.mode() == crate::ColorCurvesMode::YRgb
-                    && !curves.secondary_identity()
-        ));
-        let rebuilt_curves = match &gpu_plan.operations()[0] {
-            crate::EffectGpuPointOp::ColorCurves { curves } => curves,
-            _ => unreachable!("asserted ColorCurves operation"),
-        };
-        assert_eq!(
-            rebuilt_curves.semantic_fingerprint(),
-            curves.semantic_fingerprint()
-        );
-        assert!(decoded_addresses
-            .iter()
-            .any(|(_, _, value)| value == &PropertyValue::Curve(master.clone())));
-        assert!(decoded_addresses
-            .iter()
-            .any(|(_, _, value)| value == &PropertyValue::Curve(hue_vs_saturation.clone())));
-    }
-
-    #[test]
-    fn qualifier_is_authorable_domain_typed_topology_sensitive_and_cpu_executable() {
-        let mut effect = instantiate_effect_node(EffectType::Qualifier)
-            .expect("registered Qualifier definition");
-        let samples_id = EffectType::Qualifier.parameter_id("samples").expect("samples ID");
-        let preview_id = EffectType::Qualifier.parameter_id("matte_preview").expect("preview ID");
-        let samples_path = EffectType::Qualifier.property_path("samples");
-        let preview_path = EffectType::Qualifier.property_path("matte_preview");
-        let samples = QualifierSampleSet::new(vec![
-            QualifierSample::new([0.0, 1.0, 0.0], QualifierSampleOperation::Include),
-            QualifierSample::new([1.0, 0.0, 0.0], QualifierSampleOperation::Exclude),
-        ])
-        .expect("valid Include/Exclude samples");
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: samples_path.clone(),
-                value: PropertyValue::QualifierSamples(samples.clone()),
-            })
-            .expect("author Qualifier samples");
-        let sample_property = effect.properties.property(&samples_path).expect("samples property");
-        let sample_track_id = sample_property.track_id;
-        assert_eq!(sample_property.descriptor.parameter_id(), &samples_id);
-        assert!(!sample_property.descriptor.schema.is_animatable);
-        assert_eq!(
-            sample_property.descriptor.schema.cache_impact,
-            ParameterCacheImpact::Value
-        );
-        let preview_property = effect.properties.property(&preview_path).expect("preview property");
-        assert_eq!(preview_property.descriptor.parameter_id(), &preview_id);
-        assert_eq!(
-            preview_property.descriptor.schema.cache_impact,
-            ParameterCacheImpact::Topology
-        );
-
-        let normal =
-            build_effect_render_graph(&[effect.clone()], TimelineTime::ZERO, TEST_WORKING_SPACE)
-                .expect("normal Qualifier graph");
-        let qualifier = normal
-            .nodes
-            .iter()
-            .find_map(|node| match &node.kind {
-                EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::Qualifier { qualifier },
-                    domain_contract,
-                    ..
-                } => Some((*qualifier.semantic_fingerprint(), *domain_contract, node.id)),
-                _ => None,
-            })
-            .expect("Qualifier domain node");
-        assert_ne!(qualifier.0, [0; 32]);
-        assert_eq!(
-            qualifier.1,
-            EffectColorDomainContract {
-                input: EffectColorDomain::SceneLinearRgb,
-                output: EffectColorDomain::AlphaMask,
-            }
-        );
-        assert!(matches!(
-            normal.output.and_then(|output| normal.nodes.get(output.0 as usize)),
-            Some(crate::graph::EffectGraphNode {
-                kind: EffectGraphNodeKind::Mask { mask, .. },
-                ..
-            }) if *mask == qualifier.2
-        ));
-        let normal_compiled =
-            crate::compile_reference_render_graph(normal).expect("compiled normal Qualifier graph");
-        assert_eq!(
-            normal_compiled.domain_plan().node_output_domains[&qualifier.2],
-            EffectColorDomain::AlphaMask
-        );
-        assert!(normal_compiled.domain_plan().blockers.is_empty());
-
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: preview_path,
-                value: PropertyValue::Bool(true),
-            })
-            .expect("enable Matte preview");
-        let preview =
-            build_effect_render_graph(&[effect.clone()], TimelineTime::ZERO, TEST_WORKING_SPACE)
-                .expect("Matte preview graph");
-        assert!(matches!(
-            preview.output.and_then(|output| preview.nodes.get(output.0 as usize)),
-            Some(crate::graph::EffectGraphNode {
-                kind: EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::MattePreview { .. },
-                    domain_contract: EffectColorDomainContract {
-                        input: EffectColorDomain::AlphaMask,
-                        output: EffectColorDomain::SceneLinearRgb,
-                    },
-                    ..
-                },
-                ..
-            })
-        ));
-        let preview_compiled =
-            crate::compile_reference_render_graph(preview).expect("compiled Matte preview graph");
-        assert_ne!(
-            normal_compiled.semantic_fingerprint(),
-            preview_compiled.semantic_fingerprint(),
-            "Matte preview is a topology-changing observation route"
-        );
-        assert!(preview_compiled.domain_plan().blockers.is_empty());
-
-        let input = [
-            [0.0, 1.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0, 1.0],
-            [-0.25, 4.0, 0.15, 0.5],
-        ];
-        let normal_output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(3, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &normal_compiled,
-            0,
-        )
-        .expect("CPU Mask output");
-        assert!(normal_output[0][3] > normal_output[1][3]);
-        assert!(normal_output.iter().flatten().all(|channel| channel.is_finite()));
-        let preview_output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(3, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &preview_compiled,
-            0,
-        )
-        .expect("CPU Matte preview");
-        assert!(preview_output
-            .iter()
-            .all(|pixel| { pixel[0] == pixel[1] && pixel[1] == pixel[2] && pixel[3] == 1.0 }));
-
-        let encoded = serde_json::to_vec(&effect).expect("serialize Qualifier effect");
-        let decoded: EffectNode = serde_json::from_slice(&encoded).expect("deserialize Qualifier");
-        let decoded_property = decoded.properties.property(&samples_path).expect("decoded samples");
-        assert_eq!(decoded.id, effect.id);
-        assert_eq!(decoded_property.track_id, sample_track_id);
-        assert_eq!(decoded_property.descriptor.parameter_id(), &samples_id);
-        assert_eq!(
-            decoded_property.static_value(),
-            &PropertyValue::QualifierSamples(samples)
-        );
-        decoded.validate_author_state().expect("valid decoded Qualifier state");
-        let rebuilt_graph =
-            build_effect_render_graph(&[decoded], TimelineTime::ZERO, TEST_WORKING_SPACE)
-                .expect("rebuilt Qualifier graph");
-        let rebuilt = crate::compile_reference_render_graph(rebuilt_graph)
-            .expect("compiled rebuilt Qualifier graph");
-        assert_eq!(
-            rebuilt.semantic_fingerprint(),
-            preview_compiled.semantic_fingerprint()
-        );
-    }
-
-    #[test]
-    fn primary_grade_effects_animate_serialize_and_rebuild_identically() {
-        let mut white_balance =
-            instantiate_effect_node(EffectType::WhiteBalance).expect("White Balance definition");
-        let temperature_path = EffectType::WhiteBalance.property_path("temperature");
-        white_balance
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: temperature_path.clone(),
-                keyframe: Keyframe::linear(tt(0), PropertyValue::Float(0.0)),
-            })
-            .expect("White Balance start");
-        white_balance
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: temperature_path,
-                keyframe: Keyframe::linear(tt(10), PropertyValue::Float(1.0)),
-            })
-            .expect("White Balance end");
-
-        let mut primaries =
-            instantiate_effect_node(EffectType::ColorWheel).expect("Primaries definition");
-        let offset_path = EffectType::ColorWheel.property_path("offset");
-        primaries
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: offset_path.clone(),
-                keyframe: Keyframe::linear(tt(0), PropertyValue::Vec3(glam::Vec3::ZERO)),
-            })
-            .expect("Primaries start");
-        primaries
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: offset_path,
-                keyframe: Keyframe::linear(
-                    tt(10),
-                    PropertyValue::Vec3(glam::Vec3::new(0.2, -0.1, 0.4)),
-                ),
-            })
-            .expect("Primaries end");
-
-        let mut cdl = instantiate_effect_node(EffectType::AscCdl).expect("ASC CDL definition");
-        let saturation_path = EffectType::AscCdl.property_path("saturation");
-        cdl.apply_property_mutation(PropertyMutation::SetKeyframe {
-            path: saturation_path.clone(),
-            keyframe: Keyframe::linear(tt(0), PropertyValue::Float(1.0)),
-        })
-        .expect("CDL start");
-        cdl.apply_property_mutation(PropertyMutation::SetKeyframe {
-            path: saturation_path,
-            keyframe: Keyframe::linear(tt(10), PropertyValue::Float(0.5)),
-        })
-        .expect("CDL end");
-
-        let effects = vec![white_balance, primaries, cdl];
-        let graph = build_effect_render_graph(&effects, tt(5), TEST_WORKING_SPACE)
-            .expect("animated primary grade graph");
-        let operations = graph
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.kind {
-                EffectGraphNodeKind::UnaryEffect { op, .. }
-                | EffectGraphNodeKind::DomainEffect { op, .. } => Some(op),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert!(matches!(operations[0], EffectRenderOp::WhiteBalance { .. }));
-        let EffectRenderOp::Primaries { grade } = operations[1] else {
-            panic!("expected animated Primaries operation");
-        };
-        assert_eq!(grade.offset(), [0.1, -0.05, 0.2]);
-        let EffectRenderOp::AscCdl { grade } = operations[2] else {
-            panic!("expected animated ASC CDL operation");
-        };
-        assert!((grade.saturation() - 0.75).abs() <= 1.0e-6);
-
-        let encoded = serde_json::to_vec(&effects).expect("serialize primary effects");
-        let decoded: Vec<EffectNode> =
-            serde_json::from_slice(&encoded).expect("deserialize primary effects");
-        let rebuilt = build_effect_render_graph(&decoded, tt(5), TEST_WORKING_SPACE)
-            .expect("rebuild serialized primary grade graph");
-        assert_eq!(
-            EffectRenderPlan { ops: operations.into_iter().cloned().collect() }.signature_hash(),
-            EffectRenderPlan {
-                ops: rebuilt
-                    .nodes
-                    .iter()
-                    .filter_map(|node| match &node.kind {
-                        EffectGraphNodeKind::UnaryEffect { op, .. }
-                        | EffectGraphNodeKind::DomainEffect { op, .. } => Some(op.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            }
-            .signature_hash()
-        );
-    }
-
-    #[test]
-    fn gamut_and_highlight_effects_animate_serialize_and_execute_float32() {
-        let mut gamut =
-            instantiate_effect_node(EffectType::GamutCompression).expect("gamut definition");
-        let amount_path = EffectType::GamutCompression.property_path("amount");
-        gamut
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: amount_path.clone(),
-                keyframe: Keyframe::linear(tt(0), PropertyValue::Float(0.0)),
-            })
-            .expect("gamut start");
-        gamut
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: amount_path,
-                keyframe: Keyframe::linear(tt(10), PropertyValue::Float(1.0)),
-            })
-            .expect("gamut end");
-
-        let mut highlight =
-            instantiate_effect_node(EffectType::HighlightRecovery).expect("highlight definition");
-        let strength_path = EffectType::HighlightRecovery.property_path("strength");
-        highlight
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: strength_path,
-                value: PropertyValue::Float(0.75),
-            })
-            .expect("highlight strength");
-
-        let effects = vec![gamut, highlight];
-        let graph = build_effect_render_graph(&effects, tt(5), WorkingColorSpace::LinearRec2020)
-            .expect("gamut/highlight graph");
-        let compiled = crate::compile_reference_render_graph(graph).expect("compiled graph");
-        let input = [[3.0, -0.4, 0.2, 0.35], [0.5, 0.25, 0.1, 0.8]];
-        let output = crate::apply_compiled_effect_graph_rgba_f32(
-            crate::EffectFloatFrameView::new(
-                crate::EffectFrameExtent::new(2, 1),
-                crate::EffectValueFormat::new(
-                    crate::EffectWorkingPrecision::Float32,
-                    crate::EffectColorDomain::SceneLinearRgb,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                ),
-                mondrian_core::ImageSampling::UNIT_SQUARE,
-                &input,
-            ),
-            &compiled,
-            0,
-        )
-        .expect("float32 execution");
-        assert_eq!(output[0][3], input[0][3]);
-        assert_eq!(output[1][3], input[1][3]);
-        assert_ne!(output[0][..3], input[0][..3]);
-        assert_eq!(output[1], input[1], "below-threshold pixel stays exact");
-        assert!(output.iter().flatten().all(|value| value.is_finite()));
-
-        let encoded = serde_json::to_vec(&effects).expect("serialize effects");
-        let decoded: Vec<EffectNode> =
-            serde_json::from_slice(&encoded).expect("deserialize effects");
-        let rebuilt = crate::compile_reference_render_graph(
-            build_effect_render_graph(&decoded, tt(5), WorkingColorSpace::LinearRec2020)
-                .expect("rebuilt graph"),
-        )
-        .expect("compiled rebuilt graph");
-        assert_eq!(
-            compiled.semantic_fingerprint(),
-            rebuilt.semantic_fingerprint()
-        );
-    }
-
-    #[test]
-    fn crop_author_parameters_are_animatable_and_compile_to_normalized_insets() {
-        let mut effect =
-            instantiate_effect_node(EffectType::Crop).expect("registered Crop definition");
-        let left_path = EffectType::Crop.property_path("left");
-        effect
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: left_path.clone(),
-                keyframe: Keyframe::linear(tt(0), PropertyValue::Float(0.0)),
-            })
-            .expect("set Crop start keyframe");
-        effect
-            .apply_property_mutation(PropertyMutation::SetKeyframe {
-                path: left_path,
-                keyframe: Keyframe::linear(tt(10), PropertyValue::Float(50.0)),
-            })
-            .expect("set Crop end keyframe");
-
-        let graph = build_effect_render_graph(&[effect], tt(5), TEST_WORKING_SPACE)
-            .expect("evaluate animated Crop");
-        let crop = graph.nodes.iter().find_map(|node| match &node.kind {
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::Crop { left, top, right, bottom },
-                ..
-            }
-            | EffectGraphNodeKind::DomainEffect {
-                op: EffectRenderOp::Crop { left, top, right, bottom },
-                ..
-            } => Some((*left, *top, *right, *bottom)),
-            _ => None,
-        });
-
-        assert_eq!(crop, Some((0.25, 0.0, 0.0, 0.0)));
-    }
-
-    #[test]
-    fn builtin_spatial_roi_contract_tracks_author_and_kernel_bounds() {
-        let blur = effect_definition(&EffectType::GaussianBlur).expect("blur definition");
-        let radius_id = builtin_parameter_id(&EffectType::GaussianBlur, "radius");
-        let authored_max = blur
-            .default_properties()
-            .iter()
-            .find(|(_, property)| property.descriptor.parameter_id() == &radius_id)
-            .and_then(|(_, property)| {
-                property
-                    .descriptor
-                    .schema
-                    .numeric
-                    .as_ref()
-                    .and_then(|contracts| contracts.first())
-                    .copied()
-            })
-            .map(|numeric| numeric.hard_range.max)
-            .expect("blur radius hard maximum");
-        assert_eq!(
-            blur.execution_contract().roi_propagation,
-            crate::EffectRoiPropagation::Expand {
-                horizontal_pixels: crate::adjustment::gaussian_blur_input_halo(authored_max as f32)
-                    .expect("finite maximum blur halo"),
-                vertical_pixels: crate::adjustment::gaussian_blur_input_halo(authored_max as f32)
-                    .expect("finite maximum blur halo"),
-            }
-        );
-
-        let sharpen = effect_definition(&EffectType::Sharpen).expect("sharpen definition");
-        assert_eq!(
-            sharpen.execution_contract().roi_propagation,
-            crate::EffectRoiPropagation::Expand {
-                horizontal_pixels: crate::adjustment::gaussian_blur_input_halo(
-                    SHARPEN_BLUR_RADIUS_PIXELS
-                )
-                .expect("finite sharpen halo"),
-                vertical_pixels: crate::adjustment::gaussian_blur_input_halo(
-                    SHARPEN_BLUR_RADIUS_PIXELS
-                )
-                .expect("finite sharpen halo"),
-            }
-        );
-    }
-
-    #[test]
-    fn enabled_lut_without_processing_space_fails_instead_of_guessing_from_file() {
-        let effect = EffectNode::with_defaults(EffectType::Lut3D);
-        let processing_space_id = EffectType::Lut3D
-            .parameter_id("processing_space")
-            .expect("processing-space parameter ID");
-
-        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect_err("unassigned LUT processing space must fail");
-
-        assert!(matches!(
-            &error,
-            EffectGraphBuildError::ResourceUnavailable {
-                effect_key,
-                parameter_id,
-                recovery: EffectResourceRecovery::AuthorEdit,
-                ..
-            } if effect_key == "builtin.lut_3d" && *parameter_id == processing_space_id
-        ));
-        assert!(!error.dependency_refresh_retryable());
-    }
-
-    #[test]
-    fn enabled_lut_with_explicit_space_but_unbound_resource_fails_closed() {
-        let mut effect = EffectNode::with_defaults(EffectType::Lut3D);
-        let processing_space_id = EffectType::Lut3D
-            .parameter_id("processing_space")
-            .expect("processing-space parameter ID");
-        let path_id = EffectType::Lut3D.parameter_id("path").expect("path parameter ID");
-        effect
-            .set_static_value_by_parameter(
-                &processing_space_id,
-                PropertyValue::Enum("scene_linear".to_owned()),
-            )
-            .expect("set processing space");
-
-        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect_err("unbound LUT resource must fail");
-
-        assert!(matches!(
-            &error,
-            EffectGraphBuildError::ResourceUnavailable {
-                parameter_id,
-                recovery: EffectResourceRecovery::AuthorEdit,
-                ..
-            }
-                if *parameter_id == path_id
-        ));
-        assert!(!error.dependency_refresh_retryable());
-    }
-
-    #[test]
-    fn foreign_and_ownerless_lut_paths_require_author_repair() {
-        #[cfg(windows)]
-        let foreign = mondrian_core::NativePath::from_unix_bytes(b"/studio/look.cube".to_vec());
-        #[cfg(not(windows))]
-        let foreign = mondrian_core::NativePath::from_windows_units(
-            r"C:\studio\look.cube".encode_utf16().collect(),
-        );
-        for path in [foreign, std::path::PathBuf::from("relative.cube").into()] {
-            let mut effect = EffectNode::with_defaults(EffectType::Lut3D);
-            effect
-                .set_static_value_by_parameter(
-                    &EffectType::Lut3D.parameter_id("processing_space").expect("id"),
-                    PropertyValue::Enum("scene_linear".into()),
-                )
-                .expect("space");
-            effect
-                .set_static_value_by_parameter(
-                    &EffectType::Lut3D.parameter_id("path").expect("id"),
-                    PropertyValue::Resource(ParameterResourceReference::ExternalFile { path }),
-                )
-                .expect("preserve author intent");
-            let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-                .expect_err("must not open local CWD");
-            assert!(matches!(
-                error,
-                EffectGraphBuildError::ResourceUnavailable {
-                    recovery: EffectResourceRecovery::AuthorEdit,
-                    ..
-                }
-            ));
-            assert!(!error.dependency_refresh_retryable());
-        }
-    }
-
-    #[test]
-    fn bound_missing_lut_is_retryable_external_dependency_failure() {
-        let mut effect = EffectNode::with_defaults(EffectType::Lut3D);
-        let processing_space_id = EffectType::Lut3D
-            .parameter_id("processing_space")
-            .expect("processing-space parameter ID");
-        let path_id = EffectType::Lut3D.parameter_id("path").expect("path parameter ID");
-        let path = std::env::temp_dir().join(format!("mondrian-missing-{}.cube", effect.id));
-        let _ = std::fs::remove_file(&path);
-        effect
-            .set_static_value_by_parameter(
-                &processing_space_id,
-                PropertyValue::Enum("scene_linear".to_owned()),
-            )
-            .expect("set processing space");
-        effect
-            .set_static_value_by_parameter(
-                &path_id,
-                PropertyValue::Resource(ParameterResourceReference::ExternalFile {
-                    path: path.into(),
-                }),
-            )
-            .expect("bind missing LUT path");
-
-        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect_err("bound missing LUT must fail closed");
-
-        assert!(matches!(
-            &error,
-            EffectGraphBuildError::ResourceUnavailable {
-                parameter_id,
-                recovery: EffectResourceRecovery::ExternalChange,
-                ..
-            } if *parameter_id == path_id
-        ));
-        assert!(error.dependency_refresh_retryable());
-    }
-
-    #[test]
-    fn primary_color_graph_identity_includes_sequence_working_space() {
-        let mut effect = EffectNode::with_defaults(EffectType::BasicCorrection);
-        let saturation_id = EffectType::BasicCorrection
-            .parameter_id("saturation")
-            .expect("saturation parameter ID");
-        effect
-            .set_static_value_by_parameter(&saturation_id, PropertyValue::Float(0.5))
-            .expect("set saturation");
-
-        let rec709 = compile_clip_effect_graph(
-            &[effect.clone()],
-            &[],
-            tt(0),
-            WorkingColorSpace::LinearRec709,
-        )
-        .expect("compile Rec.709 graph");
-        let rec2020 =
-            compile_clip_effect_graph(&[effect], &[], tt(0), WorkingColorSpace::LinearRec2020)
-                .expect("compile Rec.2020 graph");
-
-        assert_ne!(rec709.signature_hash(), rec2020.signature_hash());
-    }
-
-    #[test]
-    fn enabled_unknown_extension_effect_fails_instead_of_rendering_identity() {
-        let effect = EffectNode::new(EffectType::External(
-            "plugin.missing.persisted-definition".to_string(),
-        ));
-
-        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect_err("missing extension definition must not render as identity");
-
-        assert!(matches!(
-            error,
-            EffectGraphBuildError::DefinitionUnavailable { effect_key, .. }
-                if effect_key == "plugin.missing.persisted-definition"
-        ));
-    }
-
-    #[test]
-    fn builtin_execution_uses_parameter_identity_and_value_invalidates_graph_signature() {
-        let mut effect = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let radius_id = builtin_parameter_id(&EffectType::GaussianBlur, "radius");
-
-        let mut addressed = PropertyBag::default();
-        for (_, property) in effect.properties.iter() {
-            let mut property = property.clone();
-            property.descriptor.path = "effect.instance.alias_changed".to_string();
-            addressed.upsert(property);
-        }
-        effect.properties = addressed;
-        effect
-            .set_static_value_by_parameter(&radius_id, PropertyValue::Float(4.0))
-            .expect("set radius by stable ID");
-        let first = compile_clip_effect_graph(&[effect.clone()], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile first graph");
-
-        effect
-            .set_static_value_by_parameter(&radius_id, PropertyValue::Float(12.0))
-            .expect("set changed radius by stable ID");
-        let second = compile_clip_effect_graph(&[effect], &[], tt(0), TEST_WORKING_SPACE)
-            .expect("compile second graph");
-
-        assert_ne!(first.signature_hash(), second.signature_hash());
-        let blur_radius = |graph: &CompiledEffectGraph| {
-            graph.graph().nodes.iter().find_map(|node| match &node.kind {
-                EffectGraphNodeKind::UnaryEffect {
-                    op: EffectRenderOp::GaussianBlur { radius },
-                    ..
-                }
-                | EffectGraphNodeKind::DomainEffect {
-                    op: EffectRenderOp::GaussianBlur { radius },
-                    ..
-                } => Some(*radius),
-                _ => None,
-            })
-        };
-        assert_eq!(blur_radius(&first), Some(4.0));
-        assert_eq!(blur_radius(&second), Some(12.0));
-    }
-
-    #[test]
-    fn builtin_lut_effect_builds_render_op_from_cube_path() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("mondrian-effect-lut-{unique}.cube"));
-        std::fs::write(
-            &path,
-            "LUT_3D_SIZE 2
-0 0 0
-1 0 0
-0 1 0
-1 1 0
-0 0 1
-1 0 1
-0 1 1
-1 1 1
-",
-        )
-        .expect("cube");
-
-        let mut effect = EffectNode::with_defaults(EffectType::Lut3D);
-        let path_id = EffectType::Lut3D.parameter_id("path").expect("path parameter ID");
-        let intensity_id =
-            EffectType::Lut3D.parameter_id("intensity").expect("intensity parameter ID");
-        let processing_space_id = EffectType::Lut3D
-            .parameter_id("processing_space")
-            .expect("processing-space parameter ID");
-        effect
-            .set_static_value_by_parameter(
-                &processing_space_id,
-                PropertyValue::Enum("scene_linear".to_owned()),
-            )
-            .expect("set LUT processing space");
-        effect
-            .set_static_value_by_parameter(
-                &path_id,
-                PropertyValue::Resource(ParameterResourceReference::ExternalFile {
-                    path: path.clone().into(),
-                }),
-            )
-            .expect("set lut path");
-        effect
-            .set_static_value_by_parameter(&intensity_id, PropertyValue::Float(0.75))
-            .expect("set intensity");
-
-        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("build LUT graph");
-        assert!(graph.nodes.iter().any(|n| matches!(
-            &n.kind,
-            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Lut3D { .. }, .. }
-                | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Lut3D { .. }, .. }
-        )));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn extension_can_register_custom_effect_property() {
-        let extension_type = EffectType::External("plugin.ai.auto_exposure".to_string());
-        let exposure_path = extension_type.property_path("exposure");
-        let exposure_id = extension_type.parameter_id("exposure").expect("parameter ID");
-        let mut properties = PropertyBag::default();
-        properties.define(
-            PropertyDescriptor::new(
-                exposure_path.clone(),
-                "AI 自动曝光",
-                PropertyValue::Float(0.0),
-            )
-            .with_parameter_id(exposure_id.clone()),
-        );
-        register_effect_definition(
-            EffectDefinition::new(
-                extension_type.key(),
-                "AI 自动曝光",
-                properties,
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(test_extension_execution_contract())
-            .with_graph_builder(Arc::new(move |effect, context, graph| {
-                let exposure = effect.evaluate_f32_parameter(&exposure_id, context.time, 0.0);
-                if exposure.abs() > 1e-4 {
-                    graph.append_unary(EffectRenderOp::ColorAdjust {
-                        exposure,
-                        contrast: 1.0,
-                        saturation: 1.0,
-                        working_color_space: context.working_color_space,
-                    });
-                }
-                Ok(())
-            })),
-        )
-        .expect("register auto exposure definition");
-
-        let mut effect = EffectNode::with_defaults(extension_type.clone());
-        effect
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: exposure_path.clone(),
-                value: PropertyValue::Float(0.85),
-            })
-            .expect("set extension property");
-
-        let value = effect
-            .evaluate_property(&exposure_path, tt(0))
-            .and_then(|value| value.as_f32())
-            .expect("read extension property");
-        assert!((value - 0.85).abs() < 0.001);
-
-        // Verify the effect produces a graph node
-        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("build extension graph");
-        assert!(!graph.nodes.is_empty());
-        assert_eq!(
-            effect_display_name(&extension_type),
-            "AI 自动曝光".to_string()
-        );
-    }
-
-    #[test]
-    fn extension_can_build_custom_render_op_plan() {
-        let extension_type = EffectType::External("plugin.render.glow".to_string());
-        let amount_id = extension_type.parameter_id("amount").expect("parameter ID");
-        let mut properties = PropertyBag::default();
-        properties.define(
-            PropertyDescriptor::new(
-                "plugin.render.glow.amount",
-                "Glow Amount",
-                PropertyValue::Float(0.4),
-            )
-            .with_parameter_id(amount_id.clone()),
-        );
-        register_effect_definition(
-            EffectDefinition::new(
-                extension_type.key(),
-                "Glow",
-                properties,
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(test_custom_execution_contract())
-            .with_custom_render_processor(
-                Arc::new(move |effect, context| {
-                    let amount = effect.evaluate_f32_parameter(&amount_id, context.time, 0.0);
-                    if amount > 0.0 {
-                        Ok(Some(serde_json::json!({ "amount": amount })))
-                    } else {
-                        Ok(None)
-                    }
-                }),
-                Arc::new(|_, _, _, _, _| Ok(())),
-            ),
-        )
-        .expect("register custom render definition");
-
-        let effect = EffectNode::with_defaults(extension_type);
-        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("build custom graph");
-        let custom_node = graph.nodes.iter().find(|n| {
-            matches!(
-                &n.kind,
-                EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Custom { .. }, .. }
-            )
-        });
-        assert!(custom_node.is_some(), "expected custom render op node");
-        if let EffectGraphNodeKind::UnaryEffect {
-            op: EffectRenderOp::Custom { key, params, cache_key, cache_policy, .. },
-            ..
-        } = &custom_node.unwrap().kind
-        {
-            assert_eq!(key, "plugin.render.glow");
-            assert_eq!(*cache_key, None);
-            assert_eq!(*cache_policy, EffectCachePolicy::Deterministic);
-            assert!(
-                (params["amount"].as_f64().expect("amount should be numeric") - 0.4).abs() < 1.0e-6
-            );
-        }
-    }
-
-    #[test]
-    fn emitted_graph_rejects_optimistic_mode_determinism_and_roi_contracts() {
-        let backend = emitted_op_contract_violation(
-            "plugin.contract.backend",
-            EffectExecutionContract {
-                execution_modes: crate::EffectExecutionModes::GPU_F32,
-                roi_propagation: crate::EffectRoiPropagation::Expand {
-                    horizontal_pixels: 1,
-                    vertical_pixels: 1,
-                },
-                ..test_extension_execution_contract()
-            },
-            EffectRenderOp::GaussianBlur { radius: 1.0 },
-        );
-        assert!(matches!(
-            backend,
-            crate::EffectExecutionContractViolation::ExecutionModesTooOptimistic { .. }
-        ));
-
-        let determinism = emitted_op_contract_violation(
-            "plugin.contract.determinism",
-            EffectExecutionContract {
-                execution_modes: crate::EffectExecutionModes::CPU_F32
-                    .union(crate::EffectExecutionModes::GPU_F32),
-                ..test_extension_execution_contract()
-            },
-            EffectRenderOp::Grain { amount: 0.5 },
-        );
-        assert!(matches!(
-            determinism,
-            crate::EffectExecutionContractViolation::DeterminismTooOptimistic { .. }
-        ));
-
-        let roi = emitted_op_contract_violation(
-            "plugin.contract.roi",
-            test_extension_execution_contract(),
-            EffectRenderOp::GaussianBlur { radius: 7.25 },
-        );
-        assert!(matches!(
-            roi,
-            crate::EffectExecutionContractViolation::RoiTooOptimistic { .. }
-        ));
-
-        let unsupported_gpu_representation = emitted_op_contract_violation(
-            "plugin.contract.gpu_u8",
-            EffectExecutionContract {
-                execution_modes: crate::EffectExecutionModes::GPU_U8,
-                ..test_extension_execution_contract()
-            },
-            EffectRenderOp::ColorAdjust {
-                exposure: 0.0,
-                contrast: 1.0,
-                saturation: 1.0,
-                working_color_space: TEST_WORKING_SPACE,
-            },
-        );
-        assert!(matches!(
-            unsupported_gpu_representation,
-            crate::EffectExecutionContractViolation::ExecutionModesTooOptimistic { .. }
-        ));
-
-        let unsupported_custom_representation = emitted_op_contract_violation(
-            "plugin.contract.custom_precision",
-            EffectExecutionContract {
-                execution_modes: crate::EffectExecutionModes::CPU_F32,
-                roi_propagation: crate::EffectRoiPropagation::UnknownRequiresFullFrame,
-                ..test_extension_execution_contract()
-            },
-            EffectRenderOp::Custom {
-                key: "plugin.contract.custom_precision".to_owned(),
-                params: serde_json::json!({}),
-                cache_key: None,
-                cache_policy: EffectCachePolicy::Deterministic,
-                processor: None,
-            },
-        );
-        assert!(matches!(
-            unsupported_custom_representation,
-            crate::EffectExecutionContractViolation::ExecutionModesTooOptimistic { .. }
-        ));
-    }
-
-    #[test]
-    fn extension_can_build_branching_render_graph() {
-        let extension_type = EffectType::External("plugin.graph.glow_mix".to_string());
-        let radius_id = extension_type.parameter_id("radius").expect("radius ID");
-        let opacity_id = extension_type.parameter_id("opacity").expect("opacity ID");
-        let mut properties = PropertyBag::default();
-        properties.define(
-            PropertyDescriptor::new(
-                "plugin.graph.glow_mix.radius",
-                "Glow Radius",
-                PropertyValue::Float(4.0),
-            )
-            .with_parameter_id(radius_id.clone()),
-        );
-        properties.define(
-            PropertyDescriptor::new(
-                "plugin.graph.glow_mix.opacity",
-                "Glow Opacity",
-                PropertyValue::Float(0.35),
-            )
-            .with_parameter_id(opacity_id.clone()),
-        );
-        register_effect_definition(
-            EffectDefinition::new(
-                extension_type.key(),
-                "Glow Mix",
-                properties,
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(EffectExecutionContract {
-                roi_propagation: crate::EffectRoiPropagation::Expand {
-                    horizontal_pixels: 4,
-                    vertical_pixels: 4,
-                },
-                ..test_extension_execution_contract()
-            })
-            .with_branching_graph_builder(Arc::new(move |effect, context, graph| {
-                let radius = effect.evaluate_f32_parameter(&radius_id, context.time, 0.0);
-                let opacity =
-                    effect.evaluate_f32_parameter(&opacity_id, context.time, 0.0).clamp(0.0, 1.0);
-                if radius <= 1.0e-4 || opacity <= 1.0e-4 {
-                    return Ok(());
-                }
-
-                graph.blend_current_with(
-                    mondrian_core::types::BlendMode::Screen,
-                    opacity,
-                    |graph, source| {
-                        graph.add_unary_from(source, EffectRenderOp::GaussianBlur { radius })
-                    },
-                );
-                Ok(())
-            })),
-        )
-        .expect("register branching definition");
-
-        let effect = EffectNode::with_defaults(extension_type.clone());
-        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("build branching graph");
-        assert_eq!(graph.nodes.len(), 3);
-        assert!(matches!(
-            graph.node(crate::graph::EffectGraphNodeId(1)).map(|node| &node.kind),
-            Some(crate::graph::EffectGraphNodeKind::UnaryEffect { .. })
-        ));
-        assert!(matches!(
-            graph.node(crate::graph::EffectGraphNodeId(2)).map(|node| &node.kind),
-            Some(crate::graph::EffectGraphNodeKind::Blend { .. })
-        ));
-
-        let definition = effect_definition(&extension_type).expect("effect definition");
-        let contract = definition.execution_contract();
-        assert_eq!(contract.topology, EffectGraphTopology::GeneralDag);
-        assert!(contract.execution_modes.contains(
-            crate::EffectProcessingBackend::Cpu,
-            crate::EffectWorkingPrecision::Float32,
-        ));
-    }
-
-    #[test]
-    fn custom_render_backend_can_provide_stable_cache_key_contract() {
-        let extension_type = EffectType::External("plugin.render.lut_loader".to_string());
-        let path_id = extension_type.parameter_id("asset_path").expect("asset path ID");
-        let mut properties = PropertyBag::default();
-        properties.define(
-            PropertyDescriptor::new(
-                "plugin.render.lut_loader.asset_path",
-                "LUT Path",
-                PropertyValue::Text("looks/teal_orange.cube".to_string()),
-            )
-            .with_parameter_id(path_id.clone())
-            .with_cache_impact(mondrian_core::automation::ParameterCacheImpact::Resource),
-        );
-        let params_path_id = path_id.clone();
-        let cache_path_id = path_id;
-        register_effect_definition(
-            EffectDefinition::new(
-                extension_type.key(),
-                "LUT Loader",
-                properties,
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(test_custom_execution_contract())
-            .with_custom_render_backend(
-                Arc::new(move |effect, context| {
-                    let path = effect
-                        .evaluate_parameter(&params_path_id, context.time)
-                        .and_then(|value| match value {
-                            PropertyValue::Text(text) => Some(text),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    Ok(Some(serde_json::json!({ "asset_path": path })))
-                }),
-                Some(Arc::new(move |effect, context| {
-                    effect
-                        .evaluate_parameter(&cache_path_id, context.time)
-                        .and_then(|value| match value {
-                            PropertyValue::Text(text) => Some(text),
-                            _ => None,
-                        })
-                        .map(|path| format!("lut:{path}"))
-                })),
-                EffectCachePolicy::Deterministic,
-                Arc::new(|_, _, _, _, _| Ok(())),
-            ),
-        )
-        .expect("register cached render definition");
-
-        let effect = EffectNode::with_defaults(extension_type.clone());
-        let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect("build cached graph");
-        let custom_node = graph.nodes.iter().find_map(|n| match &n.kind {
-            EffectGraphNodeKind::UnaryEffect {
-                op: EffectRenderOp::Custom { cache_key, cache_policy, .. },
-                ..
-            } => Some((cache_key.clone(), *cache_policy)),
-            _ => None,
-        });
-        let (cache_key, cache_policy) = custom_node.expect("expected custom render op node");
-        assert_eq!(cache_key.as_deref(), Some("lut:looks/teal_orange.cube"));
-        assert_eq!(cache_policy, EffectCachePolicy::Deterministic);
-
-        let contract = effect_definition(&extension_type)
-            .expect("effect definition")
-            .execution_contract();
-        assert_eq!(contract.topology, EffectGraphTopology::LinearChain);
-        assert!(contract.execution_modes.contains(
-            crate::EffectProcessingBackend::Cpu,
-            crate::EffectWorkingPrecision::NormalizedU8,
-        ));
-    }
-
-    #[test]
-    fn custom_cache_key_does_not_hide_dynamic_parameters_from_graph_identity() {
-        let plan = |amount| EffectRenderPlan {
-            ops: vec![EffectRenderOp::Custom {
-                key: "plugin.render.animated".to_owned(),
-                params: serde_json::json!({ "amount": amount }),
-                cache_key: Some("stable-resource-v1".to_owned()),
-                cache_policy: EffectCachePolicy::Deterministic,
-                processor: None,
-            }],
-        };
-
-        assert_ne!(
-            plan(0.25).signature_hash(),
-            plan(0.75).signature_hash(),
-            "a stable external-resource key must not freeze animated parameters"
-        );
-    }
-
-    #[test]
-    fn failing_extension_graph_builder_isolated_and_hidden_after_disable_policy() {
-        let extension_type = EffectType::External("plugin.graph.unstable".to_string());
-        register_effect_definition(
-            EffectDefinition::new(
-                extension_type.key(),
-                "Unstable Graph",
-                PropertyBag::default(),
-                EffectColorDomainContract::SCENE_LINEAR,
-            )
-            .with_execution_contract(test_extension_execution_contract())
-            .with_extension_contract(
-                crate::EffectExtensionContract::new("1.0.0")
-                    .with_runtime_failure_policy(
-                        crate::EffectExtensionRuntimeFailurePolicy::DisableDefinition,
-                    )
-                    .with_library_policy(crate::EffectExtensionLibraryPolicy::HideWhenUnavailable),
-            )
-            .with_graph_builder(Arc::new(|_, _, _| {
-                panic!("unstable graph builder");
-            })),
-        )
-        .expect("register unstable definition");
-
-        let effect = EffectNode::new(extension_type.clone());
-        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
-            .expect_err("builder must fail");
-        assert!(matches!(
-            error,
-            EffectGraphBuildError::BuilderPanicked { .. }
-        ));
-
-        let status = crate::effect_extension_runtime_status(&extension_type.key())
-            .expect("extension runtime status");
-        assert!(status.disabled);
-        assert_eq!(
-            status.last_error.as_deref(),
-            Some("effect graph builder panicked")
-        );
-        assert!(!effect_library_types().contains(&extension_type));
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod image_scale_requirement_tests {
@@ -6670,5 +8145,1024 @@ mod image_scale_requirement_tests {
             restored.semantic_fingerprint(),
             graph.semantic_fingerprint()
         );
+    }
+}
+
+#[cfg(test)]
+mod gaussian_blur_render_tests {
+    use super::*;
+    use crate::graph::EffectGraphNodeKind;
+    use mondrian_core::{
+        automation::{PropertyHost, PropertyMutation, PropertyValue},
+        TimelineTime, WorkingColorSpace,
+    };
+
+    const TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
+
+    fn tt(frame: i64) -> TimelineTime {
+        TimelineTime::new(frame, 25).expect("valid test time")
+    }
+
+    fn overwrite_static_value(
+        value: &mut serde_json::Value,
+        parameter_path_suffix: &str,
+        replacement: serde_json::Value,
+    ) {
+        match value {
+            serde_json::Value::Object(object) => {
+                let matches_parameter = object
+                    .get("descriptor")
+                    .and_then(|descriptor| descriptor.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|path| path.ends_with(parameter_path_suffix));
+                if matches_parameter && object.contains_key("static_value") {
+                    object.insert("static_value".to_owned(), replacement);
+                    return;
+                }
+                for nested in object.values_mut() {
+                    overwrite_static_value(nested, parameter_path_suffix, replacement.clone());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for nested in items {
+                    overwrite_static_value(nested, parameter_path_suffix, replacement.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn gaussian_blur_for_test(
+        radius: f32,
+        direction: Option<&str>,
+        repeat_edge_pixels: Option<f32>,
+    ) -> EffectNode {
+        let mut effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("registered Gaussian blur");
+        effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::GaussianBlur.property_path("radius"),
+                value: PropertyValue::Float(radius),
+            })
+            .expect("valid radius");
+        if let Some(direction) = direction {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::GaussianBlur.property_path("direction"),
+                    value: PropertyValue::Enum(direction.to_owned()),
+                })
+                .expect("valid direction");
+        }
+        if let Some(repeat_edge_pixels) = repeat_edge_pixels {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::GaussianBlur.property_path("repeat_edge_pixels"),
+                    value: PropertyValue::Float(repeat_edge_pixels),
+                })
+                .expect("valid repeat edge weight");
+        }
+        effect
+    }
+
+    #[test]
+    fn gaussian_blur_reopens_with_exact_axis_support_and_device_window() {
+        use crate::BoxBlurDirection;
+        for (radius, dir, repeat) in [
+            (1., BoxBlurDirection::Horizontal, 0.),
+            (12., BoxBlurDirection::HorizontalAndVertical, 1.),
+            (193.75, BoxBlurDirection::Vertical, 0.375),
+            (30000., BoxBlurDirection::HorizontalAndVertical, 0.8),
+        ] {
+            let node = gaussian_blur_for_test(radius, Some(dir.key()), Some(repeat));
+            let restored: EffectNode =
+                serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+            let graph =
+                crate::compile_clip_effect_graph(&[restored], &[], tt(0), TEST_WORKING_SPACE)
+                    .unwrap();
+            let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let [crate::EffectGpuStage::Spatial { pass, node_id }] = pipeline.stages() else {
+                panic!("expected a single spatial stage");
+            };
+            let crate::EffectGpuSpatialPass::GaussianBlur { grade } = pass else {
+                panic!("expected a Gaussian window");
+            };
+            assert_eq!(
+                *grade,
+                crate::GaussianBlurGrade::new(radius, dir, repeat).unwrap()
+            );
+            let kernel = crate::adjustment::gaussian_fractional_box_kernel(radius);
+            assert_eq!(grade.kernel().whole_radius(), kernel.whole_radius as u32);
+            assert_eq!(grade.kernel().fraction(), kernel.edge_weight);
+            let reach = crate::adjustment::gaussian_blur_input_halo(radius).unwrap();
+            let horizontal_pixels = reach * u32::from(dir.blurs_horizontal());
+            let vertical_pixels = reach * u32::from(dir.blurs_vertical());
+            assert_eq!(
+                (pass.horizontal_halo(), pass.vertical_halo()),
+                (horizontal_pixels, vertical_pixels)
+            );
+            assert_eq!(
+                graph.execution_envelope().aggregate().roi_propagation,
+                crate::EffectRoiPropagation::Expand { horizontal_pixels, vertical_pixels }
+            );
+            assert_eq!(
+                graph.node_execution_modes(*node_id),
+                Some(
+                    crate::EffectExecutionModes::CPU_F32
+                        .union(crate::EffectExecutionModes::GPU_F32)
+                )
+            );
+        }
+    }
+
+    fn gaussian_blur_render_op(graph: &EffectRenderGraph) -> Option<EffectRenderOp> {
+        graph.nodes.iter().find_map(|node| {
+            let op = match &node.kind {
+                EffectGraphNodeKind::UnaryEffect { op, .. }
+                | EffectGraphNodeKind::DomainEffect { op, .. } => op,
+                _ => return None,
+            };
+            match op {
+                op @ EffectRenderOp::GaussianBlur { .. }
+                | op @ EffectRenderOp::GaussianBlurControlled { .. } => Some(op.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    fn gaussian_blur_tamper(
+        parameter: &str,
+        replacement: serde_json::Value,
+    ) -> EffectGraphBuildError {
+        let effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("registered Gaussian blur");
+        let mut document = serde_json::to_value(effect).expect("serialize Gaussian blur");
+        overwrite_static_value(
+            &mut document,
+            &EffectType::GaussianBlur.property_path(parameter),
+            replacement,
+        );
+        let tampered: EffectNode =
+            serde_json::from_value(document).expect("reopen tampered Gaussian blur");
+        build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+            .expect_err("tampered Gaussian blur controls must be rejected")
+    }
+
+    #[test]
+    fn gaussian_blur_schema_exposes_direction_and_continuous_repeat_edge_pixels() {
+        let definition = effect_definition(&EffectType::GaussianBlur).expect("blur definition");
+        let properties = definition.default_properties();
+        let property = |parameter: &str| {
+            let id = builtin_parameter_id(&EffectType::GaussianBlur, parameter);
+            properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &id)
+                .map(|(_, property)| property)
+                .expect("Gaussian blur parameter")
+        };
+        assert_eq!(properties.iter().count(), 3);
+
+        let radius = property("radius");
+        assert_eq!(radius.static_value(), &PropertyValue::Float(12.0));
+        assert!(radius.descriptor.schema.is_animatable);
+        let radius_numeric = radius
+            .descriptor
+            .schema
+            .numeric
+            .as_ref()
+            .and_then(|contracts| contracts.first())
+            .copied()
+            .expect("radius numeric contract");
+        assert_eq!(radius_numeric.hard_range.min, 0.0);
+        assert_eq!(radius_numeric.hard_range.max, 30_000.0);
+        assert_eq!(radius_numeric.soft_range.min, 0.0);
+        assert_eq!(radius_numeric.soft_range.max, 30_000.0);
+        assert_eq!(radius_numeric.step, Some(0.1));
+
+        let direction = property("direction");
+        assert_eq!(
+            direction.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Enum
+        );
+        assert_eq!(
+            direction.static_value(),
+            &PropertyValue::Enum("horizontal_and_vertical".to_owned())
+        );
+        assert!(!direction.descriptor.schema.is_animatable);
+        let options = &direction.descriptor.schema.enum_options;
+        assert_eq!(
+            options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
+            ["horizontal_and_vertical", "horizontal", "vertical"]
+        );
+        assert_eq!(
+            options.iter().map(|option| option.message_id.as_str()).collect::<Vec<_>>(),
+            [
+                "builtin.gaussian_blur.direction.horizontal_and_vertical",
+                "builtin.gaussian_blur.direction.horizontal",
+                "builtin.gaussian_blur.direction.vertical",
+            ]
+        );
+        assert_eq!(
+            options.iter().map(|option| option.display_name.as_str()).collect::<Vec<_>>(),
+            ["水平和垂直", "水平", "垂直"]
+        );
+        assert_eq!(
+            direction.descriptor.ui_metadata.group_name.as_deref(),
+            Some("模糊")
+        );
+
+        let repeat = property("repeat_edge_pixels");
+        assert_eq!(
+            repeat.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Float
+        );
+        assert_eq!(repeat.static_value(), &PropertyValue::Float(1.0));
+        assert!(repeat.descriptor.schema.is_animatable);
+        let repeat_numeric = repeat
+            .descriptor
+            .schema
+            .numeric
+            .as_ref()
+            .and_then(|contracts| contracts.first())
+            .copied()
+            .expect("repeat edge numeric contract");
+        assert_eq!(repeat_numeric.hard_range.min, 0.0);
+        assert_eq!(repeat_numeric.hard_range.max, 1.0);
+        assert_eq!(repeat_numeric.soft_range.min, 0.0);
+        assert_eq!(repeat_numeric.soft_range.max, 1.0);
+        assert_eq!(repeat_numeric.step, Some(0.01));
+        assert_eq!(
+            repeat.descriptor.ui_metadata.group_name.as_deref(),
+            Some("模糊")
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_builder_preserves_legacy_defaults_and_authors_controlled_values() {
+        let default_effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("Gaussian blur default");
+        let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
+            .expect("default graph");
+        match gaussian_blur_render_op(&default_graph) {
+            Some(EffectRenderOp::GaussianBlur { radius }) => {
+                assert_eq!(radius.to_bits(), 12.0_f32.to_bits())
+            }
+            other => panic!("default Gaussian blur must stay the legacy op: {other:?}"),
+        }
+
+        let explicit_defaults =
+            gaussian_blur_for_test(12.0, Some("horizontal_and_vertical"), Some(1.0));
+        let graph = build_effect_render_graph(&[explicit_defaults], tt(0), TEST_WORKING_SPACE)
+            .expect("explicit default graph");
+        match gaussian_blur_render_op(&graph) {
+            Some(EffectRenderOp::GaussianBlur { radius }) => {
+                assert_eq!(radius.to_bits(), 12.0_f32.to_bits())
+            }
+            other => panic!("explicit defaults must stay the legacy op: {other:?}"),
+        }
+
+        for (direction, repeat) in [
+            (crate::BoxBlurDirection::Horizontal, 1.0_f32),
+            (crate::BoxBlurDirection::Vertical, 0.25),
+            (crate::BoxBlurDirection::HorizontalAndVertical, 0.5),
+        ] {
+            let effect = gaussian_blur_for_test(9.5, Some(direction.key()), Some(repeat));
+            let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
+                .expect("controlled graph");
+            match gaussian_blur_render_op(&graph) {
+                Some(EffectRenderOp::GaussianBlurControlled { grade }) => {
+                    assert_eq!(grade.radius().to_bits(), 9.5_f32.to_bits());
+                    assert_eq!(grade.direction(), direction);
+                    assert_eq!(grade.repeat_edge_pixels().to_bits(), repeat.to_bits());
+                }
+                other => panic!("non-default controls must use the controlled op: {other:?}"),
+            }
+        }
+
+        for direction in ["horizontal", "vertical", "horizontal_and_vertical"] {
+            let zero = gaussian_blur_for_test(0.0, Some(direction), Some(0.0));
+            let graph = build_effect_render_graph(&[zero], tt(0), TEST_WORKING_SPACE)
+                .expect("identity graph");
+            assert!(graph.is_identity(), "radius zero emits an identity graph");
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_builder_rejects_invalid_author_state_with_identifiable_reasons() {
+        for radius in [-0.1, 30_001.0] {
+            let error = gaussian_blur_tamper("radius", serde_json::json!({"Float": radius}));
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains("gaussian blur radius")
+                ),
+                "unexpected radius error: {error:?}"
+            );
+        }
+
+        let unknown_direction =
+            gaussian_blur_tamper("direction", serde_json::json!({"Enum": "diagonal"}));
+        assert!(matches!(
+            &unknown_direction,
+            EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                if reason.contains("gaussian blur direction")
+        ));
+
+        for (parameter, replacement, expected_reason) in [
+            (
+                "repeat_edge_pixels",
+                serde_json::json!({"Float": -0.01}),
+                "repeat edge pixels",
+            ),
+            (
+                "repeat_edge_pixels",
+                serde_json::json!({"Float": 1.01}),
+                "repeat edge pixels",
+            ),
+            (
+                "repeat_edge_pixels",
+                serde_json::json!({"Bool": false}),
+                "repeat edge pixels",
+            ),
+            ("direction", serde_json::json!({"Float": 1.0}), "direction"),
+        ] {
+            let error = gaussian_blur_tamper(parameter, replacement);
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains(expected_reason)
+                ),
+                "unexpected {parameter} error: {error:?}"
+            );
+        }
+
+        let zero_radius = gaussian_blur_for_test(0.0, None, None);
+        let mut document = serde_json::to_value(&zero_radius).expect("serialize zero radius");
+        overwrite_static_value(
+            &mut document,
+            &EffectType::GaussianBlur.property_path("direction"),
+            serde_json::json!({"Enum": "diagonal"}),
+        );
+        let tampered: EffectNode =
+            serde_json::from_value(document).expect("reopen zero-radius Gaussian blur");
+        let error = build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+            .expect_err("malformed controls are rejected even at an identity radius");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("gaussian blur direction")
+            ),
+            "unexpected zero-radius direction error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_builder_rejects_a_non_finite_radius_from_a_reopened_node() {
+        let mut effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("Gaussian blur node");
+        let path = EffectType::GaussianBlur.property_path("radius");
+        let mut descriptor =
+            effect.properties.property(&path).expect("radius property").descriptor.clone();
+        descriptor.schema.default_value = PropertyValue::Float(f32::NAN);
+        effect
+            .properties
+            .upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(descriptor));
+        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
+            .expect_err("non-finite radius must be rejected before any op is emitted");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("gaussian blur radius")
+            ),
+            "unexpected non-finite radius error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_grade_validates_its_controls_and_detects_the_legacy_default() {
+        use crate::{BoxBlurDirection, GaussianBlurError};
+
+        for radius in [-0.1, 30_000.1, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                crate::GaussianBlurGrade::new(radius, BoxBlurDirection::Horizontal, 1.0),
+                Err(GaussianBlurError::Radius)
+            );
+        }
+        for repeat in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::Vertical, repeat),
+                Err(GaussianBlurError::RepeatEdgePixels)
+            );
+        }
+        for radius in [0.0, 30_000.0] {
+            for direction in BoxBlurDirection::ALL {
+                for repeat in [0.0, 1.0] {
+                    assert!(crate::GaussianBlurGrade::new(radius, direction, repeat).is_ok());
+                }
+            }
+        }
+        let legacy =
+            crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::HorizontalAndVertical, 1.0)
+                .unwrap();
+        assert!(legacy.is_legacy_default());
+        assert!(
+            !crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::Horizontal, 1.0)
+                .unwrap()
+                .is_legacy_default()
+        );
+        assert!(
+            !crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::HorizontalAndVertical, 0.5)
+                .unwrap()
+                .is_legacy_default()
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_controlled_has_its_own_hash_and_shape_identity() {
+        use crate::{
+            heterogeneous_execution::effect_operation_shape_tag, BoxBlurDirection,
+            GaussianBlurGrade,
+        };
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn signature(op: &EffectRenderOp) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            op.hash_signature(&mut hasher);
+            hasher.finish()
+        }
+
+        let grade = GaussianBlurGrade::new(7.5, BoxBlurDirection::Vertical, 0.25).unwrap();
+        let op = EffectRenderOp::GaussianBlurControlled { grade };
+        let mut expected = DefaultHasher::new();
+        183_u8.hash(&mut expected);
+        7.5_f32.to_bits().hash(&mut expected);
+        BoxBlurDirection::Vertical.key().hash(&mut expected);
+        0.25_f32.to_bits().hash(&mut expected);
+        assert_eq!(signature(&op), expected.finish());
+        assert_eq!(effect_operation_shape_tag(&op), 184);
+        assert_eq!(op.estimated_cost(), 4);
+        assert_eq!(
+            signature(&op),
+            signature(&EffectRenderOp::GaussianBlurControlled { grade })
+        );
+
+        let mut grades = vec![
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::HorizontalAndVertical, 1.0).unwrap(),
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::Horizontal, 1.0).unwrap(),
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::Vertical, 1.0).unwrap(),
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::HorizontalAndVertical, 0.25).unwrap(),
+        ];
+        grades.push(
+            GaussianBlurGrade::new(8.5, BoxBlurDirection::HorizontalAndVertical, 0.25).unwrap(),
+        );
+        let mut signatures = grades
+            .into_iter()
+            .map(|grade| signature(&EffectRenderOp::GaussianBlurControlled { grade }))
+            .collect::<Vec<_>>();
+        signatures.push(signature(&EffectRenderOp::GaussianBlur { radius: 7.5 }));
+        signatures.sort_unstable();
+        let count = signatures.len();
+        signatures.dedup();
+        assert_eq!(signatures.len(), count);
+    }
+
+    fn crop_for_test(
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        zoom: Option<bool>,
+        feather: Option<f32>,
+    ) -> EffectNode {
+        let mut effect = instantiate_effect_node(EffectType::Crop).expect("registered Crop");
+        for (parameter, value) in [
+            ("left", PropertyValue::Float(left)),
+            ("top", PropertyValue::Float(top)),
+            ("right", PropertyValue::Float(right)),
+            ("bottom", PropertyValue::Float(bottom)),
+        ] {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Crop.property_path(parameter),
+                    value,
+                })
+                .expect("valid Crop inset");
+        }
+        if let Some(zoom) = zoom {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Crop.property_path("zoom"),
+                    value: PropertyValue::Bool(zoom),
+                })
+                .expect("valid Crop zoom");
+        }
+        if let Some(feather) = feather {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Crop.property_path("feather"),
+                    value: PropertyValue::Float(feather),
+                })
+                .expect("valid Crop feather");
+        }
+        effect
+    }
+
+    fn crop_render_op(graph: &EffectRenderGraph) -> Option<EffectRenderOp> {
+        graph.nodes.iter().find_map(|node| {
+            let op = match &node.kind {
+                EffectGraphNodeKind::UnaryEffect { op, .. }
+                | EffectGraphNodeKind::DomainEffect { op, .. } => op,
+                _ => return None,
+            };
+            match op {
+                op @ EffectRenderOp::Crop { .. } | op @ EffectRenderOp::CropControlled { .. } => {
+                    Some(op.clone())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn crop_tamper(parameter: &str, replacement: serde_json::Value) -> EffectGraphBuildError {
+        let effect = instantiate_effect_node(EffectType::Crop).expect("registered Crop");
+        let mut document = serde_json::to_value(effect).expect("serialize Crop");
+        overwrite_static_value(
+            &mut document,
+            &EffectType::Crop.property_path(parameter),
+            replacement,
+        );
+        let tampered: EffectNode = serde_json::from_value(document).expect("reopen tampered Crop");
+        build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+            .expect_err("tampered Crop controls must be rejected")
+    }
+
+    #[test]
+    fn crop_schema_exposes_six_controls_with_units_bounds_and_defaults() {
+        let definition = effect_definition(&EffectType::Crop).expect("Crop definition");
+        let properties = definition.default_properties();
+        let property = |parameter: &str| {
+            let id = builtin_parameter_id(&EffectType::Crop, parameter);
+            properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &id)
+                .map(|(_, property)| property)
+                .expect("Crop parameter")
+        };
+        assert_eq!(properties.iter().count(), 6);
+
+        for (parameter, name) in [
+            ("left", "左侧"),
+            ("top", "顶部"),
+            ("right", "右侧"),
+            ("bottom", "底部"),
+        ] {
+            let inset = property(parameter);
+            assert_eq!(inset.static_value(), &PropertyValue::Float(0.0));
+            assert_eq!(inset.descriptor.display_name, name);
+            assert_eq!(
+                inset.descriptor.schema.value_type,
+                mondrian_core::automation::PropertyValueType::Float
+            );
+            assert!(inset.descriptor.schema.is_animatable);
+            assert_eq!(inset.descriptor.schema.unit, ParameterUnit::Percent);
+            assert_eq!(
+                inset.descriptor.ui_metadata.group_name.as_deref(),
+                Some("裁切")
+            );
+            let numeric = inset
+                .descriptor
+                .schema
+                .numeric
+                .as_ref()
+                .and_then(|contracts| contracts.first())
+                .copied()
+                .expect("Crop inset numeric contract");
+            assert_eq!(numeric.hard_range.min, 0.0);
+            assert_eq!(numeric.hard_range.max, 100.0);
+            assert_eq!(numeric.soft_range.min, 0.0);
+            assert_eq!(numeric.soft_range.max, 100.0);
+            assert_eq!(numeric.step, Some(0.1));
+        }
+
+        let zoom = property("zoom");
+        assert_eq!(zoom.static_value(), &PropertyValue::Bool(false));
+        assert_eq!(zoom.descriptor.display_name, "缩放");
+        assert_eq!(
+            zoom.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Bool
+        );
+        assert_eq!(zoom.descriptor.schema.unit, ParameterUnit::Unitless);
+        assert_eq!(
+            zoom.descriptor.ui_metadata.group_name.as_deref(),
+            Some("裁切")
+        );
+        assert!(zoom.descriptor.schema.is_animatable);
+        assert!(zoom.descriptor.schema.numeric.is_none());
+
+        let feather = property("feather");
+        assert_eq!(feather.static_value(), &PropertyValue::Float(0.0));
+        assert_eq!(feather.descriptor.display_name, "羽化边缘");
+        assert_eq!(
+            feather.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Float
+        );
+        assert!(feather.descriptor.schema.is_animatable);
+        assert_eq!(feather.descriptor.schema.unit, ParameterUnit::Pixels);
+        assert_eq!(
+            feather.descriptor.ui_metadata.group_name.as_deref(),
+            Some("裁切")
+        );
+        let feather_numeric = feather
+            .descriptor
+            .schema
+            .numeric
+            .as_ref()
+            .and_then(|contracts| contracts.first())
+            .copied()
+            .expect("Crop feather numeric contract");
+        assert_eq!(feather_numeric.hard_range.min, 0.0);
+        assert_eq!(feather_numeric.hard_range.max, 100.0);
+        assert_eq!(feather_numeric.soft_range.min, 0.0);
+        assert_eq!(feather_numeric.soft_range.max, 100.0);
+        assert_eq!(feather_numeric.step, Some(0.1));
+    }
+
+    #[test]
+    fn crop_builder_keeps_legacy_routing_and_emits_controlled_controls() {
+        let default_effect = instantiate_effect_node(EffectType::Crop).expect("Crop default");
+        let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
+            .expect("default Crop graph");
+        assert!(default_graph.is_identity());
+        assert!(crop_render_op(&default_graph).is_none());
+
+        for (zoom, feather) in [
+            (None, None),
+            (Some(false), None),
+            (Some(false), Some(0.0)),
+            (Some(false), Some(-0.0)),
+        ] {
+            let graph = build_effect_render_graph(
+                &[crop_for_test(10.0, 20.0, 30.0, 40.0, zoom, feather)],
+                tt(0),
+                TEST_WORKING_SPACE,
+            )
+            .expect("legacy Crop graph");
+            match crop_render_op(&graph) {
+                Some(EffectRenderOp::Crop { left, top, right, bottom }) => {
+                    assert_eq!(left.to_bits(), (10.0_f32 / 100.0).to_bits());
+                    assert_eq!(top.to_bits(), (20.0_f32 / 100.0).to_bits());
+                    assert_eq!(right.to_bits(), (30.0_f32 / 100.0).to_bits());
+                    assert_eq!(bottom.to_bits(), (40.0_f32 / 100.0).to_bits());
+                }
+                other => panic!("legacy Crop controls must keep the legacy op: {other:?}"),
+            }
+        }
+
+        // Insets at or below the legacy 1e-6 threshold with no other control
+        // remain an identity, exactly as the old builder rounded them away.
+        let tiny_graph = build_effect_render_graph(
+            &[crop_for_test(0.00001, 0.0, 0.0, 0.0, None, None)],
+            tt(0),
+            TEST_WORKING_SPACE,
+        )
+        .expect("tiny inset Crop graph");
+        assert!(tiny_graph.is_identity());
+        assert!(crop_render_op(&tiny_graph).is_none());
+
+        for (left, top, right, bottom, zoom, feather) in [
+            (0.0_f32, 0.0, 0.0, 0.0, Some(true), None),
+            (0.0, 0.0, 0.0, 0.0, Some(false), Some(7.5)),
+            (10.0, 20.0, 30.0, 40.0, Some(false), Some(7.5)),
+            (10.0, 20.0, 30.0, 40.0, Some(true), Some(7.5)),
+        ] {
+            let graph = build_effect_render_graph(
+                &[crop_for_test(left, top, right, bottom, zoom, feather)],
+                tt(0),
+                TEST_WORKING_SPACE,
+            )
+            .expect("controlled Crop graph");
+            match crop_render_op(&graph) {
+                Some(EffectRenderOp::CropControlled { grade }) => {
+                    assert_eq!(grade.left().to_bits(), (left / 100.0).to_bits());
+                    assert_eq!(grade.top().to_bits(), (top / 100.0).to_bits());
+                    assert_eq!(grade.right().to_bits(), (right / 100.0).to_bits());
+                    assert_eq!(grade.bottom().to_bits(), (bottom / 100.0).to_bits());
+                    assert_eq!(grade.zoom(), zoom == Some(true));
+                    assert_eq!(grade.feather().to_bits(), feather.unwrap_or(0.0).to_bits());
+                }
+                other => panic!("authored zoom or feather must use the controlled op: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn crop_builder_rejects_invalid_or_tampered_controls_with_identifiable_reasons() {
+        for parameter in ["left", "top", "right", "bottom"] {
+            for inset in [-0.001_f32, 100.001] {
+                let error = crop_tamper(parameter, serde_json::json!({"Float": inset}));
+                assert!(
+                    matches!(
+                        &error,
+                        EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                            if reason.contains("crop inset")
+                    ),
+                    "unexpected inset error for {parameter}={inset}: {error:?}"
+                );
+            }
+            let error = crop_tamper(parameter, serde_json::json!({"Bool": false}));
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains(&format!("crop {parameter} inset must be a number"))
+                ),
+                "unexpected inset type error for {parameter}: {error:?}"
+            );
+        }
+
+        let error = crop_tamper("zoom", serde_json::json!({"Float": 1.0}));
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("crop zoom must be a boolean")
+            ),
+            "unexpected zoom error: {error:?}"
+        );
+        for (parameter, replacement, expected_reason) in [
+            (
+                "feather",
+                serde_json::json!({"Float": -0.01}),
+                "crop edge feather",
+            ),
+            (
+                "feather",
+                serde_json::json!({"Float": 100.001}),
+                "crop edge feather",
+            ),
+            (
+                "feather",
+                serde_json::json!({"Bool": false}),
+                "crop edge feather must be a number",
+            ),
+        ] {
+            let error = crop_tamper(parameter, replacement);
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains(expected_reason)
+                ),
+                "unexpected feather error: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_builder_rejects_a_non_finite_feather_from_a_reopened_node() {
+        let mut effect = crop_for_test(0.0, 0.0, 0.0, 0.0, Some(true), None);
+        let path = EffectType::Crop.property_path("feather");
+        let mut descriptor =
+            effect.properties.property(&path).expect("feather property").descriptor.clone();
+        descriptor.schema.default_value = PropertyValue::Float(f32::NAN);
+        effect
+            .properties
+            .upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(descriptor));
+        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
+            .expect_err("non-finite feather must be rejected before any op is emitted");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("crop edge feather")
+            ),
+            "unexpected non-finite feather error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn crop_controlled_has_its_own_hash_shape_requirements_and_cost() {
+        use crate::{heterogeneous_execution::effect_operation_shape_tag, CropGrade};
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn signature(op: &EffectRenderOp) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            op.hash_signature(&mut hasher);
+            hasher.finish()
+        }
+
+        let grade = CropGrade::new(0.125, 0.25, 0.0625, 0.5, true, 1.5).unwrap();
+        let op = EffectRenderOp::CropControlled { grade };
+        let mut expected = DefaultHasher::new();
+        185_u8.hash(&mut expected);
+        0.125_f32.to_bits().hash(&mut expected);
+        0.25_f32.to_bits().hash(&mut expected);
+        0.0625_f32.to_bits().hash(&mut expected);
+        0.5_f32.to_bits().hash(&mut expected);
+        true.hash(&mut expected);
+        1.5_f32.to_bits().hash(&mut expected);
+        assert_eq!(signature(&op), expected.finish());
+        assert_eq!(effect_operation_shape_tag(&op), 185);
+        assert_eq!(op.estimated_cost(), 2);
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(&op),
+            1,
+            "controlled Crop allocates one output scratch plane"
+        );
+        assert_eq!(
+            signature(&op),
+            signature(&EffectRenderOp::CropControlled { grade })
+        );
+
+        let zoom_requirements = crate::graph::render_op_requirements(&op);
+        assert!(zoom_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert!(!zoom_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::NormalizedU8,
+        ));
+        assert!(zoom_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Gpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert_eq!(
+            zoom_requirements.roi_from_effect_input,
+            crate::EffectRoiPropagation::FullFrame
+        );
+
+        let feather_only = EffectRenderOp::CropControlled {
+            grade: CropGrade::new(0.125, 0.25, 0.0625, 0.5, false, 1.5).unwrap(),
+        };
+        let feather_requirements = crate::graph::render_op_requirements(&feather_only);
+        assert!(feather_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert!(feather_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Gpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert_eq!(
+            feather_requirements.roi_from_effect_input,
+            crate::EffectRoiPropagation::PixelLocal
+        );
+
+        let mut grades = vec![
+            grade,
+            CropGrade::new(0.25, 0.25, 0.0625, 0.5, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.125, 0.0625, 0.5, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.125, 0.5, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.0625, 0.25, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.0625, 0.5, false, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.0625, 0.5, true, 1.25).unwrap(),
+        ];
+        grades.push(CropGrade::new(0.125, 0.25, 0.0625, 0.5, true, 1.5).unwrap());
+        let mut signatures = grades
+            .into_iter()
+            .map(|grade| signature(&EffectRenderOp::CropControlled { grade }))
+            .collect::<Vec<_>>();
+        signatures.push(signature(&EffectRenderOp::Crop {
+            left: 0.125,
+            top: 0.25,
+            right: 0.0625,
+            bottom: 0.5,
+        }));
+        signatures.sort_unstable();
+        let count = signatures.len();
+        signatures.dedup();
+        // The list intentionally contains one repeated controlled grade; the
+        // legacy hard crop must not collide with any controlled signature.
+        assert_eq!(signatures.len(), count - 1);
+    }
+
+    #[test]
+    fn crop_definition_envelope_admits_authored_legacy_and_controlled_gpu() {
+        use crate::EffectExecutionModes;
+        use crate::EffectGraphNodeKind;
+        use crate::EffectProcessingBackend::{Cpu, Gpu};
+        use crate::EffectRoiPropagation;
+        use crate::EffectWorkingPrecision::{Float32, NormalizedU8};
+
+        let contract = builtin_effect_execution_contract(&EffectType::Crop);
+        assert_eq!(
+            contract.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
+        assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
+
+        let compiled_modes = |effect: &EffectNode| {
+            let prepared = crate::prepared::PreparedEffectProgram::prepare(
+                std::slice::from_ref(effect),
+                &[],
+                TEST_WORKING_SPACE,
+            )
+            .expect("authored Crop graph");
+            let compiled = prepared.evaluate(tt(0)).expect("compiled authored Crop");
+            let node = compiled
+                .graph()
+                .nodes
+                .iter()
+                .find(|node| {
+                    let op = match &node.kind {
+                        EffectGraphNodeKind::UnaryEffect { op, .. }
+                        | EffectGraphNodeKind::DomainEffect { op, .. } => op,
+                        _ => return false,
+                    };
+                    matches!(
+                        op,
+                        EffectRenderOp::Crop { .. } | EffectRenderOp::CropControlled { .. }
+                    )
+                })
+                .expect("compiled Crop render node");
+            let op = crop_render_op(compiled.graph()).expect("Crop render op");
+            let pipeline =
+                crate::lower_effect_graph_to_gpu_pipeline(&compiled).expect("crop pipeline");
+            match pipeline.stages() {
+                [crate::EffectGpuStage::Spatial {
+                    pass: crate::EffectGpuSpatialPass::CropZoom { grade },
+                    ..
+                }] => {
+                    assert!(grade.zoom());
+                    assert!(crate::lower_effect_graph_to_gpu_plan(&compiled).is_err());
+                }
+                [crate::EffectGpuStage::PointOps { operations, .. }] => match &operations[..] {
+                    [crate::EffectGpuPointOp::Crop { .. }] => {
+                        assert!(matches!(op, EffectRenderOp::Crop { .. }))
+                    }
+                    [crate::EffectGpuPointOp::CropFeather { grade }] => {
+                        assert!(!grade.zoom());
+                        assert!(grade.feather() > 0.);
+                    }
+                    _ => panic!("unexpected crop point operations"),
+                },
+                _ => panic!("unexpected crop stages"),
+            }
+            (
+                op,
+                compiled.node_execution_modes(node.id).expect("Crop node execution modes"),
+                compiled.execution_envelope().aggregate().roi_propagation,
+            )
+        };
+
+        let (legacy_op, legacy_modes, legacy_roi) = compiled_modes(&crop_for_test(
+            10.0,
+            20.0,
+            30.0,
+            40.0,
+            Some(false),
+            Some(0.0),
+        ));
+        assert!(matches!(legacy_op, EffectRenderOp::Crop { .. }));
+        assert!(legacy_modes.contains(Cpu, Float32));
+        assert!(legacy_modes.contains(Gpu, Float32));
+        assert!(!legacy_modes.contains(Cpu, NormalizedU8));
+        assert_eq!(legacy_roi, EffectRoiPropagation::PixelLocal);
+        assert_eq!(
+            crate::graph::render_op_requirements(&legacy_op).roi_from_effect_input,
+            EffectRoiPropagation::PixelLocal
+        );
+
+        for (zoom, feather) in [(true, 0.0), (false, 5.0), (true, 5.0)] {
+            let (controlled_op, controlled_modes, controlled_roi) = compiled_modes(&crop_for_test(
+                10.0,
+                20.0,
+                30.0,
+                40.0,
+                Some(zoom),
+                Some(feather),
+            ));
+            assert!(matches!(
+                controlled_op,
+                EffectRenderOp::CropControlled { .. }
+            ));
+            assert_eq!(
+                controlled_modes,
+                EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+            );
+            assert!(controlled_modes.contains(Gpu, Float32));
+            assert_eq!(
+                controlled_roi,
+                if zoom {
+                    EffectRoiPropagation::FullFrame
+                } else {
+                    EffectRoiPropagation::PixelLocal
+                }
+            );
+            assert_eq!(
+                crate::graph::render_op_requirements(&controlled_op).roi_from_effect_input,
+                if zoom {
+                    EffectRoiPropagation::FullFrame
+                } else {
+                    EffectRoiPropagation::PixelLocal
+                }
+            );
+        }
     }
 }

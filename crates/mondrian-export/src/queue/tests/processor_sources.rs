@@ -361,6 +361,7 @@ fn render_history_with_domain(
         sequences: Vec::new(),
         media: HashMap::from([(asset, dependency)]),
         color_environment: Default::default(),
+        sound_timecodes: Default::default(),
         prepared_execution: None,
         range: TimelineExportRange::EntireSequence,
     };
@@ -385,21 +386,26 @@ fn render_history_with_domain(
             ExportFrameContract::from_bit_depth(timeline.sequence.settings.delivery.bit_depth),
         );
         let mut canvas = Vec::new();
-        let result = render_timeline_frame_into_with_session_cancellable(
-            timeline,
-            frame,
-            2,
-            2,
-            ExportAlphaMode::Preserve,
-            color,
-            delivery,
-            &mut canvas,
-            None,
-            None,
-            None,
-            None,
-            &mut session,
+        let mut context = ExportFrameRenderContext {
+            media: &timeline.media,
+            color_environment: &timeline.color_environment,
+            alpha_mode: ExportAlphaMode::Preserve,
+            delivery_pixels: delivery,
+            input_color_counts: None,
+            stage_diagnostics: None,
+            composite_diagnostics: None,
+            export_diagnostics: None,
+            visual_session: &mut session,
             cancellation,
+        };
+        let result = render_sequence_frame_into(
+            timeline,
+            &mut context,
+            &timeline.sequence,
+            frame,
+            Resolution { width: 2, height: 2 },
+            color,
+            SequenceRenderTarget::Deliverable(&mut canvas),
         );
         assert!(
             mixed

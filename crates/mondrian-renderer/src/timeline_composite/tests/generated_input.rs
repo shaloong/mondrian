@@ -1,4 +1,5 @@
 use super::*;
+use mondrian_core::types::BlendMode as CoreBlendMode;
 use mondrian_core::{
     effect_data::EffectType,
     timeline_data::{TimelineClipEndpointContext, TimelineClipExecutionRef},
@@ -142,6 +143,7 @@ impl EffectFloatProcessorInstance for Factory {
             endpoint,
         };
         let media = |placement, graph| crate::TimelineMediaPlan {
+            analysis: None,
             placement,
             asset_id: AssetId::new(),
             color_space_override: None,
@@ -151,7 +153,7 @@ impl EffectFloatProcessorInstance for Factory {
             frame_rate_override: None,
             source_sample: mondrian_core::SourceSampleTarget::covering(image.time),
             opacity: 1.0,
-            blend_mode: BlendMode::Normal,
+            blend_mode: CoreBlendMode::Normal,
             transform: [1., 0., 0., 0., 1., 0.],
             effect_graph: graph,
             frame_seed: 12,

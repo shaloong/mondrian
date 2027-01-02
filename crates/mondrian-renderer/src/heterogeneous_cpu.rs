@@ -1167,14 +1167,9 @@ fn validate_working_frame_contract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mondrian_core::BlendMode;
-    use mondrian_core::{
-        effect_data::{EffectNode, EffectType},
-        PropertyValue, TimelineTime, WorkingRgbaF32Frame,
-    };
+    use mondrian_core::{BlendMode, WorkingRgbaF32Frame};
     use mondrian_effects::{
-        compile_reference_render_graph, EffectGraphBuilderState, EffectNodeExt, EffectRenderOp,
-        PreparedEffectProgram,
+        compile_reference_render_graph, EffectGraphBuilderState, EffectRenderOp,
     };
 
     const EXTENT: EffectFrameExtent = EffectFrameExtent::new(3, 2);
@@ -1196,33 +1191,7 @@ mod tests {
     }
 
     fn graph() -> Arc<CompiledEffectGraph> {
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .set_static_value_by_parameter(
-                &EffectType::BasicCorrection
-                    .parameter_id("exposure")
-                    .expect("built-in exposure parameter"),
-                PropertyValue::Float(0.25),
-            )
-            .expect("enable Basic Correction GPU operation");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        grain
-            .set_static_value_by_parameter(
-                &EffectType::Grain
-                    .parameter_id("amount")
-                    .expect("built-in grain amount parameter"),
-                PropertyValue::Float(0.1),
-            )
-            .expect("enable Grain GPU operation");
-        let effects = [
-            EffectNode::with_defaults(EffectType::GaussianBlur),
-            correction,
-            grain,
-        ];
-        PreparedEffectProgram::prepare(&effects, &[], WORKING_SPACE)
-            .expect("prepare graph")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile graph")
+        crate::heterogeneous_gpu::tracer::blur_exposure_grain(0.1)
     }
 
     fn item(address: u32) -> HeterogeneousCpuPrefixBatchItem {

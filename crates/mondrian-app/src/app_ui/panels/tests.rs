@@ -2,7 +2,9 @@ use super::*;
 use crate::app::preview_unavailability::PreviewOutputStage;
 use crate::app::product_action::TimelineSelectionEdit;
 use crate::app::AppMessage;
-use mondrian_core::automation::{ParameterInvalidValuePolicy, ParameterNumericContract};
+use mondrian_core::automation::{
+    ParameterInvalidValuePolicy, ParameterNumericContract, PropertyValueType,
+};
 use mondrian_export::queue::{ExportFailure, ExportFailureReason};
 use mondrian_media::VideoColorDiagnosticIssueAggregate;
 use mondrian_ui_widgets::CurvePointTarget;
@@ -294,6 +296,7 @@ fn mask_shape_and_tracking_status_follow_locale_without_label_based_branching() 
         mask_id: MaskId::new(),
         label: "Mask 1".to_owned(),
         enabled: true,
+        participation: MaskParticipation::ClipCoverage,
         locked: false,
         shape_animation_enabled: true,
         shape_kind: InspectorMaskShapeKind::Path,
@@ -538,6 +541,7 @@ fn inspector_model_projects_asset_components_and_physical_binding_separately() {
         channel_layout: ChannelLayout::Stereo,
         bit_depth: 24,
         avg_bitrate: 256_000,
+        source_timecode: None,
     };
     let info = mondrian_media::MediaInfo {
         duration: std::time::Duration::from_secs(1),
@@ -1230,6 +1234,236 @@ fn inspector_vendor_choice_caption_keeps_canonical_dispatch_across_locales() {
 }
 
 #[test]
+fn inspector_mask_reference_lists_available_masks_and_writes_stable_identity() {
+    use crate::app::product_action::VisualEffectSetParameterValuePayload;
+    use mondrian_core::automation::{AnimatedProperty, PropertyDescriptor};
+
+    let make_mask = |label: &str, enabled| InspectorMaskModel {
+        mask_id: MaskId::new(),
+        label: label.to_owned(),
+        enabled,
+        participation: MaskParticipation::ClipCoverage,
+        locked: false,
+        shape_animation_enabled: false,
+        shape_kind: InspectorMaskShapeKind::Rectangle,
+        tracking_status: None,
+        has_tracking_recipe: false,
+        properties: Vec::new(),
+    };
+    let enabled = make_mask("Geometry", true);
+    let disabled = make_mask("Disabled", false);
+    let duplicate = make_mask("Duplicate", true);
+    let mut property = AnimatedProperty::from_descriptor(PropertyDescriptor::new(
+        "fixture.geometry",
+        "Geometry",
+        PropertyValue::MaskReference(None),
+    ));
+    property
+        .set_static_value(PropertyValue::MaskReference(Some(disabled.mask_id)))
+        .unwrap();
+    let localizer = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let model = inspector_property_model(
+        "fixture.geometry",
+        &property,
+        TimelineTime::ZERO,
+        &localizer,
+    );
+    let selection = SelectedClipRef {
+        track_id: TrackId::new(),
+        is_video_track: true,
+        clip_id: ClipId::new(),
+    };
+    let effect_id = EffectId::new();
+    let mut widget = inspector_property_value_widget_with_masks(
+        &localizer,
+        &model,
+        true,
+        Some(InspectorPropertyTarget::Effect {
+            clip_id: selection.clip_id,
+            effect_id,
+            parameter: model.address.clone(),
+        }),
+        &[disabled, duplicate.clone(), enabled.clone(), duplicate],
+    );
+    assert_eq!(
+        widget.accessibility().unwrap().name,
+        Some(localizer.text("mask-reference-unavailable"))
+    );
+    widget.layout(Rect::new(0.0, 0.0, 220.0, 28.0));
+    let actions = RefCell::new(Vec::new());
+    let dispatch = |action| actions.borrow_mut().push(action);
+    let mut focus = DummyFocus;
+    let mut shortcut = DummyShortcut;
+    let mut tooltip = DummyTooltip;
+    let mut requests = EventRequests::default();
+    let mut ctx = event_ctx(
+        &mut focus,
+        &mut shortcut,
+        &mut tooltip,
+        &mut requests,
+        &dispatch,
+    );
+    widget.event(
+        &UiEvent::MouseDown {
+            position: Point::new(20.0, 14.0),
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        },
+        &mut ctx,
+    );
+    let choices = widget.accessibility_virtual_children();
+    assert_eq!(
+        choices.iter().map(|choice| choice.name.as_str()).collect::<Vec<_>>(),
+        ["No mask", "Geometry"]
+    );
+    let position = Point::new(choices[1].bounds.x + 5.0, choices[1].bounds.y + 5.0);
+    widget.event(
+        &UiEvent::MouseMove { position, modifiers: Modifiers::none() },
+        &mut ctx,
+    );
+    widget.event(
+        &UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+        &mut ctx,
+    );
+    let actions = actions.borrow();
+    let [Action::Custom { payload, .. }] = actions.as_slice() else {
+        panic!("one effect parameter write expected");
+    };
+    let write: VisualEffectSetParameterValuePayload =
+        serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(write.clip_id, selection.clip_id);
+    assert_eq!(write.effect_id, effect_id);
+    assert_eq!(
+        write.write,
+        ParameterValueWrite::Value {
+            parameter: model.address,
+            value: PropertyValue::MaskReference(Some(enabled.mask_id)),
+        }
+    );
+}
+
+#[test]
+fn reshape_inspector_adds_a_localized_pair_through_the_typed_property_action() {
+    use crate::app::product_action::VisualEffectSetParameterValuePayload;
+    use mondrian_core::{
+        MaskCorrespondenceInterpolation, MaskCorrespondencePoint, MaskCorrespondencePoints,
+    };
+
+    let kind = EffectType::Reshape;
+    let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+    let parameter = kind.parameter_id("correspondence_points").unwrap();
+    let pair = MaskCorrespondencePoint {
+        id: 4,
+        source: 0.125,
+        destination: 0.375,
+        interpolation: MaskCorrespondenceInterpolation::Smooth,
+    };
+    effect
+        .set_static_value_by_parameter(
+            &parameter,
+            PropertyValue::MaskCorrespondencePoints(
+                MaskCorrespondencePoints::new(vec![pair]).unwrap(),
+            ),
+        )
+        .unwrap();
+    let (path, property) = effect
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &parameter)
+        .unwrap();
+    let selection = SelectedClipRef {
+        track_id: TrackId::new(),
+        is_video_track: true,
+        clip_id: ClipId::new(),
+    };
+    for locale in [AppUiLocale::EnUs, AppUiLocale::ZhCn] {
+        let localizer = Localizer::new(locale).unwrap();
+        let model = inspector_property_model(path, property, TimelineTime::ZERO, &localizer);
+        let height = effect_property_row_height(&model.value).unwrap();
+        let mut widget =
+            effect_property_value_widget(&localizer, &model, true, Some(selection), effect.id);
+        widget.layout(Rect::new(0.0, 0.0, 170.0, height));
+        assert_eq!(widget.child_count(), 4);
+        for (index, id) in [
+            "inspector-reshape-source-position",
+            "inspector-reshape-destination-position",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let coordinate = widget.child(index).unwrap().child(1).unwrap();
+            assert_eq!(
+                coordinate.accessibility().unwrap().name,
+                Some(localizer.text(id))
+            );
+        }
+
+        let actions = RefCell::new(Vec::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let mut ctx = event_ctx(
+            &mut focus,
+            &mut shortcut,
+            &mut tooltip,
+            &mut requests,
+            &dispatch,
+        );
+        let add = widget.child_mut(3).unwrap();
+        assert_eq!(
+            add.accessibility().unwrap().name,
+            Some(localizer.text("inspector-reshape-add-pair"))
+        );
+        let point = Point::new(20.0, height - 17.0);
+        assert!(add.hit_test(point));
+        for event in [
+            UiEvent::MouseDown {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            add.event(&event, &mut ctx);
+        }
+        let recorded = actions.borrow();
+        let [Action::Custom { payload, .. }] = recorded.as_slice() else {
+            panic!("expected one point pair write");
+        };
+        let payload: VisualEffectSetParameterValuePayload =
+            serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(payload.clip_id, selection.clip_id);
+        assert_eq!(payload.effect_id, effect.id);
+        let ParameterValueWrite::Value {
+            parameter,
+            value: PropertyValue::MaskCorrespondencePoints(points),
+        } = payload.write
+        else {
+            panic!("expected typed correspondence points");
+        };
+        assert_eq!(parameter, model.address);
+        assert_eq!(
+            points.points(),
+            &[
+                pair,
+                MaskCorrespondencePoint {
+                    id: 1,
+                    source: 0.625,
+                    destination: 0.875,
+                    interpolation: MaskCorrespondenceInterpolation::Smooth,
+                },
+            ]
+        );
+    }
+}
+
+#[test]
 fn inspector_parameter_locale_preserves_title_author_keys_and_history() {
     let mut sequence = Sequence::new("Localized Title");
     let track_id = sequence.video_tracks[0].id;
@@ -1264,9 +1498,19 @@ fn inspector_parameter_locale_preserves_title_author_keys_and_history() {
             "Font size",
             "Fill",
             "Tracking",
+            "Text Reveal",
             "Line height",
             "Horizontal alignment",
-            "Vertical alignment"
+            "Vertical alignment",
+            "Outline width (px)",
+            "Outline color",
+            "Shadow distance (px)",
+            "Shadow angle (°)",
+            "Shadow softness (px)",
+            "Shadow color",
+            "Background color",
+            "Background opacity (%)",
+            "Title opacity (%)"
         ]
     );
     let chinese = InspectorPanelModel::from_app_state(&state, &chinese_localizer());
@@ -1288,7 +1532,11 @@ fn inspector_parameter_locale_preserves_title_author_keys_and_history() {
         assert_eq!(en.value, pseudo.value);
         assert_ne!(en.label, pseudo.label);
     }
-    let property = &model.clip_properties[8];
+    let property = model
+        .clip_properties
+        .iter()
+        .find(|property| property.schema.parameter_id.as_str() == "mondrian.title.horizontal_align")
+        .expect("horizontal alignment remains independently addressable");
     let mut widget = inspector_property_value_widget(
         &english,
         property,
@@ -1557,6 +1805,183 @@ fn inspector_title_font_catalog_preserves_unavailable_names_and_routes_exact_fam
 }
 
 #[test]
+fn inspector_metadata_burn_in_video_choices_resolve_in_both_catalogs_for_all_lines() {
+    use mondrian_core::{BasicTitle, TITLE_METADATA_LINE_PATHS};
+    let properties =
+        BasicTitle::new_metadata_burn_in(mondrian_core::default_basic_title_font_family())
+            .unwrap()
+            .property_bag();
+    for (locale, labels) in [
+        (
+            AppUiLocale::EnUs,
+            [
+                "Video codec",
+                "Encoded resolution",
+                "Media frame rate",
+                "Sound timecode",
+                "Scene",
+                "Shot",
+                "Take",
+                "Camera",
+                "Keywords",
+                "External source ID",
+            ],
+        ),
+        (
+            AppUiLocale::ZhCn,
+            [
+                "视频编码",
+                "编码分辨率",
+                "媒体帧率",
+                "声音时码",
+                "场次",
+                "镜号",
+                "拍次",
+                "机位",
+                "关键词",
+                "外部素材标识",
+            ],
+        ),
+    ] {
+        let localizer = Localizer::new(locale).unwrap();
+        for paths in TITLE_METADATA_LINE_PATHS {
+            let grid = inspector_property_model(
+                paths.display_rate,
+                properties.property(paths.display_rate).unwrap(),
+                TimelineTime::ZERO,
+                &localizer,
+            );
+            assert_eq!(grid.enum_labels.len(), 11);
+            for (key, label) in &grid.enum_labels {
+                assert_eq!(
+                    localizer.parameter_text(&format!("mondrian.title.option.{key}"), "missing"),
+                    *label
+                );
+            }
+            let field = properties.property(paths.field).unwrap();
+            let model =
+                inspector_property_model(paths.field, field, TimelineTime::ZERO, &localizer);
+            for (key, label) in [
+                "video_codec",
+                "encoded_resolution",
+                "media_frame_rate",
+                "sound_timecode",
+                "scene",
+                "shot",
+                "take",
+                "camera",
+                "keywords",
+                "external_source_id",
+            ]
+            .into_iter()
+            .zip(labels)
+            {
+                assert_eq!(model.enum_labels[key], label);
+                assert_eq!(
+                    localizer.parameter_text(&format!("mondrian.title.option.{key}"), "missing"),
+                    label
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inspector_title_sections_group_visible_native_fields_and_keep_compact_typography() {
+    use mondrian_core::{TitleTimecode, TITLE_METADATA_LINE_PATHS};
+    let start = TimelineTime::ZERO;
+    let end = TimelineTime::ONE;
+    let font = mondrian_core::default_basic_title_font_family();
+    for (clip, group) in [
+        (Clip::new_basic_title("Text", font, start, end), None),
+        (
+            Clip::new_timecode_title(TitleTimecode::default(), font, start, end),
+            Some("inspector-title-timecode"),
+        ),
+        (
+            Clip::new_numbers_title(font, start, end),
+            Some("inspector-title-numbers"),
+        ),
+        (
+            Clip::new_clip_info_title(font, start, end),
+            Some("inspector-title-clip-info"),
+        ),
+        (
+            Clip::new_metadata_burn_in_title(font, start, end),
+            Some("metadata"),
+        ),
+    ] {
+        let clip = clip.unwrap();
+        let mut sequence = Sequence::new("Inspector titles");
+        let track_id = sequence.video_tracks[0].id;
+        let clip_id = clip.id;
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, clip_id, is_video_track: true }];
+        for localizer in [
+            chinese_localizer(),
+            Localizer::new(AppUiLocale::EnUs).unwrap(),
+        ] {
+            let model = InspectorPanelModel::from_app_state(&state, &localizer);
+            let mut panel = inspector_panel(&model, &localizer);
+            let mut actual = Vec::new();
+            while let Some(section) = panel.pop_section() {
+                actual.push((section.title().to_owned(), section.row_count()));
+            }
+            actual.reverse();
+            let mut expected = Vec::new();
+            match group {
+                Some("metadata") => {
+                    for (index, line) in TITLE_METADATA_LINE_PATHS.into_iter().enumerate() {
+                        let count =
+                            model.clip_properties.iter().filter(|p| line.contains(&p.path)).count();
+                        assert!(count >= 1);
+                        expected.push((
+                            localizer.text(&format!("inspector-title-metadata-line-{}", index + 1)),
+                            count,
+                        ));
+                    }
+                }
+                Some(heading) => {
+                    let count = model
+                        .clip_properties
+                        .iter()
+                        .filter(|p| {
+                            !mondrian_core::BasicTitle::PROPERTY_PATHS.contains(&p.path.as_str())
+                        })
+                        .count();
+                    assert!(count > 0);
+                    expected.push((localizer.text(heading), count));
+                }
+                None => {}
+            }
+            let typography_rows = match group {
+                None => 8,
+                Some("inspector-title-timecode") => 6,
+                _ => 7,
+            };
+            assert!(model
+                .clip_properties
+                .iter()
+                .any(|property| property.path == mondrian_core::BasicTitle::REVEAL_PATH));
+            expected.extend([
+                (localizer.text("inspector-basic-title"), typography_rows),
+                (localizer.text("inspector-title-outline"), 2),
+                (localizer.text("inspector-title-shadow"), 4),
+                (localizer.text("inspector-title-background"), 2),
+                (localizer.text("inspector-title-compositing"), 1),
+            ]);
+            assert!(
+                actual.windows(expected.len()).any(|slice| slice == expected),
+                "expected {expected:?} in {actual:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn inspector_model_exposes_basic_title_properties_in_canonical_order() {
     let mut sequence = Sequence::new("Inspector Basic Title");
     let track_id = sequence.video_tracks[0].id;
@@ -1594,6 +2019,145 @@ fn inspector_model_exposes_basic_title_properties_in_canonical_order() {
         model.clip_properties[0].value,
         PropertyValue::Text("Mondrian".to_owned())
     );
+
+    let english =
+        Localizer::new(crate::app_ui::localization::AppUiLocale::EnUs).expect("English catalog");
+    let english_model = InspectorPanelModel::from_app_state(&state, &english);
+    for (path, zh, en) in [
+        (
+            mondrian_core::BasicTitle::STROKE_WIDTH_PATH,
+            "描边宽度（px）",
+            "Outline width (px)",
+        ),
+        (
+            mondrian_core::BasicTitle::SHADOW_DISTANCE_PATH,
+            "阴影距离（px）",
+            "Shadow distance (px)",
+        ),
+        (
+            mondrian_core::BasicTitle::SHADOW_ANGLE_PATH,
+            "阴影角度（°）",
+            "Shadow angle (°)",
+        ),
+        (
+            mondrian_core::BasicTitle::BACKGROUND_OPACITY_PATH,
+            "背景不透明度（%）",
+            "Background opacity (%)",
+        ),
+        (
+            mondrian_core::BasicTitle::OPACITY_PATH,
+            "标题不透明度（%）",
+            "Title opacity (%)",
+        ),
+    ] {
+        let localized = model.clip_properties.iter().find(|row| row.path == path).unwrap();
+        let translated = english_model.clip_properties.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(localized.label, zh);
+        assert_eq!(translated.label, en);
+        assert_eq!(localized.address, translated.address);
+        assert!(!localized.is_animatable);
+    }
+}
+
+#[test]
+fn numbers_title_inspector_keeps_alignment_and_hides_dormant_decimal_controls() {
+    use mondrian_core::{BasicTitle, PropertyHost, PropertyMutation};
+
+    for (format, shows_digits) in [("currency", true), ("date", false), ("timecode", false)] {
+        let mut sequence = Sequence::new("Numbers");
+        let track_id = sequence.video_tracks[0].id;
+        let mut clip = Clip::new_numbers_title(
+            mondrian_core::default_basic_title_font_family(),
+            TimelineTime::ZERO,
+            tt(25, sequence.time_base()),
+        )
+        .unwrap();
+        clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: BasicTitle::NUMBERS_FORMAT_PATH.to_owned(),
+            value: PropertyValue::Enum(format.to_owned()),
+        })
+        .unwrap();
+        let clip_id = clip.id;
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, is_video_track: true, clip_id }];
+        let model = InspectorPanelModel::from_app_state(&state, &chinese_localizer());
+        let property = |path| model.clip_properties.iter().find(|item| item.path == path);
+        assert!(property(BasicTitle::TEXT_PATH).is_none());
+        assert!(property(BasicTitle::HORIZONTAL_ALIGN_PATH).is_some());
+        assert_eq!(
+            property(BasicTitle::NUMBERS_STEP_PATH).unwrap().label,
+            "步长"
+        );
+        assert_eq!(
+            property(BasicTitle::NUMBERS_DECIMALS_PATH).is_some(),
+            shows_digits
+        );
+        assert_eq!(
+            property(BasicTitle::NUMBERS_FORMAT_PATH).unwrap().enum_labels["number"],
+            "数字"
+        );
+    }
+}
+
+#[test]
+fn timecode_title_inspector_exposes_only_relevant_localized_clock_controls() {
+    use mondrian_core::{BasicTitle, TitleTimecode, TitleTimecodeSource};
+
+    for source in [
+        TitleTimecodeSource::Sequence,
+        TitleTimecodeSource::Media {
+            reference: mondrian_core::VisualSourceReference::Unbound,
+        },
+        TitleTimecodeSource::Custom {
+            frames_per_second: 30,
+            drop_frame: false,
+            start_frame: 0,
+        },
+    ] {
+        let mut sequence = Sequence::new("Timecode");
+        let track_id = sequence.video_tracks[0].id;
+        let clip = Clip::new_timecode_title(
+            TitleTimecode { source, ..TitleTimecode::default() },
+            mondrian_core::default_basic_title_font_family(),
+            TimelineTime::ZERO,
+            tt(25, sequence.time_base()),
+        )
+        .unwrap();
+        let clip_id = clip.id;
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.selection.selected_clips =
+            vec![SelectedClipRef { track_id, is_video_track: true, clip_id }];
+        let model = InspectorPanelModel::from_app_state(&state, &chinese_localizer());
+        let property = |path| model.clip_properties.iter().find(|item| item.path == path);
+        assert_eq!(
+            property(BasicTitle::TIMECODE_FORMAT_PATH).unwrap().label,
+            "显示格式"
+        );
+        assert_eq!(
+            property(BasicTitle::TIMECODE_POSITION_PATH).unwrap().label,
+            "文本位置（像素）"
+        );
+        assert!(property(BasicTitle::TEXT_PATH).is_none());
+        assert_eq!(
+            property(BasicTitle::TIMECODE_MEDIA_CLIP_PATH).map(|model| model.label.as_str()),
+            matches!(source, TitleTimecodeSource::Media { .. }).then_some("媒体片段")
+        );
+        for path in [
+            BasicTitle::TIMECODE_RATE_PATH,
+            BasicTitle::TIMECODE_DROP_PATH,
+            BasicTitle::TIMECODE_START_PATH,
+        ] {
+            assert_eq!(
+                property(path).is_some(),
+                matches!(source, TitleTimecodeSource::Custom { .. })
+            );
+        }
+    }
 }
 
 #[test]
@@ -3192,7 +3756,9 @@ fn source_frame_feedback_updates_existing_number_and_slider_controls() {
     model.source.as_mut().unwrap().frame = 63;
     assert!(crate::app_ui::shell::update_viewer_widgets(
         &mut *widget,
-        &model
+        &model,
+        false,
+        false
     ));
     assert_eq!(number(&*widget, &frame_key), Some((number_id, 63)));
     assert_eq!(slider(&*widget, &scrub_key), Some((slider_id, 0.63)));
@@ -5954,7 +6520,7 @@ fn app_state_models_map_sequence_selection_and_basic_inspector_values() {
 }
 
 #[test]
-fn crop_definition_projects_four_percent_parameters_into_inspector() {
+fn crop_definition_projects_current_parameters_into_inspector() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("Crop inspector");
     let tb = sequence.time_base();
@@ -5989,14 +6555,25 @@ fn crop_definition_projects_four_percent_parameters_into_inspector() {
             "mondrian.effect.builtin.crop.top",
             "mondrian.effect.builtin.crop.right",
             "mondrian.effect.builtin.crop.bottom",
+            "mondrian.effect.builtin.crop.zoom",
+            "mondrian.effect.builtin.crop.feather",
         ]
     );
-    assert!(crop.properties.iter().all(|property| {
+    // The four legacy insets keep their percent bounds; the later Zoom/Feather
+    // controls carry bool / output-pixel contracts and stay visible.
+    assert!(crop.properties[..4].iter().all(|property| {
         property.hard_min == Some(0.0)
             && property.hard_max == Some(100.0)
             && property.step == Some(0.1)
             && property.is_animatable
     }));
+    assert_eq!(crop.properties[4].value, PropertyValue::Bool(false));
+    assert!(crop.properties[4].is_animatable);
+    assert_eq!(crop.properties[5].value, PropertyValue::Float(0.0));
+    assert_eq!(crop.properties[5].hard_min, Some(0.0));
+    assert_eq!(crop.properties[5].hard_max, Some(100.0));
+    assert_eq!(crop.properties[5].step, Some(0.1));
+    assert!(crop.properties[5].is_animatable);
 }
 
 #[test]
@@ -7086,6 +7663,54 @@ fn effect_panel_localizes_labels_while_preserving_tree_and_action_identity() {
 }
 
 #[test]
+fn vector_motion_reports_title_only_availability_and_inserts_before_raster_effects() {
+    use mondrian_effects::EffectType;
+    let mut sequence = Sequence::new("Title geometry");
+    let track_id = sequence.video_tracks[0].id;
+    let tb = sequence.time_base();
+    let media = Clip::new(AssetId::new(), tt(0, tb), tt(20, tb)).unwrap();
+    let title = Clip::new_basic_title(
+        "Title",
+        mondrian_core::default_basic_title_font_family(),
+        tt(20, tb),
+        tt(20, tb),
+    )
+    .unwrap();
+    let media_id = media.id;
+    let title_id = title.id;
+    sequence.video_tracks[0].add_clip(media).unwrap();
+    sequence.video_tracks[0].add_clip(title).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    let select = |clip_id| SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips = vec![select(media_id)];
+    for (locale, name, reason) in [
+        (
+            AppUiLocale::EnUs,
+            "Vector Motion",
+            "Requires an editable title",
+        ),
+        (AppUiLocale::ZhCn, "矢量运动", "仅可用于可编辑的标题"),
+    ] {
+        let localizer = Localizer::new(locale).unwrap();
+        let panel =
+            PanelListModel::from_app_effect_registry_with_localizer(&state, Some(&localizer));
+        let item = panel.items.iter().find(|row| row.title == name).unwrap();
+        assert!(item.disabled && item.activate_action.is_none());
+        assert_eq!(item.subtitle, reason);
+    }
+    assert!(state.add_effect_to_clip(media_id, EffectType::VectorMotion).is_err());
+    state.selection.selected_clips = vec![select(title_id)];
+    let panel = PanelListModel::from_app_effect_registry(&state);
+    let item = panel.items.iter().find(|row| row.title == "矢量运动").unwrap();
+    assert!(!item.disabled && item.activate_action.is_some());
+    let pixel = state.add_effect_to_clip(title_id, EffectType::Sharpen).unwrap();
+    let motion = state.add_effect_to_clip(title_id, EffectType::VectorMotion).unwrap();
+    let title = state.active_sequence().unwrap().find_clip(title_id).unwrap();
+    assert_eq!([title.effects[0].id, title.effects[1].id], [motion, pixel]);
+}
+
+#[test]
 fn effect_panel_model_adds_effect_actions_for_selected_video_clip() {
     let mut sequence = Sequence::new("edit");
     let tb = sequence.time_base();
@@ -7298,25 +7923,58 @@ fn primary_grade_catalog_and_inspector_are_typed_animatable_and_undoable() {
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        ["色温", "色调"]
+        ["色温", "色调", "强度", "吸管取样"]
     );
-    assert!(white_balance.properties.iter().all(|property| {
+    // COL-21 added the Strength Float and eyedropper Color after the original
+    // Kelvin/Tint workbook rows; the typed rows remain visible in schema order.
+    assert!(white_balance.properties[..3].iter().all(|property| {
         property.is_animatable && matches!(property.value, PropertyValue::Float(_))
     }));
+    assert!(matches!(
+        white_balance.properties[3].value,
+        PropertyValue::Color(_)
+    ));
 
     let primaries = &models.inspector.effects[1];
     assert_eq!(primaries.label, "主色轮");
+    assert_eq!(primaries.properties.len(), 55);
     assert_eq!(
         primaries
             .properties
             .iter()
             .map(|property| property.label.as_str())
+            .take(8)
             .collect::<Vec<_>>(),
-        ["偏移", "暗部（Lift）", "中间调（Gamma）", "亮部（Gain）"]
+        [
+            "黑平衡",
+            "灰平衡",
+            "白平衡",
+            "阴影阈值",
+            "阴影柔和度",
+            "高光阈值",
+            "高光柔和度",
+            "色相角度"
+        ]
     );
-    assert!(primaries.properties.iter().all(|property| {
-        property.is_animatable && matches!(property.value, PropertyValue::Vec3(_))
-    }));
+    assert!(
+        primaries.properties[..49].iter().all(|property| property.is_animatable),
+        "all primary and secondary continuous controls are animatable"
+    );
+    assert!(primaries.properties[49..52].iter().all(|row| !row.is_animatable));
+    assert!(primaries.properties[52..].iter().all(|row| row.is_animatable));
+    let trims = &primaries.properties[53..];
+    assert_eq!(trims[0].label, "RGB 增益");
+    assert_eq!(trims[1].label, "RGB 偏移");
+    assert_eq!(trims[0].value, PropertyValue::Vec3(glam::Vec3::ONE));
+    assert_eq!(trims[1].value, PropertyValue::Vec3(glam::Vec3::ZERO));
+    assert_eq!(
+        primaries
+            .properties
+            .iter()
+            .filter(|property| matches!(property.value, PropertyValue::Color(_)))
+            .count(),
+        6
+    );
 
     let cdl = &models.inspector.effects[2];
     assert_eq!(cdl.label, "ASC CDL");
@@ -7386,9 +8044,81 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        ["强度"]
+        ["当前色域", "当前伽马", "限制色域到"]
     );
-    assert!(gamut.properties[0].is_animatable);
+    assert!(gamut
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("色域限制器")));
+    assert!(gamut.properties.iter().all(|property| !property.is_animatable));
+    assert!(gamut
+        .properties
+        .iter()
+        .all(|property| property.value == PropertyValue::Enum("timeline".to_owned())));
+    assert_eq!(
+        gamut
+            .properties
+            .iter()
+            .map(|property| property.enum_labels.len())
+            .collect::<Vec<_>>(),
+        [11, 14, 11]
+    );
+    assert_eq!(
+        gamut.properties[0].enum_labels["timeline"],
+        "时间线工作色域"
+    );
+    assert_eq!(gamut.properties[0].enum_labels["aces_ap0"], "ACES AP0");
+    assert_eq!(
+        gamut.properties[0].enum_labels["davinci_wide_gamut"],
+        "DaVinci Wide Gamut"
+    );
+    assert_eq!(
+        gamut.properties[0].enum_labels["arri_wide_gamut3"],
+        "ARRI Wide Gamut 3"
+    );
+    assert_eq!(
+        gamut.properties[0].enum_labels["arri_wide_gamut4"],
+        "ARRI Wide Gamut 4"
+    );
+    assert_eq!(
+        gamut.properties[1].enum_labels["timeline"],
+        "时间线（线性）"
+    );
+    assert_eq!(
+        gamut.properties[2].enum_labels["timeline"],
+        "时间线工作色域"
+    );
+    assert_eq!(gamut.properties[1].enum_labels["gamma_2_2"], "Gamma 2.2");
+    assert_eq!(gamut.properties[1].enum_labels["gamma_2_5"], "Gamma 2.5");
+    assert_eq!(gamut.properties[1].enum_labels["acescct"], "ACEScct");
+    assert_eq!(
+        gamut.properties[1].enum_labels["davinci_intermediate"],
+        "DaVinci Intermediate"
+    );
+    assert_eq!(gamut.properties[1].enum_labels["st2084"], "ST2084");
+    assert_eq!(
+        gamut.properties[1].enum_labels["rec2100_hlg"],
+        "Rec.2100 HLG"
+    );
+    assert_eq!(gamut.properties[1].enum_labels["arri_logc3"], "ARRI LogC3");
+    assert_eq!(gamut.properties[1].enum_labels["arri_logc4"], "ARRI LogC4");
+    assert_eq!(gamut.properties[2].enum_labels["p3d65"], "P3 D65");
+    assert_eq!(
+        gamut.properties[2].enum_labels["davinci_wide_gamut"],
+        "DaVinci Wide Gamut"
+    );
+    assert_eq!(
+        gamut.properties[2].enum_labels["arri_wide_gamut3"],
+        "ARRI Wide Gamut 3"
+    );
+    assert_eq!(
+        gamut.properties[2].enum_labels["arri_wide_gamut4"],
+        "ARRI Wide Gamut 4"
+    );
+    assert!(
+        gamut.properties.iter().all(|property| property.label != "强度"),
+        "fresh v2 must hide the inert legacy amount row"
+    );
 
     let highlight = &models.inspector.effects[1];
     assert_eq!(highlight.label, "高光恢复");
@@ -7398,11 +8128,543 @@ fn inspector_exposes_gamut_compression_and_highlight_recovery_schema() {
             .iter()
             .map(|property| property.label.as_str())
             .collect::<Vec<_>>(),
-        ["起始阈值", "过渡宽度", "恢复强度"]
+        [
+            "自动数量",
+            "阴影数量",
+            "高光数量",
+            "阴影色调宽度",
+            "阴影半径",
+            "高光色调宽度",
+            "高光半径",
+            "颜色校正",
+            "中间调对比度",
+            "修剪黑色",
+            "修剪白色",
+            "与原始图像混合",
+            "时域平滑（秒）",
+            "场景切换阈值",
+        ]
     );
-    assert!(highlight.properties.iter().all(|property| {
-        property.is_animatable && matches!(property.value, PropertyValue::Float(_))
-    }));
+    assert_eq!(
+        highlight.properties.len(),
+        14,
+        "Highlight Recovery exposes twelve spatial and two temporal controls"
+    );
+    assert!(highlight
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("阴影/高光")));
+    assert!(
+        highlight.properties.iter().all(|property| property.is_animatable),
+        "fresh Stage-A rows (including the Auto Amounts Bool) are animatable"
+    );
+    assert_eq!(highlight.properties[0].value, PropertyValue::Bool(false));
+    assert_eq!(highlight.properties[1].value, PropertyValue::Float(50.0));
+    assert_eq!(highlight.properties[12].value, PropertyValue::Float(0.0));
+    assert_eq!(highlight.properties[13].value, PropertyValue::Float(0.0));
+    assert!(
+        !highlight.properties.iter().any(|property| matches!(
+            property.label.as_str(),
+            "起始阈值" | "过渡宽度" | "恢复强度"
+        )),
+        "fresh v2 must hide the inert legacy threshold/rolloff/strength rows"
+    );
+
+    // Inspect truncated catalogs verbatim. They cannot be compiled.
+    let effect_id = gamut.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Gamut Compression");
+    let stored_paths = [
+        ("current_gamut", 8_usize),
+        ("current_gamma", 7),
+        ("limiting_gamut", 8),
+    ]
+    .into_iter()
+    .map(|(parameter, old_option_count)| {
+        let parameter_id =
+            EffectType::GamutCompression.parameter_id(parameter).expect("v2 parameter id");
+        let stored_path = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id)
+            .map(|(path, _)| path.to_string())
+            .expect("stored menu path");
+        (stored_path, old_option_count)
+    })
+    .collect::<Vec<_>>();
+    let mut old_v20 = serde_json::to_value(&*effect).expect("serialize fresh v2");
+    let fresh_json = old_v20.clone();
+    for (property_path, old_option_count) in &stored_paths {
+        let options = old_v20["properties"]["properties"][property_path]["descriptor"]["schema"]
+            ["enum_options"]
+            .as_array_mut()
+            .expect("menu enum options");
+        options.truncate(*old_option_count);
+    }
+    *effect = serde_json::from_value(old_v20).expect("deserialize frozen v2.0 schema");
+    let v20_models = AppUiPanelModels::from_app_state(&state);
+    let v20_gamut = &v20_models.inspector.effects[0];
+    assert_eq!(
+        v20_gamut
+            .properties
+            .iter()
+            .map(|property| property.enum_labels.len())
+            .collect::<Vec<_>>(),
+        [8, 7, 8],
+        "v2.0 Inspector keeps its stored 8/7/8 menu options"
+    );
+    assert_eq!(
+        v20_gamut.properties[1].enum_labels["timeline"],
+        "时间线（线性）"
+    );
+    assert!(
+        v20_gamut.properties[0].enum_labels.contains_key("aces_ap0")
+            && !v20_gamut.properties[0].enum_labels.contains_key("davinci_wide_gamut")
+            && !v20_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut3")
+            && !v20_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut4")
+    );
+    assert!(
+        v20_gamut.properties[1].enum_labels.contains_key("gamma_2_6")
+            && !v20_gamut.properties[1].enum_labels.contains_key("gamma_2_5")
+            && !v20_gamut.properties[1].enum_labels.contains_key("rec2100_hlg")
+            && !v20_gamut.properties[1].enum_labels.contains_key("arri_logc3")
+            && !v20_gamut.properties[1].enum_labels.contains_key("arri_logc4")
+    );
+    assert!(
+        v20_gamut.properties[2].enum_labels.contains_key("aces_ap0")
+            && !v20_gamut.properties[2].enum_labels.contains_key("davinci_wide_gamut")
+            && !v20_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut3")
+            && !v20_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut4")
+    );
+
+    // The same rule applies when only the final menu entries are absent.
+    let mut old_stage_a = fresh_json;
+    for (property_path, old_v20_option_count) in &stored_paths {
+        let stage_a_option_count = match old_v20_option_count {
+            8 => 9_usize,
+            7 => 12,
+            _ => unreachable!("v2.0 stored menu counts"),
+        };
+        let options = old_stage_a["properties"]["properties"][property_path]["descriptor"]
+            ["schema"]["enum_options"]
+            .as_array_mut()
+            .expect("menu enum options");
+        options.truncate(stage_a_option_count);
+    }
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Gamut Compression");
+    *effect = serde_json::from_value(old_stage_a).expect("deserialize frozen Stage A schema");
+    let stage_a_models = AppUiPanelModels::from_app_state(&state);
+    let stage_a_gamut = &stage_a_models.inspector.effects[0];
+    assert_eq!(
+        stage_a_gamut
+            .properties
+            .iter()
+            .map(|property| property.enum_labels.len())
+            .collect::<Vec<_>>(),
+        [9, 12, 9],
+        "Stage A Inspector keeps its stored 9/12/9 menu options"
+    );
+    assert!(
+        stage_a_gamut.properties[0].enum_labels.contains_key("davinci_wide_gamut")
+            && !stage_a_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut3")
+            && !stage_a_gamut.properties[0].enum_labels.contains_key("arri_wide_gamut4")
+    );
+    assert!(
+        stage_a_gamut.properties[1].enum_labels.contains_key("rec2100_hlg")
+            && !stage_a_gamut.properties[1].enum_labels.contains_key("arri_logc3")
+            && !stage_a_gamut.properties[1].enum_labels.contains_key("arri_logc4")
+    );
+    assert!(
+        stage_a_gamut.properties[2].enum_labels.contains_key("davinci_wide_gamut")
+            && !stage_a_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut3")
+            && !stage_a_gamut.properties[2].enum_labels.contains_key("arri_wide_gamut4")
+    );
+
+    // Removing all menus must leave no fallback control on the clip.
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Gamut Compression");
+    for parameter in ["current_gamut", "current_gamma", "limiting_gamut"] {
+        let expected =
+            EffectType::GamutCompression.parameter_id(parameter).expect("v2 parameter id");
+        let stored_path = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .expect("stored v2 path");
+        assert!(
+            effect.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    assert!(effect
+        .set_static_value_by_parameter(
+            &EffectType::GamutCompression.parameter_id("amount").unwrap(),
+            PropertyValue::Float(0.5),
+        )
+        .is_err());
+    let empty = AppUiPanelModels::from_app_state(&state);
+    assert!(empty.inspector.effects[0].properties.is_empty());
+
+    // A missing menu must never reveal an unrelated slider.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::GamutCompression },
+        ))
+        .expect("add second Gamut Compression");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 3);
+    let second_id = models.inspector.effects[2].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Gamut Compression");
+    let expected = EffectType::GamutCompression
+        .parameter_id("current_gamma")
+        .expect("current_gamma parameter id");
+    let gamma_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored current_gamma path");
+    assert!(second.properties.remove_property(&gamma_path).is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[2];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["当前色域", "限制色域到"]);
+    assert!(
+        !labels.contains(&"强度"),
+        "malformed v2 must not reveal the legacy amount row"
+    );
+}
+
+#[test]
+fn inspector_shows_only_stored_shadow_highlight_controls() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("shadow-highlight-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::HighlightRecovery,
+            },
+        ))
+        .expect("add Highlight Recovery");
+
+    let expected_labels = [
+        "自动数量",
+        "阴影数量",
+        "高光数量",
+        "阴影色调宽度",
+        "阴影半径",
+        "高光色调宽度",
+        "高光半径",
+        "颜色校正",
+        "中间调对比度",
+        "修剪黑色",
+        "修剪白色",
+        "与原始图像混合",
+        "时域平滑（秒）",
+        "场景切换阈值",
+    ];
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    let fresh = &models.inspector.effects[0];
+    assert_eq!(fresh.label, "高光恢复");
+    assert_eq!(
+        fresh
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        expected_labels
+    );
+    assert!(fresh
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("阴影/高光")));
+    assert!(
+        !fresh.properties.iter().any(|property| matches!(
+            property.label.as_str(),
+            "起始阈值" | "过渡宽度" | "恢复强度"
+        )),
+        "no retired controls"
+    );
+    assert_eq!(fresh.properties[0].value, PropertyValue::Bool(false));
+    assert_eq!(fresh.properties[1].value, PropertyValue::Float(50.0));
+    assert_eq!(fresh.properties[2].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[3].value, PropertyValue::Float(50.0));
+    assert_eq!(fresh.properties[4].value, PropertyValue::Float(30.0));
+    assert_eq!(fresh.properties[5].value, PropertyValue::Float(50.0));
+    assert_eq!(fresh.properties[6].value, PropertyValue::Float(30.0));
+    assert_eq!(fresh.properties[7].value, PropertyValue::Float(20.0));
+    assert_eq!(fresh.properties[8].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[9].value, PropertyValue::Float(0.01));
+    assert_eq!(fresh.properties[10].value, PropertyValue::Float(0.01));
+    assert_eq!(fresh.properties[11].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[12].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[13].value, PropertyValue::Float(0.0));
+    assert!(fresh.properties.iter().all(|property| property.is_animatable));
+
+    // Inspector rows match the declared controls even on a placed clip.
+    let clip = state.active_sequence().unwrap().find_clip(clip_id).unwrap();
+    let node = clip.effects.iter().find(|e| e.id == fresh.effect_id).unwrap();
+    assert_eq!(node.properties.iter().count(), 14);
+    for name in mondrian_effects::SHADOW_HIGHLIGHT_PARAMETER_IDS {
+        let expected = EffectType::HighlightRecovery.parameter_id(name).unwrap();
+        assert!(node.properties.iter().any(|(_, p)| p.descriptor.parameter_id() == &expected));
+    }
+    // A missing row must not synthesize substitute controls.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::HighlightRecovery,
+            },
+        ))
+        .expect("add second Highlight Recovery");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 2);
+    let second_id = models.inspector.effects[1].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Highlight Recovery");
+    let expected = EffectType::HighlightRecovery
+        .parameter_id("shadow_amount")
+        .expect("shadow_amount parameter id");
+    let shadow_amount_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored shadow_amount path");
+    assert!(second.properties.remove_property(&shadow_amount_path).is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[1];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    let mut expected_malformed = expected_labels.to_vec();
+    expected_malformed.retain(|label| *label != "阴影数量");
+    assert_eq!(labels, expected_malformed);
+    assert!(
+        !labels.contains(&"起始阈值")
+            && !labels.contains(&"过渡宽度")
+            && !labels.contains(&"恢复强度"),
+        "no substitute controls"
+    );
+
+    // Removing both temporal rows must not make the inspector invent defaults.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::HighlightRecovery,
+            },
+        ))
+        .expect("add third Highlight Recovery");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 3);
+    let third_id = models.inspector.effects[2].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let third = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == third_id)
+        .expect("third Highlight Recovery");
+    for parameter in ["temporal_smoothing", "scene_detection"] {
+        let expected = EffectType::HighlightRecovery
+            .parameter_id(parameter)
+            .expect("temporal parameter id");
+        let stored_path = third
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .unwrap_or_else(|| panic!("stored temporal path for {parameter}"));
+        assert!(
+            third.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    let incomplete_models = AppUiPanelModels::from_app_state(&state);
+    let incomplete_rows = &incomplete_models.inspector.effects[2];
+    assert_eq!(
+        incomplete_rows
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        expected_labels[..12].to_vec(),
+        "only the twelve remaining rows are displayed"
+    );
+    assert!(incomplete_rows
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("阴影/高光")));
+}
+
+#[test]
+fn inspector_exposes_color_compressor_six_rows_and_add_node_action() {
+    use mondrian_timeline::GradeScope;
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("color-compressor-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::ColorCompressor },
+        ))
+        .expect("add Color Compressor");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 1);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.label, "色彩压缩");
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "目标色红色分量",
+            "目标色绿色分量",
+            "目标色蓝色分量",
+            "压缩色相",
+            "压缩饱和度",
+            "压缩亮度",
+        ],
+        "fresh Color Compressor shows exactly the six workbook rows in order"
+    );
+    assert!(effect
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("色彩压缩")));
+    assert!(effect.properties.iter().all(|property| property.is_animatable));
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.value.clone())
+            .collect::<Vec<_>>(),
+        [
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+        ],
+        "workbook defaults: white target, compressions off"
+    );
+    assert!(
+        effect.properties.iter().all(|property| property.enum_labels.is_empty()),
+        "no preset-colour or other enum menu is invented"
+    );
+    assert!(
+        !effect.properties.iter().any(|property| matches!(
+            property.label.as_str(),
+            "强度" | "压缩量" | "目标色域" | "映射方法" | "当前色域" | "限制色域到"
+        )),
+        "no legacy amount or stale gamut-squeeze rows are exposed"
+    );
+
+    // The add-node allowlist reaches the new effect from the grade hierarchy;
+    // its label is the localized 色彩压缩 and there is exactly one entry.
+    state
+        .dispatch_action(
+            ProductAction::Grade(GradeProductAction::CreateDefinition(
+                GradeCreateDefinitionPayload {
+                    name: "Color Compressor Grade".to_owned(),
+                    assign_to: Some(GradeScope::Clip(clip_id)),
+                },
+            ))
+            .into_external_action(),
+        )
+        .expect("create clip grade");
+    let models = AppUiPanelModels::from_app_state(&state);
+    let add_labels = models
+        .inspector
+        .grade
+        .add_node_actions
+        .iter()
+        .map(|action| action.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        add_labels.contains(&"色彩压缩"),
+        "add-node allowlist must expose 色彩压缩: {add_labels:?}"
+    );
+    assert_eq!(
+        add_labels.iter().filter(|label| **label == "色彩压缩").count(),
+        1,
+        "one add-node action for the new effect"
+    );
 }
 
 #[test]
@@ -7476,6 +8738,745 @@ fn inspector_exposes_grouped_typed_hdr_grading_and_supports_undo() {
     assert_eq!(
         undone.inspector.effects[0].properties[0].value,
         PropertyValue::Float(0.0)
+    );
+}
+
+#[test]
+fn inspector_shows_the_authored_exposure_controls_without_synthesizing_rows() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("exposure-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::BasicCorrection },
+        ))
+        .expect("add Basic Correction");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    let exposure = &models.inspector.effects[0];
+    assert_eq!(exposure.label, "基础调色");
+    assert_eq!(
+        exposure
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "通道",
+            "曝光度",
+            "偏移",
+            "灰度系数校正",
+            "红色曝光度",
+            "红色偏移",
+            "红色灰度系数校正",
+            "绿色曝光度",
+            "绿色偏移",
+            "绿色灰度系数校正",
+            "蓝色曝光度",
+            "蓝色偏移",
+            "蓝色灰度系数校正",
+            "不使用线性光转换",
+        ]
+    );
+    assert_eq!(
+        exposure
+            .properties
+            .iter()
+            .map(|property| property.group_label.as_deref().expect("group label"))
+            .collect::<Vec<_>>(),
+        [
+            "曝光", "主控", "主控", "主控", "红色", "红色", "红色", "绿色", "绿色", "绿色", "蓝色",
+            "蓝色", "蓝色", "曝光",
+        ]
+    );
+    let channels = &exposure.properties[0];
+    assert_eq!(
+        channels.enum_labels.get("master").map(String::as_str),
+        Some("主通道")
+    );
+    assert_eq!(
+        channels.enum_labels.get("individual_channels").map(String::as_str),
+        Some("单个通道")
+    );
+    assert_eq!(
+        exposure.properties[13].description.as_deref(),
+        Some(
+            "说明：关闭时，控件直接在场景线性 RGB 上运算。开启时，各通道先转换为 sRGB 编码值，在编码域执行同一组控件，再用标准分段 sRGB 传递函数转换回场景线性。此 sRGB 路径是 Mondrian 的自定义约定，并不表示其他应用使用相同传递函数。"
+        )
+    );
+    assert!(exposure.properties[..13].iter().all(|property| property.description.is_none()));
+    assert!(exposure.properties[1..13].iter().all(|property| property.is_animatable));
+    assert!(!exposure.properties[0].is_animatable);
+    assert!(!exposure.properties[13].is_animatable);
+    assert_eq!(
+        exposure.properties[0].value,
+        PropertyValue::Enum("master".to_owned())
+    );
+    assert_eq!(exposure.properties[13].value, PropertyValue::Bool(false));
+
+    // Simulate a damaged descriptor set while the inspector is open.
+    let effect_id = exposure.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Basic Correction");
+    let channels = EffectType::BasicCorrection
+        .parameter_id("exposure_channels")
+        .expect("channels parameter ID");
+    let channels_path = {
+        let properties = &effect.properties;
+        properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &channels)
+            .map(|(path, _)| path.to_owned())
+            .expect("stored channels path")
+    };
+    let removed = effect.properties.remove_property(&channels_path);
+    assert!(removed.is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let labels: Vec<&str> = malformed.inspector.effects[0]
+        .properties
+        .iter()
+        .map(|row| row.label.as_str())
+        .collect();
+    assert_eq!(labels.len(), 13);
+    for missing in ["曝光", "对比度", "饱和度", "通道"] {
+        assert!(!labels.contains(&missing));
+    }
+    assert!(labels.contains(&"曝光度"));
+}
+
+#[test]
+fn inspector_shows_all_six_authored_prism_blur_controls() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("prism-blur-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::ChromaticAberration,
+            },
+        ))
+        .expect("add Chromatic Aberration");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    let fresh = &models.inspector.effects[0];
+    assert_eq!(fresh.label, "色差与棱镜模糊");
+    assert_eq!(
+        fresh
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "位置",
+            "模糊强度",
+            "像差距离",
+            "像差强度",
+            "暗角大小",
+            "暗角锐度"
+        ]
+    );
+    assert!(fresh
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("棱镜模糊")));
+
+    assert_eq!(
+        fresh.properties[0].value,
+        PropertyValue::Vec2(glam::Vec2::splat(0.5))
+    );
+    assert!(fresh.properties[0].is_animatable);
+
+    let effect_id = fresh.effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let effect = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == effect_id)
+        .expect("Chromatic Aberration");
+    assert_eq!(effect.properties.iter().count(), fresh.properties.len());
+    assert!(effect.properties.iter().all(|(_, property)| {
+        let id = property.descriptor.parameter_id().as_str();
+        !id.ends_with(".amount")
+    }));
+
+    // Removing a control in memory must not synthesize another row.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload {
+                clip_id,
+                effect_type: EffectType::ChromaticAberration,
+            },
+        ))
+        .expect("add second Chromatic Aberration");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 2);
+    let second_id = models.inspector.effects[1].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Chromatic Aberration");
+    let expected = EffectType::ChromaticAberration
+        .parameter_id("blur_strength")
+        .expect("blur_strength parameter id");
+    let blur_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored blur_strength path");
+    assert!(second.properties.remove_property(&blur_path).is_some());
+    assert!(mondrian_effects::compile_clip_effect_graph(
+        std::slice::from_ref(second),
+        &[],
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .is_err());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[1];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        ["位置", "像差距离", "像差强度", "暗角大小", "暗角锐度"]
+    );
+}
+
+#[test]
+fn inspector_shows_stored_film_grain_controls_without_inventing_missing_rows() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("film-grain-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
+        ))
+        .expect("add Grain");
+
+    let stage_ab_labels = [
+        "强度",
+        "颗粒大小",
+        "柔和度",
+        "长宽比",
+        "红色强度",
+        "绿色强度",
+        "蓝色强度",
+        "红色大小",
+        "绿色大小",
+        "蓝色大小",
+        "单色",
+        "饱和度",
+        "色调量",
+        "色调颜色",
+        "混合模式",
+        "阴影",
+        "中间调",
+        "高光",
+        "中点",
+        "红色阴影",
+        "红色中间调",
+        "红色高光",
+        "绿色阴影",
+        "绿色中间调",
+        "绿色高光",
+        "蓝色阴影",
+        "蓝色中间调",
+        "蓝色高光",
+        "动画速度",
+        "帧间平滑度",
+        "随机种子",
+    ];
+    let stage_c_labels = [
+        "数量",
+        "结合匹配和蒙版使用",
+        "模糊遮罩",
+        "匹配颜色使用",
+        "匹配颜色",
+        "匹配容差",
+        "匹配柔和度",
+        "反转匹配",
+        "蒙版图层",
+        "蒙版模式",
+        "如果蒙版大小不同",
+    ];
+    let stage_d_labels = [
+        "预设",
+        "查看模式",
+        "预览中心",
+        "宽度",
+        "高度",
+        "显示方框",
+        "方框颜色",
+    ];
+    let stage_abc_labels =
+        stage_ab_labels.iter().copied().chain(stage_c_labels).collect::<Vec<_>>();
+    let stage_abcd_labels = stage_ab_labels
+        .iter()
+        .copied()
+        .chain(stage_c_labels)
+        .chain(["匹配原片颗粒", "原片采样帧"])
+        .chain(stage_d_labels)
+        .collect::<Vec<_>>();
+
+    // The preset stays with the lattice, the preview window has its own group.
+    let models = AppUiPanelModels::from_app_state(&state);
+    let fresh = &models.inspector.effects[0];
+    assert_eq!(fresh.label, "颗粒");
+    assert_eq!(
+        fresh
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        stage_abcd_labels
+    );
+    for (index, property) in fresh.properties.iter().enumerate() {
+        assert_eq!(
+            property.group_label.as_deref(),
+            Some(if index < 45 {
+                "颗粒"
+            } else {
+                "颗粒预览区域"
+            }),
+            "fresh Grain row {index} group"
+        );
+    }
+    assert!(
+        !fresh
+            .properties
+            .iter()
+            .any(|property| matches!(property.label.as_str(), "颗粒强度" | "颗粒尺寸")),
+        "obsolete amount and size must not appear",
+    );
+    assert_eq!(fresh.properties[0].value, PropertyValue::Float(1.0));
+    assert_eq!(
+        fresh.properties[2].value,
+        PropertyValue::Float(1.0),
+        "softness default"
+    );
+    assert_eq!(
+        fresh.properties[10].value,
+        PropertyValue::Bool(false),
+        "monochrome default"
+    );
+    assert_eq!(
+        fresh.properties[14].value,
+        PropertyValue::Enum("film".to_owned()),
+        "film is the documented Mondrian default"
+    );
+    let blend = &fresh.properties[14];
+    assert_eq!(blend.enum_labels.len(), 5);
+    assert_eq!(blend.enum_labels["film"], "胶片");
+    assert_eq!(blend.enum_labels["multiply"], "正片叠底");
+    assert_eq!(blend.enum_labels["add"], "相加");
+    assert_eq!(blend.enum_labels["screen"], "滤色");
+    assert_eq!(blend.enum_labels["overlay"], "叠加");
+    assert_eq!(
+        fresh.properties[13].group_label.as_deref(),
+        Some("颗粒"),
+        "tint colour stays under the same group"
+    );
+    assert_eq!(fresh.properties.len(), 51);
+    assert_eq!(fresh.properties[31].label, "数量");
+    assert_eq!(fresh.properties[31].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[32].label, "结合匹配和蒙版使用");
+    assert_eq!(
+        fresh.properties[32].value,
+        PropertyValue::Enum("multiply".to_owned())
+    );
+    assert_eq!(fresh.properties[32].enum_labels["multiply"], "正片叠底");
+    assert_eq!(fresh.properties[32].enum_labels["screen"], "滤色");
+    assert_eq!(fresh.properties[33].label, "模糊遮罩");
+    assert_eq!(fresh.properties[33].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[34].label, "匹配颜色使用");
+    assert_eq!(
+        fresh.properties[34].value,
+        PropertyValue::Enum("rgb".to_owned())
+    );
+    for (key, label) in [
+        ("off", "关闭"),
+        ("rgb", "RGB"),
+        ("hue", "色相"),
+        ("chroma", "色度"),
+        ("luminance", "亮度"),
+        ("red", "红色通道"),
+        ("green", "绿色通道"),
+        ("blue", "蓝色通道"),
+    ] {
+        assert_eq!(fresh.properties[34].enum_labels[key], label);
+    }
+    assert_eq!(fresh.properties[35].label, "匹配颜色");
+    assert_eq!(fresh.properties[36].label, "匹配容差");
+    assert_eq!(fresh.properties[36].value, PropertyValue::Float(0.1));
+    assert_eq!(fresh.properties[37].label, "匹配柔和度");
+    assert_eq!(fresh.properties[37].value, PropertyValue::Float(0.1));
+    assert_eq!(fresh.properties[38].label, "反转匹配");
+    assert_eq!(fresh.properties[38].value, PropertyValue::Bool(false));
+    assert_eq!(fresh.properties[39].label, "蒙版图层");
+    assert!(matches!(
+        &fresh.properties[39].value,
+        PropertyValue::VisualSource(_)
+    ));
+    assert_eq!(fresh.properties[40].label, "蒙版模式");
+    assert_eq!(
+        fresh.properties[40].value,
+        PropertyValue::Enum("intensity".to_owned())
+    );
+    for (key, label) in [
+        ("intensity", "强度"),
+        ("alpha", "Alpha"),
+        ("inverted_intensity", "反转强度"),
+        ("inverted_alpha", "反转 Alpha"),
+    ] {
+        assert_eq!(fresh.properties[40].enum_labels[key], label);
+    }
+    assert_eq!(fresh.properties[41].label, "如果蒙版大小不同");
+    assert_eq!(
+        fresh.properties[41].value,
+        PropertyValue::Enum("center".to_owned())
+    );
+    assert_eq!(fresh.properties[41].enum_labels["center"], "居中");
+    assert_eq!(fresh.properties[41].enum_labels["stretch"], "拉伸以适合");
+
+    assert_eq!(fresh.properties[42].value, PropertyValue::Float(0.0));
+    assert_eq!(fresh.properties[43].value, PropertyValue::Int(0));
+    // Stage D rows: `preset` under 颗粒, the six viewer-only controls under
+    // 颗粒预览区域, with the authored defaults and localized enum captions.
+    assert_eq!(fresh.properties[44].label, "预设");
+    assert_eq!(
+        fresh.properties[44].value,
+        PropertyValue::Enum("none".to_owned())
+    );
+    assert_eq!(fresh.properties[44].group_label.as_deref(), Some("颗粒"));
+    assert_eq!(fresh.properties[44].enum_labels.len(), 14);
+    assert_eq!(fresh.properties[44].enum_labels["none"], "无");
+    assert_eq!(
+        fresh.properties[44].enum_labels["eastman_color_neg_ii_100t_5247"],
+        "Eastman Color Neg II 100T (5247)"
+    );
+    assert_eq!(
+        fresh.properties[44].enum_labels["kodak_vision_500t_5279"],
+        "Kodak Vision 500T (5279)"
+    );
+    assert_eq!(fresh.properties[45].label, "查看模式");
+    assert_eq!(
+        fresh.properties[45].value,
+        PropertyValue::Enum("final".to_owned())
+    );
+    assert_eq!(
+        fresh.properties[45].group_label.as_deref(),
+        Some("颗粒预览区域")
+    );
+    assert_eq!(fresh.properties[45].enum_labels.len(), 2);
+    assert_eq!(fresh.properties[45].enum_labels["final"], "最终输出");
+    assert_eq!(fresh.properties[45].enum_labels["preview"], "预览");
+    assert_eq!(fresh.properties[46].label, "预览中心");
+    assert_eq!(
+        fresh.properties[46].value,
+        PropertyValue::Vec2(glam::Vec2::new(128.0, 128.0))
+    );
+    assert_eq!(fresh.properties[47].label, "宽度");
+    assert_eq!(fresh.properties[47].value, PropertyValue::Float(200.0));
+    assert_eq!(fresh.properties[48].label, "高度");
+    assert_eq!(fresh.properties[48].value, PropertyValue::Float(200.0));
+    assert_eq!(fresh.properties[49].label, "显示方框");
+    assert_eq!(fresh.properties[49].value, PropertyValue::Bool(true));
+    assert_eq!(fresh.properties[50].label, "方框颜色");
+    assert_eq!(
+        fresh.properties[50].value,
+        PropertyValue::Color(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+    );
+    for (index, property) in fresh.properties.iter().enumerate().skip(45) {
+        assert_eq!(
+            property.group_label.as_deref(),
+            Some("颗粒预览区域"),
+            "Stage D preview row {index}"
+        );
+    }
+
+    // A damaged snapshot must never gain synthetic rows in the inspector.
+    let effect_id = fresh.effect_id;
+    {
+        let clip = state
+            .active_sequence_mut_uncommitted()
+            .expect("active Sequence")
+            .find_clip_mut(clip_id)
+            .expect("Clip");
+        let effect = clip
+            .effects
+            .iter_mut()
+            .find(|effect| effect.id == effect_id)
+            .expect("Grain effect");
+        for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS
+            .into_iter()
+            .chain(["source_match", "sample_frame"])
+        {
+            let expected = EffectType::Grain.parameter_id(parameter).expect("Stage D parameter id");
+            let stored_path = effect
+                .properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+                .map(|(path, _)| path.to_owned())
+                .unwrap_or_else(|| panic!("stored Stage D path for {parameter}"));
+            assert!(
+                stored_path.ends_with(&format!(".{parameter}")),
+                "placed clip path {stored_path} is namespaced and ends in the parameter"
+            );
+            assert!(
+                effect.properties.remove_property(&stored_path).is_some(),
+                "remove stored Stage D {parameter}"
+            );
+        }
+    }
+    let stage_c_models = AppUiPanelModels::from_app_state(&state);
+    let stage_c = &stage_c_models.inspector.effects[0];
+    assert_eq!(
+        stage_c
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        stage_abc_labels
+    );
+    assert!(stage_c
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert!(
+        !stage_c
+            .properties
+            .iter()
+            .any(|property| stage_d_labels.contains(&property.label.as_str())),
+        "a preserved Stage-C bag must not synthesize Stage D rows"
+    );
+
+    // Remove all matte controls as well.
+    {
+        let clip = state
+            .active_sequence_mut_uncommitted()
+            .expect("active Sequence")
+            .find_clip_mut(clip_id)
+            .expect("Clip");
+        let effect = clip
+            .effects
+            .iter_mut()
+            .find(|effect| effect.id == effect_id)
+            .expect("Grain effect");
+        for parameter in mondrian_effects::FILM_GRAIN_STAGE_C_PARAMETER_IDS {
+            let expected = EffectType::Grain.parameter_id(parameter).expect("Stage C parameter id");
+            let stored_path = effect
+                .properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+                .map(|(path, _)| path.to_owned())
+                .unwrap_or_else(|| panic!("stored Stage C path for {parameter}"));
+            assert!(
+                stored_path.ends_with(&format!(".{parameter}")),
+                "placed clip path {stored_path} is namespaced and ends in the parameter"
+            );
+            assert!(
+                effect.properties.remove_property(&stored_path).is_some(),
+                "remove stored Stage C {parameter}"
+            );
+        }
+    }
+    let stage_ab_models = AppUiPanelModels::from_app_state(&state);
+    let stage_ab = &stage_ab_models.inspector.effects[0];
+    assert_eq!(
+        stage_ab
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        stage_ab_labels
+    );
+    assert!(stage_ab
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert!(
+        !stage_ab
+            .properties
+            .iter()
+            .any(|property| stage_c_labels.contains(&property.label.as_str())),
+        "missing matte controls stay absent"
+    );
+
+    // Verify even a completely empty snapshot cannot revive unrelated parameters.
+    {
+        let clip = state
+            .active_sequence_mut_uncommitted()
+            .expect("active Sequence")
+            .find_clip_mut(clip_id)
+            .expect("Clip");
+        let effect = clip
+            .effects
+            .iter_mut()
+            .find(|effect| effect.id == effect_id)
+            .expect("Grain effect");
+        for parameter in mondrian_effects::FILM_GRAIN_V2_PARAMETER_IDS {
+            let expected = EffectType::Grain.parameter_id(parameter).expect("Stage-A parameter id");
+            let stored_path = effect
+                .properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+                .map(|(path, _)| path.to_owned())
+                .unwrap_or_else(|| panic!("stored v2 path for {parameter}"));
+            assert!(
+                stored_path.ends_with(&format!(".{parameter}")),
+                "placed clip path {stored_path} is namespaced and ends in the parameter"
+            );
+            assert!(
+                effect.properties.remove_property(&stored_path).is_some(),
+                "remove stored {parameter}"
+            );
+        }
+        assert_eq!(effect.properties.iter().count(), 0);
+    }
+    let empty_models = AppUiPanelModels::from_app_state(&state);
+    assert!(empty_models.inspector.effects[0].properties.is_empty());
+    // Remove a lattice control from a separate instance.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
+        ))
+        .expect("add second Grain");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 2);
+    let second_id = models.inspector.effects[1].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let second = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == second_id)
+        .expect("second Grain");
+    let expected = EffectType::Grain.parameter_id("softness").expect("softness parameter id");
+    let softness_path = second
+        .properties
+        .iter()
+        .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+        .map(|(path, _)| path.to_owned())
+        .expect("stored softness path");
+    assert!(second.properties.remove_property(&softness_path).is_some());
+    let malformed = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed.inspector.effects[1];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    let mut expected_malformed = stage_abcd_labels.clone();
+    expected_malformed.retain(|label| *label != "柔和度");
+    assert_eq!(labels, expected_malformed);
+    assert!(
+        !labels.contains(&"颗粒强度") && !labels.contains(&"颗粒尺寸"),
+        "malformed v2 must not reveal the legacy amount/size rows"
+    );
+
+    // A missing matte control is also visible as a missing inspector row.
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Grain },
+        ))
+        .expect("add third Grain");
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 3);
+    let third_id = models.inspector.effects[2].effect_id;
+    let clip = state
+        .active_sequence_mut_uncommitted()
+        .expect("active Sequence")
+        .find_clip_mut(clip_id)
+        .expect("Clip");
+    let third = clip
+        .effects
+        .iter_mut()
+        .find(|effect| effect.id == third_id)
+        .expect("third Grain");
+    for parameter in mondrian_effects::FILM_GRAIN_STAGE_D_PARAMETER_IDS.into_iter().chain([
+        "source_match",
+        "sample_frame",
+        "blend_amount",
+    ]) {
+        let expected = EffectType::Grain.parameter_id(parameter).expect("malformed Stage C id");
+        let stored_path = third
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &expected)
+            .map(|(path, _)| path.to_owned())
+            .unwrap_or_else(|| panic!("stored path for {parameter}"));
+        assert!(
+            third.properties.remove_property(&stored_path).is_some(),
+            "remove stored {parameter}"
+        );
+    }
+    let malformed_c = AppUiPanelModels::from_app_state(&state);
+    let rows = &malformed_c.inspector.effects[2];
+    let labels = rows
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    let mut expected_stage_c_malformed = stage_abc_labels.clone();
+    expected_stage_c_malformed.retain(|label| *label != "数量");
+    assert_eq!(labels, expected_stage_c_malformed);
+    assert!(rows
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("颗粒")));
+    assert!(
+        !labels.iter().any(|label| stage_d_labels.contains(label)),
+        "malformed Stage C must not synthesize Stage D rows"
+    );
+    assert!(
+        !labels.contains(&"颗粒强度") && !labels.contains(&"颗粒尺寸"),
+        "malformed Stage C must not reveal legacy amount/size rows"
     );
 }
 
@@ -7805,6 +9806,7 @@ fn inspector_qualifier_sample_editor_preserves_typed_stable_address_and_validity
         label: "Samples".to_owned(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -7999,6 +10001,7 @@ fn inspector_effect_curve_editor_dispatches_structured_curve_value() {
         label: "Master".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -8130,6 +10133,7 @@ fn inspector_effect_vec3_property_widget_dispatches_component_change() {
         label: "Direction".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -8366,6 +10370,7 @@ fn inspector_vector_slider_uses_its_own_channel_contract() {
         label: "Direction".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -8717,6 +10722,7 @@ fn precise_inspector_entry_commits_and_undoes_exact_integer_and_double_values() 
             label: name.to_owned(),
             group_name: None,
             group_label: None,
+            description: None,
             enum_labels: BTreeMap::new(),
             presented_choices: None,
             native_enabled: None,
@@ -8835,6 +10841,7 @@ fn inspector_effect_float_property_text_input_preserves_value_between_steps() {
         label: "Exposure".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -8944,6 +10951,7 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         label: "Radius".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -8972,7 +10980,9 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         effect_id,
         label: "Gaussian Blur".to_string(),
         enabled: false,
+        analysis: None,
         properties: vec![property.clone()],
+        channel_matrix: None,
     };
     assert!(
         !disabled_effect.enabled,
@@ -9056,6 +11066,7 @@ fn inspector_effect_float_property_keyboard_nudge_sanitizes_descriptor_bounds() 
         label: "Exposure".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -9154,6 +11165,7 @@ fn inspector_effect_int_property_number_input_defaults_to_unit_step() {
         label: "Iterations".to_string(),
         group_name: None,
         group_label: None,
+        description: None,
         enum_labels: BTreeMap::new(),
         presented_choices: None,
         native_enabled: None,
@@ -9399,6 +11411,7 @@ fn effect_long_text_controls_confirm_or_cancel_without_partial_author_writes() {
                         true,
                         Some(selection),
                         effect_id,
+                        &[],
                     ))
                     .with_row(PropertyRow::new(
                         "After text",
@@ -9627,6 +11640,7 @@ fn effect_vector_controls_preserve_current_siblings_keys_and_exact_history() {
                     label: path.clone(),
                     group_name: None,
                     group_label: None,
+                    description: None,
                     enum_labels: BTreeMap::new(),
                     presented_choices: None,
                     native_enabled: None,
@@ -10168,6 +12182,82 @@ fn numeric_slider_input_control_disabled_text_input_does_not_dispatch() {
         EventResult::Ignored
     );
     assert!(actions.borrow().is_empty());
+}
+
+#[test]
+fn ocio_color_space_transform_inspector_uses_canonical_project_spaces() {
+    let kind = EffectType::OcioColorSpaceTransform;
+    let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+    effect
+        .set_static_value_by_parameter(
+            &kind.parameter_id("input_color_space").unwrap(),
+            PropertyValue::Text("Linear Rec.2020".to_owned()),
+        )
+        .unwrap();
+    let mut sequence = Sequence::new("OCIO color spaces");
+    let track_id = sequence.video_tracks[0].id;
+    let mut clip = Clip::new(
+        AssetId::new(),
+        TimelineTime::ZERO,
+        tt(25, sequence.time_base()),
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    clip.add_effect_node(effect);
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.selection.selected_clips.push(SelectedClipRef {
+        track_id,
+        is_video_track: true,
+        clip_id,
+    });
+    let english = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let model = InspectorPanelModel::from_app_state(&state, &english);
+    let [mode, input, output] = model.effects[0].properties.as_slice() else {
+        panic!("OCIO conversion exposes its selector and two endpoint controls");
+    };
+    assert_eq!(mode.value, PropertyValue::Enum("convert".into()));
+    assert_eq!(mode.enum_labels.len(), 5);
+    assert_eq!(
+        mode.enum_labels["display_input"],
+        "Decode Display Input (Inverse View)"
+    );
+    assert_eq!(input.enum_labels[""], "Sequence Working Space");
+    assert_eq!(input.label, "Input Color Space");
+    assert_eq!(
+        input.value,
+        PropertyValue::Text("Linear Rec.2020".to_owned())
+    );
+    assert_eq!(output.label, "Output Color Space");
+    assert_eq!(output.value, PropertyValue::Text(String::new()));
+    assert_eq!(input.enum_labels, output.enum_labels);
+    assert_eq!(
+        input.enum_labels.get("Linear Rec.2020").map(String::as_str),
+        Some("Linear Rec.2020")
+    );
+    assert!(!input.schema.is_animatable && !output.schema.is_animatable);
+    for (key, count) in [("cdl", 11), ("display_input", 3), ("look", 2), ("file", 2)] {
+        let clip = state.active_sequence_mut_uncommitted().unwrap().find_clip_mut(clip_id).unwrap();
+        clip.effects[0]
+            .set_static_value_by_parameter(
+                &kind.parameter_id("mode").unwrap(),
+                PropertyValue::Enum(key.into()),
+            )
+            .unwrap();
+        let model = InspectorPanelModel::from_app_state(&state, &english);
+        let rows = &model.effects[0].properties;
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|row| !row.schema.is_animatable));
+        if key == "cdl" {
+            assert_eq!(rows[1].label, "Red Slope");
+            assert!(rows[1..]
+                .iter()
+                .all(|row| row.schema.numeric.is_some() && row.enum_labels.is_empty()));
+        } else {
+            assert!(rows[1..].iter().all(|row| row.enum_labels.contains_key("")));
+        }
+    }
 }
 
 #[test]
@@ -13012,6 +15102,8 @@ fn inspector_panel_locked_target_controls_do_not_dispatch() {
         effects: Vec::new(),
         grade: InspectorGradeHierarchyModel::default(),
         masks: Vec::new(),
+        mask_editor: None,
+        repair_editor: None,
     };
     let mut panel = inspector_panel(&model, &chinese_localizer());
     panel.layout(Rect::new(0.0, 0.0, 320.0, 220.0));
@@ -13055,6 +15147,11 @@ fn inspector_panel_locked_target_controls_do_not_dispatch() {
 
 #[test]
 fn inspector_projects_mask_identity_and_emits_closed_product_actions() {
+    use crate::app::product_action::{
+        ProductAction, VisualMaskProductAction, VisualMaskSetParticipationPayload,
+    };
+    use mondrian_ui_core::tree::WidgetTreeView;
+    use mondrian_ui_events::EventRouter;
     let mut sequence = Sequence::new("Inspector Mask");
     sequence.add_video_track();
     let track_id = sequence.video_tracks[0].id;
@@ -13082,6 +15179,47 @@ fn inspector_projects_mask_identity_and_emits_closed_product_actions() {
     assert_eq!(model.masks.len(), 1);
     assert_eq!(model.masks[0].mask_id, mask_id);
     assert_eq!(model.masks[0].properties.len(), 5);
+    assert_eq!(
+        model.masks[0].participation,
+        MaskParticipation::ClipCoverage
+    );
+
+    let english = Localizer::new(AppUiLocale::EnUs).unwrap();
+    for (localizer, label) in [
+        (&english, "Clip coverage"),
+        (&chinese_localizer(), "剪辑覆盖"),
+    ] {
+        let mut control =
+            mask_participation_control(localizer, &model.masks[0], model.selected_clip, true);
+        assert_eq!(
+            control.accessibility().unwrap().name.as_deref(),
+            Some(label)
+        );
+        control.layout(Rect::new(0.0, 0.0, 220.0, 28.0));
+        let mut router = EventRouter::new(control.id());
+        let actions = RefCell::new(Vec::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut tree = WidgetTreeView::new(&mut control);
+        for key in [KeyCode::Tab, KeyCode::Enter, KeyCode::Down, KeyCode::Enter] {
+            router.route(
+                UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+        }
+        let actions = actions.into_inner();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            ProductAction::decode_external(&actions[0]).unwrap(),
+            Some(ProductAction::VisualMask(
+                VisualMaskProductAction::SetParticipation(VisualMaskSetParticipationPayload {
+                    clip_id,
+                    mask_id,
+                    participation: MaskParticipation::EffectOnly,
+                })
+            ))
+        );
+    }
 
     let action = inspector_mask_shape_animation_action(model.selected_clip, mask_id, true)
         .expect("Mask animation action");
@@ -13096,6 +15234,62 @@ fn inspector_projects_mask_identity_and_emits_closed_product_actions() {
             ),
         )
     );
+}
+
+#[test]
+fn viewer_power_window_follows_oriented_anamorphic_media_and_nested_raster_extents() {
+    use mondrian_core::{
+        PictureOrientation, PictureStreamMetadata, Resolution, ResolvedPictureGeometry,
+        SampleAspectRatio,
+    };
+    let output = Resolution { width: 256, height: 128 };
+    let picture = ResolvedPictureGeometry::resolve_with_overrides(
+        Resolution { width: 128, height: 64 },
+        PictureStreamMetadata {
+            sample_aspect_ratio: Some(SampleAspectRatio::new(2, 1).unwrap()),
+            orientation: PictureOrientation::RotateClockwise90,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    // The source point (32,48) displays at (16,64) after PAR and orientation,
+    // then the reflected, resized Clip places it at (128,52) in the sequence.
+    let [a, b, tx, c, d, ty] =
+        mask_sequence_projection([-2., 0., 160., 0., 0.5, 20.], Some(picture), output, output)
+            .unwrap();
+    assert_eq!(a * 0.25 + b * 0.75 + tx, 0.5);
+    assert_eq!(c * 0.25 + d * 0.75 + ty, 52. / 128.);
+    let child = Resolution { width: 64, height: 32 };
+    assert_eq!(
+        mask_sequence_projection([1., 0., 0., 0., 1., 0.], None, child, output),
+        Some([0.25, 0., 0., 0., 0.25, 0.])
+    );
+    assert!(mask_sequence_projection([0., 0., 0., 0., 1., 0.], None, child, output).is_none());
+    assert!(
+        mask_sequence_projection([1., 0., f32::NAN, 0., 1., 0.], None, child, output).is_none()
+    );
+}
+
+#[test]
+fn viewer_power_window_refuses_a_media_mask_without_a_resolvable_picture() {
+    let mut sequence = Sequence::new("Offline media");
+    let mut clip = Clip::new(
+        AssetId::new(),
+        TimelineTime::ZERO,
+        TimelineTime::new(1, 1).unwrap(),
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    let mask = clip.add_mask_component(mondrian_core::mask_data::MaskComponent::new(
+        "Missing grid".into(),
+        Default::default(),
+    ));
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.select_mask_by_id(clip_id, mask).unwrap();
+    assert!(viewer_power_window_model(&state, state.active_sequence().unwrap()).is_none());
 }
 
 #[test]
@@ -13406,10 +15600,14 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
             effect_id,
             label: "Gaussian Blur".to_owned(),
             enabled: true,
+            analysis: None,
             properties: Vec::new(),
+            channel_matrix: None,
         }],
         grade: InspectorGradeHierarchyModel::default(),
         masks: Vec::new(),
+        mask_editor: None,
+        repair_editor: None,
     };
     let mut panel = inspector_panel(&model, &chinese_localizer());
     panel.layout(Rect::new(0.0, 0.0, 340.0, 720.0));
@@ -13928,6 +16126,8 @@ fn test_video_media_info(path: &Path) -> mondrian_media::MediaInfo {
             picture: Default::default(),
             frame_rate: Rational::FPS_24,
             frame_rate_proven: true,
+            source_timecode: None,
+            production: Default::default(),
             pixel_format: mondrian_media::info::PixelFormat::Yuv420p,
             pixel_format_proven: true,
             color_range: mondrian_media::DecodedVideoRange::Limited,
@@ -16615,4 +18815,2789 @@ fn typed_audio_scalar_mixer_missing_or_mismatched_lease_disables_real_numeric_ad
         !state.can_undo_action(),
         "projection admission itself cannot mutate author history"
     );
+}
+
+mod channel_matrix_editor_tests {
+    use super::*;
+    use crate::app::product_action::{
+        ProductAction, VisualEffectProductAction, VisualEffectSetParameterValuePayload,
+    };
+    use crate::app::ui_actions::visual_effect_reset_channel_mixer_matrix_action;
+    use mondrian_core::automation::{
+        Keyframe, ParameterValueWrite, PropertyDescriptor, PropertyHost, PropertyMutation,
+    };
+    use mondrian_core::effect_data::EffectNode;
+    use mondrian_ui_core::tree::WidgetTreeView;
+    use mondrian_ui_events::EventRouter;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    type MatrixModel = crate::app_ui::channel_matrix::InspectorChannelMatrixModel;
+
+    fn effect_fixture(effect: EffectNode) -> (AppState, SelectedClipRef, EffectId) {
+        let mut sequence = Sequence::new("Color Matrix editor");
+        sequence.add_video_track();
+        let track_id = sequence.video_tracks[0].id;
+        let mut clip = Clip::new(
+            AssetId::new(),
+            TimelineTime::ZERO,
+            TimelineTime::new(5, 1).expect("duration"),
+        )
+        .expect("valid clip");
+        let clip_id = clip.id;
+        let effect_id = effect.id;
+        clip.add_effect_node(effect);
+        sequence.video_tracks[0].add_clip(clip).expect("add clip");
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.select_clip_by_id(clip_id).expect("select clip");
+        (
+            state,
+            SelectedClipRef { track_id, is_video_track: true, clip_id },
+            effect_id,
+        )
+    }
+
+    fn channel_mixer_fixture() -> (AppState, SelectedClipRef, EffectId) {
+        effect_fixture(mondrian_effects::EffectNodeExt::with_defaults(
+            EffectType::ChannelMixer,
+        ))
+    }
+
+    fn effect_mut(state: &mut AppState, clip_id: ClipId, effect_id: EffectId) -> &mut EffectNode {
+        state
+            .active_sequence_mut_uncommitted()
+            .expect("sequence")
+            .find_clip_mut(clip_id)
+            .expect("clip")
+            .effects
+            .iter_mut()
+            .find(|effect| effect.id == effect_id)
+            .expect("effect")
+    }
+
+    fn parameter_address(
+        effect: &EffectNode,
+        key: &str,
+    ) -> mondrian_core::automation::AnimationParameterAddress {
+        let parameter_id = effect.effect_type.parameter_id(key).expect("parameter id");
+        effect
+            .properties
+            .unique_address_for_parameter_id(&parameter_id)
+            .expect("parameter address")
+    }
+
+    fn edit_channel_weight(
+        state: &mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        key: &str,
+        value: f32,
+    ) {
+        let effect = effect_mut(state, clip_id, effect_id);
+        let parameter = parameter_address(effect, key);
+        let mutation = effect
+            .properties
+            .prepare_parameter_write(
+                &ParameterValueWrite::Value { parameter, value: PropertyValue::Float(value) },
+                TimelineTime::ZERO,
+            )
+            .expect("prepare weight write")
+            .expect("weight write would change");
+        effect.apply_property_mutation(mutation).expect("apply weight write");
+    }
+
+    fn edit_channel_bool(
+        state: &mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        key: &str,
+        value: bool,
+    ) {
+        let effect = effect_mut(state, clip_id, effect_id);
+        let parameter = parameter_address(effect, key);
+        let mutation = effect
+            .properties
+            .prepare_parameter_write(
+                &ParameterValueWrite::Value { parameter, value: PropertyValue::Bool(value) },
+                TimelineTime::ZERO,
+            )
+            .expect("prepare switch write")
+            .expect("switch write would change");
+        effect.apply_property_mutation(mutation).expect("apply switch write");
+    }
+
+    fn key_channel_weight(
+        state: &mut AppState,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        key: &str,
+        time: TimelineTime,
+        value: f32,
+    ) {
+        let effect = effect_mut(state, clip_id, effect_id);
+        let parameter = parameter_address(effect, key);
+        let (path, _) = effect.properties.property_by_address(&parameter).expect("weight property");
+        let path = path.to_owned();
+        effect
+            .apply_property_mutation(PropertyMutation::SetKeyframe {
+                path,
+                keyframe: Keyframe::from_preset(
+                    time,
+                    PropertyValue::Float(value),
+                    mondrian_core::InterpolationType::Linear,
+                ),
+            })
+            .expect("key weight");
+    }
+
+    fn projected_matrix(
+        state: &AppState,
+        localizer: &Localizer,
+        effect_id: EffectId,
+    ) -> MatrixModel {
+        let model = InspectorPanelModel::from_app_state(state, localizer);
+        model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == effect_id)
+            .expect("Channel Mixer effect")
+            .channel_matrix
+            .clone()
+            .expect("Channel Mixer matrix")
+    }
+
+    fn cell_name(localizer: &Localizer, row: &str, column: &str) -> String {
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("row", row);
+        args.set("column", column);
+        localizer.format("inspector-channel-matrix-cell-name", Some(&args))
+    }
+
+    fn matrix_cell_nodes<'a>(
+        nodes: &'a [mondrian_ui_core::AccessibilityNode],
+        localizer: &Localizer,
+    ) -> (
+        mondrian_ui_core::AccessibilityNode,
+        Vec<&'a mondrian_ui_core::AccessibilityNode>,
+    ) {
+        let title = localizer.text("inspector-channel-matrix-title");
+        let group = nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Group
+                    && node.name.as_deref() == Some(title.as_str())
+            })
+            .cloned()
+            .expect("matrix accessibility group");
+        let cells = nodes
+            .iter()
+            .filter(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::TextInput
+                    && node.parent_id == Some(group.widget_id)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 12, "one accessible input per matrix cell");
+        (group, cells)
+    }
+
+    fn widget_bounds_by_id(
+        widget: &dyn Widget,
+        bounds: &mut HashMap<mondrian_ui_core::types::WidgetId, Rect>,
+    ) {
+        if let Some(node) = widget.accessibility()
+            && let Some(widget_bounds) = widget.accessibility_bounds()
+        {
+            bounds.insert(node.widget_id, widget_bounds);
+        }
+        for index in 0..widget.child_count() {
+            if let Some(child) = widget.child(index) {
+                widget_bounds_by_id(child, bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn channel_matrix_inspector_projects_rows_in_weight_order() {
+        let localizer = chinese_localizer();
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let effect = model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == effect_id)
+            .expect("effect model");
+        assert_eq!(
+            effect.properties.len(),
+            14,
+            "all twelve scalar weights plus both switches remain Inspector rows"
+        );
+        let matrix = effect.channel_matrix.as_ref().expect("complete matrix projection");
+        let keys = crate::app::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS;
+        let identity = [
+            100.0_f32, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0,
+        ];
+        assert_eq!(matrix.cells.len(), 12);
+        for (index, cell) in matrix.cells.iter().enumerate() {
+            assert_eq!(
+                cell.address.parameter_id,
+                EffectType::ChannelMixer.parameter_id(keys[index]).expect("weight id"),
+                "cell {index} addresses {} in def order",
+                keys[index]
+            );
+            assert_eq!(cell.value, identity[index], "cell {index} value");
+            assert_eq!(cell.hard_min, -200.0);
+            assert_eq!(cell.hard_max, 200.0);
+            assert_eq!(cell.step, Some(1.0));
+            assert_eq!(cell.decimals, 0);
+            let scalar = effect
+                .properties
+                .iter()
+                .find(|property| property.address == cell.address)
+                .expect("cell and scalar row share stable address");
+            assert_eq!(scalar.value, PropertyValue::Float(cell.value));
+            assert_eq!(scalar.hard_min, Some(cell.hard_min));
+            assert_eq!(scalar.hard_max, Some(cell.hard_max));
+        }
+        assert!(!matrix.can_reset_identity);
+        // A real placed effect stores `effect.<UUID>.effect.builtin...` paths.
+        let placed = state
+            .active_sequence()
+            .expect("sequence")
+            .find_clip(selection.clip_id)
+            .expect("clip")
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("placed effect");
+        assert!(
+            placed
+                .properties
+                .property(&placed.effect_type.property_path("red_red"))
+                .is_none(),
+            "placed Effect bags are namespaced and must resolve through parameter ids"
+        );
+        assert!(placed.properties.iter().any(|(path, _)| {
+            path.starts_with(&format!("effect.{effect_id}."))
+                && path.ends_with(".channel_mixer.red_red")
+        }));
+
+        edit_channel_weight(&mut state, selection.clip_id, effect_id, "green_blue", 25.0);
+        edit_channel_bool(&mut state, selection.clip_id, effect_id, "inverse", true);
+        edit_channel_bool(&mut state, selection.clip_id, effect_id, "monochrome", true);
+        let matrix = projected_matrix(&state, &localizer, effect_id);
+        assert_eq!(matrix.cells[6].value, 25.0);
+        assert!(matrix.can_reset_identity);
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        assert_eq!(model.effects[0].properties.len(), 14);
+        assert_eq!(
+            model.effects[0]
+                .properties
+                .iter()
+                .find(|property| property.address == matrix.cells[6].address)
+                .expect("scalar green_blue")
+                .value,
+            PropertyValue::Float(25.0)
+        );
+
+        // Only the inverse switch differs: resetting the twelve weights would
+        // be a no-op even though the inverse Bool row differs from its default.
+        let (mut inverse_state, inverse_selection, inverse_effect) = channel_mixer_fixture();
+        edit_channel_bool(
+            &mut inverse_state,
+            inverse_selection.clip_id,
+            inverse_effect,
+            "inverse",
+            true,
+        );
+        assert!(!projected_matrix(&inverse_state, &localizer, inverse_effect).can_reset_identity);
+
+        // An animated weight that evaluates to a value keeps the table current
+        // and marks identity reset as available.
+        let (mut keyed_state, keyed_selection, keyed_effect) = channel_mixer_fixture();
+        key_channel_weight(
+            &mut keyed_state,
+            keyed_selection.clip_id,
+            keyed_effect,
+            "green_blue",
+            TimelineTime::ZERO,
+            17.0,
+        );
+        let keyed = projected_matrix(&keyed_state, &localizer, keyed_effect);
+        assert_eq!(keyed.cells[6].value, 17.0);
+        assert!(keyed.can_reset_identity);
+
+        // Non-ChannelMixer effects never project a matrix.
+        let (blur_state, _, blur_effect) = effect_fixture(
+            mondrian_effects::EffectNodeExt::with_defaults(EffectType::GaussianBlur),
+        );
+        let blur_model = InspectorPanelModel::from_app_state(&blur_state, &localizer);
+        assert!(blur_model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == blur_effect)
+            .expect("blur effect")
+            .channel_matrix
+            .is_none());
+    }
+
+    #[test]
+    fn channel_matrix_projection_checks_weights_without_synthesizing_scalar_properties() {
+        let localizer = chinese_localizer();
+
+        // A missing weight hides only the table; every scalar row remains.
+        let (mut missing_state, missing_selection, missing_effect) = channel_mixer_fixture();
+        {
+            let effect = effect_mut(
+                &mut missing_state,
+                missing_selection.clip_id,
+                missing_effect,
+            );
+            let parameter = parameter_address(effect, "green_blue");
+            let (path, _) = effect.properties.property_by_address(&parameter).expect("green_blue");
+            let path = path.to_owned();
+            assert!(effect.properties.remove_property(&path).is_some());
+        }
+        let missing_model = InspectorPanelModel::from_app_state(&missing_state, &localizer);
+        assert!(missing_model.effects[0].channel_matrix.is_none());
+        assert_eq!(missing_model.effects[0].properties.len(), 13);
+
+        // A mistyped weight (Int instead of Float) fails closed without hiding
+        // the remaining scalar rows.
+        let (mut mistyped_state, mistyped_selection, mistyped_effect) = channel_mixer_fixture();
+        {
+            let effect = effect_mut(
+                &mut mistyped_state,
+                mistyped_selection.clip_id,
+                mistyped_effect,
+            );
+            let parameter_id = effect.effect_type.parameter_id("green_blue").expect("weight id");
+            let (path, _) = effect
+                .properties
+                .property_by_address(&parameter_address(effect, "green_blue"))
+                .expect("green_blue");
+            let path = path.to_owned();
+            let mut descriptor = PropertyDescriptor::new(path, "green_blue", PropertyValue::Int(0))
+                .with_parameter_id(parameter_id)
+                .with_animatable(false);
+            descriptor.ui_metadata.group_name = Some("通道混合器".to_owned());
+            descriptor.ui_metadata.display_order = Some(6);
+            effect
+                .properties
+                .upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(descriptor));
+        }
+        let mistyped_model = InspectorPanelModel::from_app_state(&mistyped_state, &localizer);
+        assert!(mistyped_model.effects[0].channel_matrix.is_none());
+        assert_eq!(mistyped_model.effects[0].properties.len(), 14);
+
+        let mut partial: EffectNode =
+            mondrian_effects::EffectNodeExt::with_defaults(EffectType::ChannelMixer);
+        let inverse_path = partial.effect_type.property_path("inverse");
+        assert!(partial.properties.remove_property(&inverse_path).is_some());
+        let partial_json = serde_json::to_value(&partial).expect("partial JSON");
+        let restored: EffectNode = serde_json::from_value(partial_json).expect("partial load");
+        assert_eq!(restored, partial);
+        let (partial_state, _, partial_effect) = effect_fixture(restored);
+        let partial_model = InspectorPanelModel::from_app_state(&partial_state, &localizer);
+        let partial_projected = partial_model
+            .effects
+            .iter()
+            .find(|effect| effect.effect_id == partial_effect)
+            .expect("partial effect");
+        assert_eq!(partial_projected.properties.len(), 13);
+        let partial_matrix = partial_projected
+            .channel_matrix
+            .as_ref()
+            .expect("partial Channel Mixer still projects a matrix");
+        assert_eq!(partial_matrix.cells[0].value, 100.0);
+        assert_eq!(partial_matrix.cells[5].value, 100.0);
+        assert_eq!(partial_matrix.cells[10].value, 100.0);
+        // The twelve authored weights are independent of the missing switch.
+        // Projection must not add it or write a second matrix representation.
+        let serialized = serde_json::to_value(
+            partial_state
+                .active_sequence()
+                .expect("sequence")
+                .find_clip(partial_model.selected_clip.expect("selected clip").clip_id)
+                .expect("clip")
+                .effects
+                .iter()
+                .find(|effect| effect.id == partial_effect)
+                .expect("placed partial effect"),
+        )
+        .expect("serialize placed partial effect");
+        assert!(serialized["properties"].get("matrix").is_none());
+        assert!(serialized.get("matrix").is_none());
+    }
+
+    #[test]
+    fn channel_matrix_renders_localized_grid_with_scalar_rows_and_accessible_cells() {
+        for (locale, width) in [
+            (AppUiLocale::ZhCn, 340.0_f32),
+            (AppUiLocale::EnUs, 340.0),
+            (AppUiLocale::ZhCn, 280.0),
+            (AppUiLocale::EnUs, 280.0),
+        ] {
+            let localizer = Localizer::new(locale).expect("catalog");
+            let (mut state, selection, effect_id) = channel_mixer_fixture();
+            edit_channel_weight(&mut state, selection.clip_id, effect_id, "green_blue", 25.0);
+            let model = InspectorPanelModel::from_app_state(&state, &localizer);
+            let mut panel = inspector_panel(&model, &localizer);
+            panel.layout(Rect::new(0.0, 0.0, width, 1000.0));
+            let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+            let (group, cells) = matrix_cell_nodes(&nodes, &localizer);
+            assert!(!group.state.disabled);
+            assert!(
+                !group.state.focusable,
+                "the group is structural, not in Tab order"
+            );
+            assert!(group.focus_order.is_none());
+
+            let row_labels = [
+                localizer.text("inspector-channel-matrix-row-red"),
+                localizer.text("inspector-channel-matrix-row-green"),
+                localizer.text("inspector-channel-matrix-row-blue"),
+            ];
+            let column_labels = [
+                localizer.text("inspector-channel-matrix-column-red"),
+                localizer.text("inspector-channel-matrix-column-green"),
+                localizer.text("inspector-channel-matrix-column-blue"),
+                localizer.text("inspector-channel-matrix-column-offset"),
+            ];
+            let expected_names = (0..12)
+                .map(|index| {
+                    cell_name(
+                        &localizer,
+                        &row_labels[index / 4],
+                        &column_labels[index % 4],
+                    )
+                })
+                .collect::<Vec<_>>();
+            let names = cells
+                .iter()
+                .map(|cell| cell.name.clone().expect("cell accessible name"))
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected_names);
+            assert_eq!(
+                names.iter().collect::<HashSet<_>>().len(),
+                12,
+                "matrix cell names must be unique"
+            );
+            for (index, cell) in cells.iter().enumerate() {
+                let expected_value = match index {
+                    0 | 5 | 10 => "100",
+                    6 => "25",
+                    _ => "0",
+                };
+                assert_eq!(
+                    cell.value,
+                    Some(mondrian_ui_core::AccessibilityValue::Text(
+                        expected_value.to_owned()
+                    )),
+                    "cell {index} value at {locale:?}"
+                );
+                assert!(cell.state.focusable && !cell.state.disabled);
+                let order = cell.focus_order.expect("focusable cell order");
+                if index > 0 {
+                    assert_eq!(
+                        Some(order),
+                        cells[index - 1].focus_order.map(|previous| previous + 1),
+                        "cells are consecutively ordered row-major"
+                    );
+                }
+            }
+
+            let reset_label = localizer.text("inspector-channel-matrix-reset-identity");
+            let reset = nodes
+                .iter()
+                .find(|node| {
+                    node.role == mondrian_ui_core::AccessibilityRole::Button
+                        && node.name.as_deref() == Some(reset_label.as_str())
+                })
+                .expect("reset button");
+            assert!(!reset.state.disabled, "a non-default weight enables reset");
+            assert!(
+                reset.focus_order.expect("enabled reset order")
+                    > cells[11].focus_order.expect("last cell order"),
+                "reset follows the twelve cells in Tab order"
+            );
+
+            let mut bounds = HashMap::new();
+            widget_bounds_by_id(&panel, &mut bounds);
+            let group_bounds = bounds[&group.widget_id];
+            let cell_bounds = cells.iter().map(|cell| bounds[&cell.widget_id]).collect::<Vec<_>>();
+            for row in 0..3 {
+                for column in 0..4 {
+                    let cell = cell_bounds[row * 4 + column];
+                    let minimum_cell_width = if width >= 340.0 { 44.0 } else { 40.0 };
+                    assert!(
+                        cell.width >= minimum_cell_width,
+                        "3-digit cells fit at width {width} ({locale:?}): {cell:?}"
+                    );
+                    assert!(cell.x >= group_bounds.x);
+                    assert!(
+                        cell.x + cell.width <= group_bounds.x + group_bounds.width + 0.01,
+                        "cells never leave the editor width at {width}"
+                    );
+                    assert!(cell.y >= group_bounds.y);
+                    assert!(cell.y + cell.height <= group_bounds.y + group_bounds.height + 0.01);
+                    assert!((cell.y - cell_bounds[row * 4].y).abs() < 0.01);
+                    if column > 0 {
+                        let previous = cell_bounds[row * 4 + column - 1];
+                        assert!((cell.x - (previous.x + previous.width) - 4.0).abs() < 0.01);
+                    }
+                    if row > 0 {
+                        let above = cell_bounds[(row - 1) * 4 + column];
+                        assert!((cell.x - above.x).abs() < 0.01);
+                        assert!((cell.width - above.width).abs() < 0.01);
+                        assert!((cell.y - (above.y + above.height) - 4.0).abs() < 0.01);
+                    }
+                }
+            }
+            assert!(
+                cell_bounds[0].x - group_bounds.x >= 34.0,
+                "row-header lane precedes the first column"
+            );
+
+            // The table is a pure additive view: removing only the matrix
+            // projection leaves every other accessible control untouched.
+            let mut baseline_model = model.clone();
+            baseline_model.effects[0].channel_matrix = None;
+            let mut baseline_panel = inspector_panel(&baseline_model, &localizer);
+            baseline_panel.layout(Rect::new(0.0, 0.0, width, 1000.0));
+            let baseline_nodes =
+                mondrian_ui_core::widget::collect_accessibility_nodes(&baseline_panel);
+            for role in [
+                mondrian_ui_core::AccessibilityRole::Label,
+                mondrian_ui_core::AccessibilityRole::Button,
+                mondrian_ui_core::AccessibilityRole::Checkbox,
+                mondrian_ui_core::AccessibilityRole::Slider,
+                mondrian_ui_core::AccessibilityRole::TextInput,
+                mondrian_ui_core::AccessibilityRole::MultilineTextInput,
+                mondrian_ui_core::AccessibilityRole::Menu,
+                mondrian_ui_core::AccessibilityRole::MenuItem,
+                mondrian_ui_core::AccessibilityRole::ScrollView,
+                mondrian_ui_core::AccessibilityRole::Splitter,
+                mondrian_ui_core::AccessibilityRole::Timeline,
+                mondrian_ui_core::AccessibilityRole::Grid,
+                mondrian_ui_core::AccessibilityRole::Canvas,
+                mondrian_ui_core::AccessibilityRole::ColorPicker,
+                mondrian_ui_core::AccessibilityRole::Group,
+            ] {
+                let before = baseline_nodes.iter().filter(|node| node.role == role).count();
+                let after = nodes.iter().filter(|node| node.role == role).count();
+                let expected = match role {
+                    mondrian_ui_core::AccessibilityRole::TextInput => before + 12,
+                    mondrian_ui_core::AccessibilityRole::Button => before + 1,
+                    mondrian_ui_core::AccessibilityRole::Group => before + 1,
+                    _ => before,
+                };
+                assert_eq!(
+                    after, expected,
+                    "role {role:?} changed unexpectedly at {width}"
+                );
+            }
+            let baseline_sliders = baseline_nodes
+                .iter()
+                .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::Slider)
+                .count();
+            assert!(
+                baseline_sliders >= 12,
+                "the twelve scalar weight sliders stay rendered"
+            );
+            let baseline_checkboxes = baseline_nodes
+                .iter()
+                .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::Checkbox)
+                .filter_map(|node| node.name.as_deref())
+                .collect::<HashSet<_>>();
+            for switch in ["monochrome", "inverse"] {
+                let label = localizer.parameter_text(
+                    &format!("mondrian.effect.builtin.channel_mixer.{switch}.label"),
+                    switch,
+                );
+                assert!(
+                    baseline_checkboxes.contains(label.as_str()),
+                    "existing {switch} switch stays visible and accessible"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channel_matrix_cells_use_existing_channel_write_and_keyboard_navigation() {
+        let localizer = chinese_localizer();
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        edit_channel_weight(&mut state, selection.clip_id, effect_id, "red_blue", 25.0);
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let matrix = model.effects[0].channel_matrix.clone().expect("matrix");
+        let green_blue_address = matrix.cells[6].address.clone();
+        let mut panel = inspector_panel(&model, &localizer);
+        panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+        let (_, cells) = matrix_cell_nodes(&nodes, &localizer);
+        let cell_ids = cells.iter().map(|cell| cell.widget_id).collect::<Vec<_>>();
+        let reset_label = localizer.text("inspector-channel-matrix-reset-identity");
+        let reset_id = nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.name.as_deref() == Some(reset_label.as_str())
+            })
+            .expect("enabled reset button")
+            .widget_id;
+        let focusables = nodes
+            .iter()
+            .filter(|node| node.state.focusable)
+            .map(|node| node.widget_id)
+            .collect::<Vec<_>>();
+        let first_cell = focusables
+            .iter()
+            .position(|id| *id == cell_ids[0])
+            .expect("first matrix cell is in the focus order");
+        assert!(
+            first_cell > 0,
+            "effect controls precede the matrix in Tab order"
+        );
+        let previous_focus = focusables[first_cell - 1];
+
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action: Action| actions.borrow_mut().push(action);
+        let mut router = EventRouter::new(panel.id());
+        router.focus_manager_mut().set_focused_widget(Some(previous_focus), None);
+        let mut tree = WidgetTreeView::new(&mut panel);
+        assert_eq!(cell_ids.len(), 12);
+        for (index, &cell_id) in cell_ids.iter().enumerate() {
+            router.route(
+                UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+            assert_eq!(
+                router.focused(),
+                Some(cell_id),
+                "Tab traverses matrix cell {index} in row-major order"
+            );
+        }
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            router.focused(),
+            Some(reset_id),
+            "Tab continues to the reset row"
+        );
+
+        // Shift+Tab walks back from reset through cells 11..6 to green_blue.
+        for _ in 0..6 {
+            router.route(
+                UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::shift() },
+                &mut tree,
+                &dispatch,
+            );
+        }
+        assert_eq!(
+            router.focused(),
+            Some(cell_ids[6]),
+            "green_blue cell is focused"
+        );
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Up, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "Up dispatches exactly one cell write"
+        );
+        let up_action = actions.borrow_mut().remove(0);
+        let expected_up =
+            ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(Box::new(
+                VisualEffectSetParameterValuePayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Channels {
+                        parameter: green_blue_address.clone(),
+                        channel_values: vec![(0, 1.0)],
+                    },
+                },
+            )));
+        assert_eq!(
+            ProductAction::decode_external(&up_action).expect("codec"),
+            Some(expected_up)
+        );
+        state.dispatch_action(up_action).expect("apply Up write");
+
+        // Enter commits a typed draft through the same single-channel write.
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
+            &mut tree,
+            &dispatch,
+        );
+        router.route(UiEvent::TextInput("25".to_owned()), &mut tree, &dispatch);
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "Enter dispatches exactly one cell write"
+        );
+        let enter_action = actions.borrow_mut().remove(0);
+        let expected_enter =
+            ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(Box::new(
+                VisualEffectSetParameterValuePayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Channels {
+                        parameter: green_blue_address.clone(),
+                        channel_values: vec![(0, 25.0)],
+                    },
+                },
+            )));
+        assert_eq!(
+            ProductAction::decode_external(&enter_action).expect("codec"),
+            Some(expected_enter)
+        );
+        state.dispatch_action(enter_action).expect("apply Enter write");
+
+        // NumberInput's hard range clamps out-of-range drafts before dispatch;
+        // Up at the +200 boundary is a no-op with no action.
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
+            &mut tree,
+            &dispatch,
+        );
+        router.route(UiEvent::TextInput("999".to_owned()), &mut tree, &dispatch);
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(
+            actions.borrow().len(),
+            1,
+            "clamped Enter dispatches one write"
+        );
+        let clamped_action = actions.borrow_mut().remove(0);
+        let expected_clamped =
+            ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(Box::new(
+                VisualEffectSetParameterValuePayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Channels {
+                        parameter: green_blue_address.clone(),
+                        channel_values: vec![(0, 200.0)],
+                    },
+                },
+            )));
+        assert_eq!(
+            ProductAction::decode_external(&clamped_action).expect("codec"),
+            Some(expected_clamped)
+        );
+        state.dispatch_action(clamped_action).expect("apply clamped write");
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Up, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert!(
+            actions.borrow().is_empty(),
+            "Up at +200 never dispatches a value beyond the authored range"
+        );
+
+        let effect = state
+            .active_sequence()
+            .expect("sequence")
+            .find_clip(selection.clip_id)
+            .expect("clip")
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("effect");
+        let weight_value = |key: &str| {
+            let parameter_id = effect.effect_type.parameter_id(key).expect("id");
+            let address = effect
+                .properties
+                .unique_address_for_parameter_id(&parameter_id)
+                .expect("address");
+            effect
+                .properties
+                .property_by_address(&address)
+                .expect("property")
+                .1
+                .evaluate(TimelineTime::ZERO)
+        };
+        assert_eq!(weight_value("green_blue"), PropertyValue::Float(200.0));
+        assert_eq!(
+            weight_value("red_blue"),
+            PropertyValue::Float(25.0),
+            "editing green_blue never rewrites another weight"
+        );
+        assert_eq!(
+            weight_value("inverse"),
+            PropertyValue::Bool(false),
+            "cell edits never toggle inverse"
+        );
+        assert_eq!(
+            weight_value("monochrome"),
+            PropertyValue::Bool(false),
+            "cell edits never toggle monochrome"
+        );
+    }
+
+    #[test]
+    fn channel_matrix_cell_edit_preserves_existing_weight_animation() {
+        let localizer = chinese_localizer();
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        let second_key_time = TimelineTime::new(1, 10).expect("time");
+        key_channel_weight(
+            &mut state,
+            selection.clip_id,
+            effect_id,
+            "green_blue",
+            TimelineTime::ZERO,
+            17.0,
+        );
+        key_channel_weight(
+            &mut state,
+            selection.clip_id,
+            effect_id,
+            "green_blue",
+            second_key_time,
+            31.0,
+        );
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let matrix = model.effects[0].channel_matrix.clone().expect("matrix");
+        assert_eq!(
+            matrix.cells[6].value, 17.0,
+            "the table samples the animated value at the current author time"
+        );
+        assert!(
+            matrix.can_reset_identity,
+            "an animated weight can be reset to identity"
+        );
+        let address = matrix.cells[6].address.clone();
+        let mut panel = inspector_panel(&model, &localizer);
+        panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+        let (_, cells) = matrix_cell_nodes(&nodes, &localizer);
+        let cell_ids = cells.iter().map(|cell| cell.widget_id).collect::<Vec<_>>();
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action: Action| actions.borrow_mut().push(action);
+        let mut router = EventRouter::new(panel.id());
+        router.focus_manager_mut().set_focused_widget(Some(cell_ids[5]), None);
+        let mut tree = WidgetTreeView::new(&mut panel);
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Tab, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(router.focused(), Some(cell_ids[6]));
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Up, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch,
+        );
+        assert_eq!(actions.borrow().len(), 1);
+        let action = actions.borrow_mut().remove(0);
+        let expected = ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(
+            Box::new(VisualEffectSetParameterValuePayload {
+                clip_id: selection.clip_id,
+                effect_id,
+                write: ParameterValueWrite::Channels {
+                    parameter: address.clone(),
+                    channel_values: vec![(0, 18.0)],
+                },
+            }),
+        ));
+        assert_eq!(
+            ProductAction::decode_external(&action).expect("codec"),
+            Some(expected)
+        );
+        state.dispatch_action(action).expect("apply animated cell write");
+        let effect = state
+            .active_sequence()
+            .expect("sequence")
+            .find_clip(selection.clip_id)
+            .expect("clip")
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("effect");
+        let property = effect.properties.property_by_address(&address).expect("animated weight").1;
+        assert!(
+            property.is_animated(),
+            "a table edit keeps the weight animated"
+        );
+        assert_eq!(
+            property.evaluate(TimelineTime::ZERO),
+            PropertyValue::Float(18.0)
+        );
+        assert_eq!(
+            property.evaluate(second_key_time),
+            PropertyValue::Float(31.0)
+        );
+        assert_eq!(
+            property.keyframe_at(TimelineTime::ZERO).expect("edited key").value,
+            PropertyValue::Float(18.0)
+        );
+        assert_eq!(
+            property.keyframe_at(second_key_time).expect("preserved later key").value,
+            PropertyValue::Float(31.0)
+        );
+    }
+
+    #[test]
+    fn channel_matrix_identity_row_action_uses_typed_payload() {
+        let localizer = chinese_localizer();
+        let reset_label = localizer.text("inspector-channel-matrix-reset-identity");
+        let (mut state, selection, effect_id) = channel_mixer_fixture();
+        edit_channel_weight(&mut state, selection.clip_id, effect_id, "green_blue", 25.0);
+        let model = InspectorPanelModel::from_app_state(&state, &localizer);
+        let mut panel = inspector_panel(&model, &localizer);
+        panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+        let reset = nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.name.as_deref() == Some(reset_label.as_str())
+            })
+            .expect("reset button")
+            .widget_id;
+        let actions = RefCell::new(Vec::<Action>::new());
+        let dispatch = |action: Action| actions.borrow_mut().push(action);
+        let expected =
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id: selection.clip_id, effect_id },
+            ));
+
+        for key in [KeyCode::Enter, KeyCode::Space] {
+            let mut router = EventRouter::new(panel.id());
+            router.focus_manager_mut().set_focused_widget(Some(reset), None);
+            let mut tree = WidgetTreeView::new(&mut panel);
+            router.route(
+                UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+            router.route(
+                UiEvent::KeyUp { key, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch,
+            );
+            assert_eq!(actions.borrow().len(), 1, "{key:?} activates reset once");
+            let action = actions.borrow_mut().remove(0);
+            assert_eq!(
+                ProductAction::decode_external(&action).expect("codec"),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                action,
+                visual_effect_reset_channel_mixer_matrix_action(VisualEffectTargetPayload {
+                    clip_id: selection.clip_id,
+                    effect_id,
+                })
+            );
+        }
+
+        // Default weights: reset is disabled and cannot dispatch.
+        let (default_state, _, default_effect) = channel_mixer_fixture();
+        let default_model = InspectorPanelModel::from_app_state(&default_state, &localizer);
+        let mut default_panel = inspector_panel(&default_model, &localizer);
+        default_panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+        let default_nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&default_panel);
+        let default_reset = default_nodes
+            .iter()
+            .find(|node| {
+                node.role == mondrian_ui_core::AccessibilityRole::Button
+                    && node.name.as_deref() == Some(reset_label.as_str())
+            })
+            .expect("disabled reset button");
+        assert!(default_reset.state.disabled);
+        assert!(!default_reset.state.focusable);
+        assert!(default_reset.focus_order.is_none());
+        let default_actions = RefCell::new(Vec::<Action>::new());
+        let default_dispatch = |action: Action| default_actions.borrow_mut().push(action);
+        let mut default_router = EventRouter::new(default_panel.id());
+        default_router
+            .focus_manager_mut()
+            .set_focused_widget(Some(default_reset.widget_id), None);
+        {
+            let mut tree = WidgetTreeView::new(&mut default_panel);
+            default_router.route(
+                UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                &mut tree,
+                &default_dispatch,
+            );
+        }
+        assert!(default_actions.borrow().is_empty());
+        let _ = default_effect;
+
+        // Locked track and absent selection expose no editable matrix action.
+        let (mut locked_state, locked_selection, locked_effect) = channel_mixer_fixture();
+        locked_state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0]
+            .is_locked = true;
+        let locked_model = InspectorPanelModel::from_app_state(&locked_state, &localizer);
+        let mut unselected_model = locked_model.clone();
+        unselected_model.selected_clip = None;
+        for (name, model) in [("locked", locked_model), ("unselected", unselected_model)] {
+            let mut locked_panel = inspector_panel(&model, &localizer);
+            locked_panel.layout(Rect::new(0.0, 0.0, 340.0, 1000.0));
+            let locked_nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&locked_panel);
+            let (group, cells) = matrix_cell_nodes(&locked_nodes, &localizer);
+            assert!(group.state.disabled, "{name}: group disabled");
+            assert!(
+                cells.iter().all(|cell| cell.state.disabled && !cell.state.focusable),
+                "{name}: every cell disabled"
+            );
+            let reset = locked_nodes
+                .iter()
+                .find(|node| {
+                    node.role == mondrian_ui_core::AccessibilityRole::Button
+                        && node.name.as_deref() == Some(reset_label.as_str())
+                })
+                .expect("disabled reset button");
+            assert!(reset.state.disabled, "{name}: reset disabled");
+            assert!(!reset.state.focusable, "{name}: reset not focusable");
+            let _ = locked_effect;
+            let _ = locked_selection;
+        }
+    }
+}
+
+#[test]
+fn inspector_exposes_gamut_mapping_fourteen_rows_and_add_node_action() {
+    use mondrian_timeline::GradeScope;
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("gamut-mapping-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::GamutMapping },
+        ))
+        .expect("add Gamut Mapping");
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 1);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.label, "色域映射");
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "伽马",
+            "色调映射方式",
+            "最大输入亮度",
+            "最大输出亮度",
+            "平均输入亮度",
+            "动态范围",
+            "饱和度过渡开始（尼特）",
+            "饱和度过渡限制（尼特）",
+            "色域映射方式",
+            "饱和度拐点",
+            "饱和度最大值",
+            "高级",
+            "应用正向OOTF",
+            "应用反向OOTF",
+        ],
+        "fresh Gamut Mapping shows exactly the fourteen workbook rows in order"
+    );
+    assert!(effect
+        .properties
+        .iter()
+        .all(|property| property.group_label.as_deref() == Some("色域映射")));
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.is_animatable)
+            .collect::<Vec<_>>(),
+        [false, false, true, true, true, false, true, true, false, true, true, true, true, true,],
+        "four non-animatable menus followed by ten animatable numeric rows"
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.value.clone())
+            .collect::<Vec<_>>(),
+        [
+            PropertyValue::Enum("timeline".to_owned()),
+            PropertyValue::Enum("adaptive_chroma".to_owned()),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(9.0),
+            PropertyValue::Enum("compress".to_owned()),
+            PropertyValue::Float(100.0),
+            PropertyValue::Float(10_000.0),
+            PropertyValue::Enum("none".to_owned()),
+            PropertyValue::Float(0.9),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(1.0),
+            PropertyValue::Float(0.0),
+            PropertyValue::Float(0.0),
+        ],
+        "workbook defaults in schema order"
+    );
+
+    // Four localized menus with their exact 7/6/2/3 option tables.
+    let gamma = &effect.properties[0];
+    assert_eq!(gamma.enum_labels.len(), 14);
+    assert_eq!(gamma.enum_labels["timeline"], "使用时间线");
+    assert_eq!(gamma.enum_labels["linear"], "线性");
+    assert_eq!(gamma.enum_labels["srgb"], "sRGB");
+    assert_eq!(gamma.enum_labels["rec709"], "Rec.709");
+    assert_eq!(gamma.enum_labels["gamma_2_2"], "Gamma 2.2");
+    assert_eq!(gamma.enum_labels["gamma_2_4"], "Gamma 2.4");
+    assert_eq!(gamma.enum_labels["gamma_2_6"], "Gamma 2.6");
+    assert_eq!(gamma.enum_labels["gamma_2_5"], "Gamma 2.5");
+    assert_eq!(gamma.enum_labels["acescct"], "ACEScct");
+    assert_eq!(gamma.enum_labels["st2084"], "ST2084");
+    assert_eq!(gamma.enum_labels["rec2100_hlg"], "Rec.2100 HLG");
+    let tone = &effect.properties[1];
+    assert_eq!(tone.enum_labels.len(), 6);
+    assert_eq!(tone.enum_labels["none"], "无");
+    assert_eq!(tone.enum_labels["clip"], "裁切");
+    assert_eq!(tone.enum_labels["simple"], "简单");
+    assert_eq!(tone.enum_labels["luminance_mapping"], "亮度映射");
+    assert_eq!(tone.enum_labels["adaptive_chroma"], "自适应色度");
+    assert_eq!(tone.enum_labels["saturation_preserving"], "保留饱和度");
+    let dynamic_range = &effect.properties[5];
+    assert_eq!(dynamic_range.enum_labels.len(), 2);
+    assert_eq!(dynamic_range.enum_labels["compress"], "压缩");
+    assert_eq!(dynamic_range.enum_labels["expand"], "扩展");
+    let gamut = &effect.properties[8];
+    assert_eq!(gamut.enum_labels.len(), 3);
+    assert_eq!(gamut.enum_labels["none"], "无");
+    assert_eq!(gamut.enum_labels["saturation_compression"], "饱和度压缩");
+    assert_eq!(gamut.enum_labels["clip"], "裁切");
+    for index in [2, 3, 4, 6, 7, 9, 10, 11, 12, 13] {
+        assert!(
+            effect.properties[index].enum_labels.is_empty(),
+            "numeric row {index} carries no enum options"
+        );
+    }
+
+    // Numeric hard bounds and UI steps from the schema render in the model.
+    for (index, hard_min, hard_max, step) in [
+        (2, 1.0, 10_000.0, 1.0),
+        (3, 1.0, 10_000.0, 1.0),
+        (4, 0.0, 100.0, 1.0),
+        (6, 1.0, 10_000.0, 1.0),
+        (7, 1.0, 10_000.0, 1.0),
+        (9, 0.0, 1.0, 0.01),
+        (10, 0.0, 1.0, 0.01),
+        (11, 0.0, 1.0, 1.0),
+        (12, 0.0, 1.0, 1.0),
+        (13, 0.0, 1.0, 1.0),
+    ] {
+        let property = &effect.properties[index];
+        assert_eq!(property.hard_min, Some(hard_min), "row {index} min");
+        assert_eq!(property.hard_max, Some(hard_max), "row {index} max");
+        assert_eq!(property.step, Some(step), "row {index} step");
+    }
+
+    // The add-node allowlist reaches the new effect from the grade hierarchy;
+    // its label is the localized 色域映射 and there is exactly one entry.
+    state
+        .dispatch_action(
+            ProductAction::Grade(GradeProductAction::CreateDefinition(
+                GradeCreateDefinitionPayload {
+                    name: "Gamut Mapping Grade".to_owned(),
+                    assign_to: Some(GradeScope::Clip(clip_id)),
+                },
+            ))
+            .into_external_action(),
+        )
+        .expect("create clip grade");
+    let models = AppUiPanelModels::from_app_state(&state);
+    let add_labels = models
+        .inspector
+        .grade
+        .add_node_actions
+        .iter()
+        .map(|action| action.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        add_labels.contains(&"色域映射"),
+        "add-node allowlist must expose 色域映射: {add_labels:?}"
+    );
+    assert_eq!(
+        add_labels.iter().filter(|label| **label == "色域映射").count(),
+        1,
+        "one add-node action for the new effect"
+    );
+}
+
+#[test]
+fn inspector_exposes_all_hsl_keyer_controls() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("key14-hsl-keyer-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Qualifier },
+        ))
+        .expect("add Qualifier");
+
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        assert_eq!(models.inspector.effects.len(), 1);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.label, "限定器");
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "选择模式",
+                "采样颜色",
+                "色相中心",
+                "色相宽度",
+                "色相柔化",
+                "饱和度低",
+                "饱和度高",
+                "饱和度柔化",
+                "亮度低",
+                "亮度高",
+                "亮度柔化",
+                "3D 容差",
+                "3D 柔化",
+                "模糊半径",
+                "净化黑场",
+                "净化白场",
+                "降噪",
+                "反向",
+                "Matte 预览",
+                "使用色相",
+                "使用饱和度",
+                "使用亮度",
+                "选色前平滑",
+                "黑场裁切",
+                "白场裁切",
+                "内/外比例",
+                "形态学操作",
+                "结构元素形状",
+                "形态学半径",
+                "半径倍数",
+                "阴影",
+                "中间调",
+                "高光",
+                "蒙版保边平滑",
+                "蒙版形状",
+                "边缘柔化",
+                "反向",
+                "中心",
+                "边框宽度",
+                "边框高度",
+                "旋转",
+            ],
+            "the HSL Keyer shows every control in schema order"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("颜色选择器"),
+                Some("颜色选择器 · 3D"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器"),
+                Some("颜色选择器 · 遮罩"),
+                Some("颜色选择器 · 遮罩"),
+                Some("颜色选择器 · 遮罩"),
+                Some("HSL 键控"),
+                Some("HSL 键控"),
+                Some("HSL 键控"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 蒙版优化"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+                Some("HSL 键控 · 垃圾蒙版"),
+            ]
+        );
+        // Fresh workbook defaults and the three reused shared labels.
+        assert_eq!(effect.properties[13].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[15].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[16].value, PropertyValue::Int(0));
+        assert_eq!(effect.properties[17].value, PropertyValue::Bool(true));
+        assert_eq!(effect.properties[18].value, PropertyValue::Bool(false));
+        assert_eq!(effect.properties[13].hard_max, Some(2000.0));
+        assert_eq!(effect.properties[13].hard_min, Some(0.0));
+        assert_eq!(effect.properties[13].step, Some(0.1));
+        assert_eq!(effect.properties[17].label, "反向");
+        assert_eq!(effect.properties[18].label, "Matte 预览");
+        assert_eq!(effect.properties[19].value, PropertyValue::Bool(true));
+        assert_eq!(effect.properties[21].value, PropertyValue::Bool(true));
+        assert_eq!(effect.properties[22].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[22].label, "选色前平滑");
+        assert_eq!(effect.properties[22].hard_min, Some(0.0));
+        assert_eq!(effect.properties[22].hard_max, Some(1.0));
+        assert_eq!(effect.properties[22].step, Some(0.01));
+        assert_eq!(effect.properties[23].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[24].value, PropertyValue::Float(100.0));
+        assert_eq!(effect.properties[25].value, PropertyValue::Float(0.0));
+        assert_eq!(
+            effect.properties[26].value,
+            PropertyValue::Enum("closing".to_owned())
+        );
+        assert_eq!(
+            effect.properties[27].value,
+            PropertyValue::Enum("circle".to_owned())
+        );
+        assert_eq!(effect.properties[28].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[29].value, PropertyValue::Int(1));
+        assert_eq!(effect.properties[30].value, PropertyValue::Float(1.0));
+        assert_eq!(effect.properties[32].value, PropertyValue::Float(1.0));
+        assert_eq!(effect.properties[33].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[33].label, "蒙版保边平滑");
+        assert_eq!(effect.properties[33].hard_min, Some(0.0));
+        assert_eq!(effect.properties[33].hard_max, Some(1.0));
+        assert_eq!(effect.properties[33].step, Some(0.01));
+        assert_eq!(
+            effect.properties[34].value,
+            PropertyValue::Enum("none".to_owned())
+        );
+        assert_eq!(effect.properties[35].value, PropertyValue::Float(0.35));
+        assert_eq!(effect.properties[36].value, PropertyValue::Bool(false));
+        assert_eq!(
+            effect.properties[37].value,
+            PropertyValue::Vec2(glam::Vec2::new(0.5, 0.5))
+        );
+        assert_eq!(effect.properties[38].value, PropertyValue::Float(0.75));
+        assert_eq!(effect.properties[39].value, PropertyValue::Float(0.75));
+        assert_eq!(effect.properties[40].value, PropertyValue::Float(0.0));
+        for index in [0, 1, 26, 27, 34] {
+            assert!(
+                !effect.properties[index].is_animatable,
+                "menu/sample row {index} is not animatable"
+            );
+        }
+        for index in [17, 19, 22, 23, 28, 29, 30, 33, 37] {
+            assert!(
+                effect.properties[index].is_animatable,
+                "boolean/int/vec2 row {index} is animatable at exact time"
+            );
+        }
+        assert_eq!(effect.properties[13].enum_labels.len(), 0);
+        assert_eq!(effect.properties[22].enum_labels.len(), 0);
+        assert_eq!(effect.properties[33].enum_labels.len(), 0);
+        let morph_operation = &effect.properties[26];
+        assert_eq!(morph_operation.enum_labels.len(), 4);
+        assert_eq!(morph_operation.enum_labels["shrink"], "收缩");
+        assert_eq!(morph_operation.enum_labels["grow"], "扩展");
+        assert_eq!(morph_operation.enum_labels["opening"], "开运算");
+        assert_eq!(morph_operation.enum_labels["closing"], "闭运算");
+        let morph_shape = &effect.properties[27];
+        assert_eq!(morph_shape.enum_labels.len(), 3);
+        assert_eq!(morph_shape.enum_labels["circle"], "圆形");
+        assert_eq!(morph_shape.enum_labels["square"], "方形");
+        assert_eq!(morph_shape.enum_labels["diamond"], "菱形");
+        let garbage_shape = &effect.properties[34];
+        assert_eq!(garbage_shape.enum_labels.len(), 3);
+        assert_eq!(garbage_shape.enum_labels["none"], "无");
+        assert_eq!(garbage_shape.enum_labels["rectangle"], "矩形");
+        assert_eq!(garbage_shape.enum_labels["ellipse"], "椭圆");
+    }
+}
+
+#[test]
+fn inspector_does_not_synthesize_absent_filters_and_the_graph_rejects_incomplete_keyers() {
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("key14-stage-a-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::Qualifier },
+        ))
+        .expect("add Qualifier");
+
+    let (fresh_properties, pre_filter_path, post_filter_path) = {
+        let sequence = state.active_sequence().expect("sequence");
+        let properties = &sequence.video_tracks[0].clips[0].effects[0].properties;
+        let pre_filter_id = EffectType::Qualifier
+            .parameter_id("pre_filter")
+            .expect("pre_filter parameter ID");
+        let post_filter_id = EffectType::Qualifier
+            .parameter_id("post_filter")
+            .expect("post_filter parameter ID");
+        let path_for = |parameter_id: &mondrian_core::ParameterId| {
+            properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == parameter_id)
+                .map(|(path, _)| path.to_owned())
+                .expect("fresh filter property")
+        };
+        (
+            properties.clone(),
+            path_for(&pre_filter_id),
+            path_for(&post_filter_id),
+        )
+    };
+
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
+        effect.properties = fresh_properties.clone();
+        assert!(effect.properties.remove_property(&pre_filter_path).is_some());
+        assert!(effect.properties.remove_property(&post_filter_path).is_some());
+        assert_eq!(effect.properties.iter().count(), 39);
+    }
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    let stage_a_labels = effect
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stage_a_labels.len(),
+        39,
+        "only the stored Stage-A controls are shown"
+    );
+    assert_eq!(
+        &stage_a_labels[19..],
+        [
+            "使用色相",
+            "使用饱和度",
+            "使用亮度",
+            "黑场裁切",
+            "白场裁切",
+            "内/外比例",
+            "形态学操作",
+            "结构元素形状",
+            "形态学半径",
+            "半径倍数",
+            "阴影",
+            "中间调",
+            "高光",
+            "蒙版形状",
+            "边缘柔化",
+            "反向",
+            "中心",
+            "边框宽度",
+            "边框高度",
+            "旋转",
+        ],
+        "the frozen Stage-A rows keep their stored order"
+    );
+    assert!(
+        stage_a_labels
+            .iter()
+            .all(|label| *label != "选色前平滑" && *label != "蒙版保边平滑"),
+        "Stage-B filter rows must not be synthesized for a 39-key bag"
+    );
+    assert_eq!(effect.properties[22].label, "黑场裁切");
+    assert_eq!(effect.properties[31].label, "高光");
+    assert_eq!(effect.properties[32].label, "蒙版形状");
+    assert_eq!(effect.properties[33].label, "边缘柔化");
+    assert_eq!(
+        effect.properties[32].group_label.as_deref(),
+        Some("HSL 键控 · 垃圾蒙版")
+    );
+
+    let stage_a_node =
+        state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0].clone();
+    let error = mondrian_effects::build_effect_render_graph(
+        std::slice::from_ref(&stage_a_node),
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .expect_err("both filters are required");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains("pre_filter") && message.contains("post_filter"),
+        "{message}"
+    );
+
+    // A 40-key bag carrying only pre_filter is malformed: the inspector shows
+    // exactly the stored rows and the graph boundary fails closed, naming the
+    // missing filter rather than repairing it to Stage-A or Stage-B.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
+        effect.properties = fresh_properties;
+        assert!(effect.properties.remove_property(&post_filter_path).is_some());
+        assert_eq!(effect.properties.iter().count(), 40);
+    }
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    let partial_labels = effect
+        .properties
+        .iter()
+        .map(|property| property.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(partial_labels.len(), 40);
+    assert!(partial_labels.contains(&"选色前平滑"));
+    assert!(
+        !partial_labels.contains(&"蒙版保边平滑"),
+        "a partial filter bag must not gain a synthesized post_filter row"
+    );
+    let partial_node =
+        state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0].clone();
+    let error = mondrian_effects::build_effect_render_graph(
+        std::slice::from_ref(&partial_node),
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .expect_err("39 Stage-A keys plus one filter must fail closed");
+    let reason = format!("{error:?}");
+    assert!(reason.contains("missing:"), "{reason}");
+    assert!(
+        reason.contains("mondrian.effect.builtin.qualifier.post_filter"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("definition declares 41 parameters"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn inspector_exposes_all_three_way_and_rgb_trim_controls() {
+    use mondrian_effects::three_way_color::THREE_WAY_COLOR_GROUP_PREVIEW;
+    use mondrian_effects::{
+        THREE_WAY_COLOR_GROUP_BALANCE, THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_INPUT, THREE_WAY_COLOR_GROUP_LEVELS, THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MIDTONES, THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SHADOWS, THREE_WAY_COLOR_GROUP_TONE_RANGE,
+    };
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("col09-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add video clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::ColorWheel },
+        ))
+        .expect("add Color Wheel effect");
+
+    let fresh_labels = [
+        "黑平衡",
+        "灰平衡",
+        "白平衡",
+        "阴影阈值",
+        "阴影柔和度",
+        "高光阈值",
+        "高光柔和度",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "输入黑色阶",
+        "输入黑色拾色器",
+        "输入灰色阶",
+        "输入灰色拾色器",
+        "输入白色阶",
+        "输入白色拾色器",
+        "输出黑色阶",
+        "输出白色阶",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "色相角度",
+        "平衡数量级",
+        "平衡增益",
+        "平衡角度",
+        "饱和度",
+        "色相·起始阈值",
+        "色相·起始柔和度",
+        "色相·结尾阈值",
+        "色相·结尾柔和度",
+        "饱和度·起始阈值",
+        "饱和度·起始柔和度",
+        "饱和度·结尾阈值",
+        "饱和度·结尾柔和度",
+        "亮度·起始阈值",
+        "亮度·起始柔和度",
+        "亮度·结尾阈值",
+        "亮度·结尾柔和度",
+        "柔化",
+        "薄化边缘",
+        "反转",
+        "显示拆分视图",
+        "拆分布局",
+        "调色区域占比",
+        "RGB 增益",
+        "RGB 偏移",
+    ];
+    let fresh_groups = [
+        THREE_WAY_COLOR_GROUP_BALANCE,
+        THREE_WAY_COLOR_GROUP_BALANCE,
+        THREE_WAY_COLOR_GROUP_BALANCE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_TONE_RANGE,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_MASTER,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_LEVELS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_SHADOWS,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_MIDTONES,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_HIGHLIGHTS,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_SECONDARY,
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        THREE_WAY_COLOR_GROUP_PREVIEW,
+        THREE_WAY_COLOR_GROUP_INPUT,
+        THREE_WAY_COLOR_GROUP_INPUT,
+    ];
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.label, "主色轮");
+        assert_eq!(effect.properties.len(), 55);
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            fresh_groups.map(Some)
+        );
+        assert!(
+            effect.properties[..49].iter().all(|property| property.is_animatable),
+            "the 49 Float/Color rows are animatable"
+        );
+        assert!(
+            !effect.properties[49].is_animatable,
+            "invert enum is not animatable"
+        );
+        assert_eq!(
+            effect.properties[49].value,
+            PropertyValue::Enum("none".to_owned())
+        );
+        assert_eq!(
+            effect.properties[49].enum_labels,
+            std::collections::BTreeMap::from([
+                ("none".to_owned(), "无".to_owned()),
+                ("invert_limit_color".to_owned(), "细化前反转选区".to_owned()),
+                ("invert_mask".to_owned(), "细化后反转蒙版".to_owned()),
+            ]),
+            "invert menu labels are localized from the FTL option messages"
+        );
+        assert_eq!(effect.properties[50].value, PropertyValue::Bool(false));
+        assert_eq!(
+            effect.properties[51].value,
+            PropertyValue::Enum("vertical".into())
+        );
+        assert_eq!(
+            effect.properties[51].enum_labels,
+            std::collections::BTreeMap::from([
+                ("vertical".to_owned(), "左右（左侧调色）".to_owned()),
+                ("horizontal".to_owned(), "上下（上侧调色）".to_owned()),
+            ])
+        );
+        assert_eq!(effect.properties[52].value, PropertyValue::Float(50.));
+        let color_rows: Vec<_> = effect
+            .properties
+            .iter()
+            .filter(|property| matches!(property.value, PropertyValue::Color(_)))
+            .collect();
+        assert_eq!(color_rows.len(), 6, "six independent Color picker rows");
+        for (index, expected) in [
+            (0, Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+            (
+                1,
+                Color {
+                    r: 128.0 / 255.0,
+                    g: 128.0 / 255.0,
+                    b: 128.0 / 255.0,
+                    a: 1.0,
+                },
+            ),
+            (2, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+            (13, Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }),
+            (
+                15,
+                Color {
+                    r: 128.0 / 255.0,
+                    g: 128.0 / 255.0,
+                    b: 128.0 / 255.0,
+                    a: 1.0,
+                },
+            ),
+            (17, Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+        ] {
+            assert_eq!(
+                effect.properties[index].value,
+                PropertyValue::Color(expected),
+                "fresh Color row {index}"
+            );
+        }
+        assert_eq!(
+            effect.properties[0].schema.value_type,
+            PropertyValueType::Color
+        );
+        assert_eq!(effect.properties[13].label, "输入黑色拾色器");
+        assert_eq!(effect.properties[15].label, "输入灰色拾色器");
+        assert_eq!(effect.properties[17].label, "输入白色拾色器");
+        assert_eq!(effect.properties[3].value, PropertyValue::Float(64.0));
+        assert_eq!(effect.properties[8].value, PropertyValue::Float(0.0));
+        assert_eq!(effect.properties[9].value, PropertyValue::Float(50.0));
+        assert_eq!(effect.properties[11].value, PropertyValue::Float(100.0));
+        assert_eq!(
+            effect.properties[13].schema.value_type,
+            PropertyValueType::Color
+        );
+    }
+
+    // Picker rows use the existing typed Color property path: editing one
+    // round-trips a Color value through the Inspector action and undo. The
+    // shared widget layer already renders PropertyValue::Color with the
+    // ColorPickerTrigger + Eyedropper (COL-21).
+    {
+        let models = AppUiPanelModels::from_app_state(&state);
+        let picker = &models.inspector.effects[0].properties[13];
+        assert_eq!(picker.label, "输入黑色拾色器");
+        let effect_id = models.inspector.effects[0].effect_id;
+        let edited = Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 };
+        let action = inspector_effect_property_action(
+            Some(selection),
+            effect_id,
+            picker.address.clone(),
+            PropertyValue::Color(edited),
+        )
+        .expect("typed Color picker edit action");
+        state.dispatch_action(action).expect("edit input black picker");
+        let after = AppUiPanelModels::from_app_state(&state);
+        assert_eq!(
+            after.inspector.effects[0].properties[13].value,
+            PropertyValue::Color(edited)
+        );
+        state
+            .dispatch_action(mondrian_editor_state::Action::Undo)
+            .expect("undo Color picker edit");
+        let undone = AppUiPanelModels::from_app_state(&state);
+        assert_eq!(
+            undone.inspector.effects[0].properties[13].value,
+            PropertyValue::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+        );
+    }
+
+    let models = AppUiPanelModels::from_app_state(&state);
+    let effect = &models.inspector.effects[0];
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect.effect_id,
+        effect.properties[50].address.clone(),
+        PropertyValue::Bool(true),
+    )
+    .expect("enable viewer split");
+    state.dispatch_action(action).unwrap();
+    let after = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after.inspector.effects[0].properties[50].value,
+        PropertyValue::Bool(true)
+    );
+    state.dispatch_action(mondrian_editor_state::Action::Undo).unwrap();
+    let restored = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        restored.inspector.effects[0].properties[50].value,
+        PropertyValue::Bool(false)
+    );
+
+    for (index, default, edited) in [
+        (53, glam::Vec3::ONE, glam::Vec3::new(0., 1.1, 4.)),
+        (54, glam::Vec3::ZERO, glam::Vec3::new(-2., 0.1, 2.)),
+    ] {
+        let row = &effect.properties[index];
+        assert_eq!(row.value, PropertyValue::Vec3(default));
+        assert_eq!(row.schema.value_type, PropertyValueType::Vec3);
+        assert!(row.is_animatable);
+        let action = inspector_effect_property_action(
+            Some(selection),
+            effect.effect_id,
+            row.address.clone(),
+            PropertyValue::Vec3(edited),
+        )
+        .expect("RGB input edit");
+        state.dispatch_action(action).unwrap();
+        let read = |state: &AppState| {
+            AppUiPanelModels::from_app_state(state).inspector.effects[0].properties[index]
+                .value
+                .clone()
+        };
+        assert_eq!(read(&state), PropertyValue::Vec3(edited));
+        state.dispatch_action(mondrian_editor_state::Action::Undo).unwrap();
+        assert_eq!(read(&state), PropertyValue::Vec3(default));
+    }
+}
+
+#[test]
+fn inspector_exposes_integrated_color_transform_grade_pickers_and_add_node_action() {
+    use mondrian_timeline::GradeScope;
+
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("integrated-color-inspector");
+    let tb = sequence.time_base();
+    let clip = Clip::new(AssetId::new(), tt(0, tb), tt(30, tb)).expect("valid clip");
+    let clip_id = clip.id;
+    let track_id = sequence.video_tracks[0].id;
+    sequence.video_tracks[0].add_clip(clip).expect("add clip");
+    state.test_set_sequence(Some(sequence));
+    let selection = SelectedClipRef { track_id, is_video_track: true, clip_id };
+    state.selection.selected_clips.push(selection);
+
+    state
+        .dispatch_action(visual_effect_add_to_clip_action(
+            VisualEffectAddToClipPayload { clip_id, effect_type: EffectType::IntegratedColor },
+        ))
+        .expect("add Integrated Color");
+
+    let mut models = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(models.inspector.effects.len(), 1);
+    let effect = &models.inspector.effects[0];
+    assert_eq!(effect.label, "综合调色");
+    let fresh_labels = [
+        "启用基本校正",
+        "输入 LUT",
+        "输入 LUT 处理空间",
+        "高动态范围",
+        "基本校正·HDR 白色",
+        "白平衡",
+        "颜色·色温",
+        "颜色·色调",
+        "颜色·饱和度",
+        "曝光度",
+        "亮度·对比度",
+        "高光",
+        "阴影",
+        "白色",
+        "黑色",
+        "HDR 高光",
+        "自动色阶",
+        "自动色阶强度",
+        "人脸优先测光",
+        "人脸检测模型",
+        "启用创意调色",
+        "Look",
+        "创意·强度",
+        "淡化胶片",
+        "调整·锐化",
+        "自然饱和度",
+        "调整·饱和度",
+        "色调平衡",
+        "启用曲线",
+        "色相对饱和度",
+        "色相对色相",
+        "色相对亮度",
+        "亮度对饱和度",
+        "饱和度对饱和度",
+        "启用 HDR 色轮",
+        "色轮·HDR 白色",
+        "白场以上过渡范围",
+        "阴影色轮",
+        "阴影曝光",
+        "中间调色轮",
+        "中间调曝光",
+        "高光色轮",
+        "高光曝光",
+        "镜面高光色轮",
+        "镜面高光曝光",
+        "启用 HSL 辅助",
+        "设置颜色",
+        "添加颜色",
+        "移除颜色",
+        "显示蒙版",
+        "反转蒙版",
+        "蒙版降噪",
+        "蒙版模糊",
+        "更正·色温",
+        "更正·色调",
+        "更正·对比度",
+        "更正·锐化",
+        "更正·饱和度",
+        "启用晕影",
+        "数量",
+        "中点",
+        "圆度",
+        "羽化",
+    ];
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.label.as_str())
+            .collect::<Vec<_>>(),
+        fresh_labels,
+        "fresh Integrated Color shows all six sections in order"
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.group_label.as_deref())
+            .collect::<Vec<_>>(),
+        {
+            let mut groups = vec![Some("基本校正"); 20];
+            groups.extend(vec![Some("创意"); 8]);
+            groups.extend(vec![Some("曲线"); 6]);
+            groups.extend(vec![Some("HDR 色轮"); 11]);
+            groups.extend(vec![Some("HSL 辅助"); 13]);
+            groups.extend(vec![Some("晕影"); 5]);
+            groups
+        },
+        "20 Basic, 8 Creative, 6 Curves, 11 HDR Wheels, 13 HSL Secondary, 5 Vignette"
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.is_animatable)
+            .collect::<Vec<_>>(),
+        {
+            let mut flags = vec![false; 4];
+            flags.extend([true; 12]);
+            flags.extend([false, true, false, false, false, false]);
+            flags.extend([true; 6]);
+            flags.extend([false; 7]);
+            flags.extend([true; 10]);
+            flags.push(false);
+            flags.extend([true; 3]);
+            flags.extend([false; 2]);
+            flags.extend([true; 7]);
+            flags.push(false);
+            flags.extend([true; 4]);
+            flags
+        },
+        "LUT binding, enums, curves and toggles are static"
+    );
+    assert_eq!(
+        effect
+            .properties
+            .iter()
+            .map(|property| property.value.clone())
+            .collect::<Vec<_>>(),
+        {
+            let g0 = 192.0 / 255.0;
+            let anchor = |r: f32, g: f32, b: f32| PropertyValue::Color(Color { r, g, b, a: 1.0 });
+            let mut values = vec![
+                PropertyValue::Bool(true),
+                PropertyValue::Resource(
+                    mondrian_core::automation::ParameterResourceReference::Unbound,
+                ),
+                PropertyValue::Enum("scene_linear".into()),
+                PropertyValue::Bool(false),
+                PropertyValue::Float(100.0),
+                PropertyValue::Color(Color { r: g0, g: g0, b: g0, a: 1.0 }),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(100.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Bool(false),
+                PropertyValue::Float(50.0),
+                PropertyValue::Bool(false),
+                PropertyValue::Enum("yunet_2023".to_owned()),
+                PropertyValue::Bool(true),
+                PropertyValue::Enum("none".to_owned()),
+                PropertyValue::Float(100.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(100.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Bool(true),
+                PropertyValue::Bool(true),
+                anchor(0.0, 0.0, 0.0),
+                anchor(0.0, 0.0, 0.0),
+                anchor(0.0, 0.0, 0.0),
+                PropertyValue::Bool(false),
+                PropertyValue::Bool(false),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(100.0),
+                PropertyValue::Bool(true),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(50.0),
+                PropertyValue::Float(0.0),
+                PropertyValue::Float(50.0),
+            ];
+            values.splice(
+                29..29,
+                vec![PropertyValue::Curve(mondrian_core::NormalizedCurve::flat(0.5).unwrap()); 5],
+            );
+            values.splice(
+                34..34,
+                [
+                    PropertyValue::Bool(true),
+                    PropertyValue::Float(100.0),
+                    PropertyValue::Float(100.0),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                    anchor(1., 1., 1.),
+                    PropertyValue::Float(0.),
+                ],
+            );
+            assert_eq!(values.len(), 63);
+            values
+        },
+        "workbook defaults in schema order"
+    );
+    let model_property = &effect.properties[19];
+    assert_eq!(model_property.label, "人脸检测模型");
+    assert_eq!(model_property.schema.value_type, PropertyValueType::Enum);
+    assert_eq!(
+        model_property.enum_labels,
+        std::collections::BTreeMap::from([("yunet_2023".to_owned(), "YuNet 2023".to_owned())])
+    );
+    let look_property = &effect.properties[21];
+    assert_eq!(look_property.label, "Look");
+    assert_eq!(look_property.schema.value_type, PropertyValueType::Enum);
+    assert_eq!(
+        look_property.enum_labels,
+        std::collections::BTreeMap::from([
+            ("none".to_owned(), "无".to_owned()),
+            ("warm_film".to_owned(), "暖调胶片".to_owned()),
+            ("cool_film".to_owned(), "冷调胶片".to_owned()),
+            ("faded_matte".to_owned(), "褪色哑光".to_owned()),
+            ("high_contrast".to_owned(), "高对比".to_owned()),
+            ("bleach_bypass".to_owned(), "漂白旁路".to_owned()),
+            ("monochrome".to_owned(), "单色".to_owned()),
+            ("teal_orange".to_owned(), "青橙".to_owned()),
+        ]),
+        "the Look Enum localizes all eight clean-room option labels"
+    );
+    assert!(
+        effect.properties.iter().enumerate().all(
+            |(index, property)| matches!(index, 2 | 19 | 21) || property.enum_labels.is_empty()
+        ),
+        "only the LUT space, face model and Look have menus"
+    );
+    let color_rows: Vec<_> = effect
+        .properties
+        .iter()
+        .enumerate()
+        .filter(|(_, property)| matches!(property.value, PropertyValue::Color(_)))
+        .collect();
+    assert_eq!(
+        color_rows.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        vec![5, 37, 39, 41, 43, 46, 47, 48],
+        "white balance, four HDR wheels, and three HSL anchors"
+    );
+    assert_eq!(
+        color_rows
+            .iter()
+            .map(|(_, property)| property.label.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "白平衡",
+            "阴影色轮",
+            "中间调色轮",
+            "高光色轮",
+            "镜面高光色轮",
+            "设置颜色",
+            "添加颜色",
+            "移除颜色"
+        ]
+    );
+    for (index, property) in &color_rows {
+        let mut widget = property_panels::effect_property_value_widget(
+            &chinese_localizer(),
+            property,
+            true,
+            Some(selection),
+            effect.effect_id,
+        );
+        let picker = widget
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut::<ColorPickerTrigger>()
+            .expect("color trigger");
+        let expected = if (37..=43).contains(index) {
+            ColorPickerAreaMode::Wheel
+        } else {
+            ColorPickerAreaMode::Square
+        };
+        assert_eq!(
+            picker.picker_mut().area_mode(),
+            expected,
+            "{}",
+            property.label
+        );
+    }
+    assert!(
+        !effect.properties.iter().any(|property| matches!(
+            property.label.as_str(),
+            "基本校正·强度" | "色彩空间" | "自定义图层" | "旧版色调和饱和度" | "亮度"
+        )),
+        "excluded and absent Brightness rows must not appear"
+    );
+    for parameter in [
+        "basic_intensity",
+        "look_color_space",
+        "hue_saturation_selector",
+        "hue_hue_selector",
+        "hue_luminance_selector",
+        "luminance_saturation_selector",
+        "saturation_saturation_selector",
+        "speedgrade_custom_layer",
+        "legacy_tone_and_saturation",
+    ] {
+        assert!(
+            !effect.properties.iter().any(|property| property
+                .schema
+                .parameter_id
+                .as_str()
+                .ends_with(&format!(".{parameter}"))),
+            "excluded row {parameter} must not be shown"
+        );
+    }
+    for (index, parameter) in
+        mondrian_effects::INTEGRATED_COLOR_STAGE_C_PARAMETER_IDS.into_iter().enumerate()
+    {
+        assert!(
+            effect.properties[46 + index + usize::from(index >= 12)]
+                .schema
+                .parameter_id
+                .as_str()
+                .ends_with(&format!(".{parameter}")),
+            "Stage C row {parameter} must be shown at schema index {}",
+            46 + index + usize::from(index >= 12)
+        );
+    }
+
+    let effect_id = effect.effect_id;
+    let detection = &effect.properties[18];
+    assert_eq!(detection.label, "人脸优先测光");
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        detection.address.clone(),
+        PropertyValue::Bool(true),
+    )
+    .expect("enable face metering");
+    state.dispatch_action(action).unwrap();
+    let edited = AppUiPanelModels::from_app_state(&state);
+    let controls = &edited.inspector.effects[0].properties;
+    assert_eq!(controls[18].value, PropertyValue::Bool(true));
+    assert_eq!(controls[19].value, PropertyValue::Enum("yunet_2023".into()));
+    assert_eq!(controls[16].value, PropertyValue::Bool(false));
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo face metering");
+    let restored = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        restored.inspector.effects[0].properties[18].value,
+        PropertyValue::Bool(false)
+    );
+
+    // A Color edit round-trips through the Inspector action and undo.
+    let picker = &effect.properties[5];
+    let edited = Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 };
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        picker.address.clone(),
+        PropertyValue::Color(edited),
+    )
+    .expect("typed Color picker edit action");
+    state.dispatch_action(action).expect("edit white balance picker");
+    let after = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after.inspector.effects[0].properties[5].value,
+        PropertyValue::Color(edited)
+    );
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo Color picker edit");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[5].value,
+        PropertyValue::Color(Color {
+            r: 192.0 / 255.0,
+            g: 192.0 / 255.0,
+            b: 192.0 / 255.0,
+            a: 1.0,
+        })
+    );
+
+    // The HDR wheel and HSL anchor edits use the same typed inspector action
+    // and preserve one another's state across undo.
+    let wheel = &undone.inspector.effects[0].properties[43];
+    assert_eq!(wheel.label, "镜面高光色轮");
+    let action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        wheel.address.clone(),
+        PropertyValue::Color(edited),
+    )
+    .unwrap();
+    state.dispatch_action(action).expect("edit HDR wheel");
+    let after = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after.inspector.effects[0].properties[43].value,
+        PropertyValue::Color(edited)
+    );
+    state.dispatch_action(mondrian_editor_state::Action::Undo).expect("undo wheel");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[43].value,
+        PropertyValue::Color(Color::WHITE)
+    );
+    let anchor_index = 46;
+    let anchor_picker = &undone.inspector.effects[0].properties[anchor_index];
+    assert_eq!(anchor_picker.label, "设置颜色");
+    let anchor_edited = Color { r: 0.9, g: 0.2, b: 0.1, a: 1.0 };
+    let anchor_action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        anchor_picker.address.clone(),
+        PropertyValue::Color(anchor_edited),
+    )
+    .expect("typed HSL anchor Color edit action");
+    state.dispatch_action(anchor_action).expect("edit HSL set color picker");
+    let after_anchor = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after_anchor.inspector.effects[0].properties[anchor_index].value,
+        PropertyValue::Color(anchor_edited)
+    );
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo HSL anchor Color edit");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[anchor_index].value,
+        PropertyValue::Color(Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
+    );
+
+    // The Show Mask Bool round-trips through the Inspector property action and
+    // undo (generic static toggle, not a color picker).
+    let mask_index = 49;
+    let mask_property = &undone.inspector.effects[0].properties[mask_index];
+    assert_eq!(mask_property.label, "显示蒙版");
+    assert_eq!(mask_property.value, PropertyValue::Bool(false));
+    let mask_action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        mask_property.address.clone(),
+        PropertyValue::Bool(true),
+    )
+    .expect("typed Show Mask Bool toggle action");
+    state.dispatch_action(mask_action).expect("toggle Show Mask");
+    let after_mask = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after_mask.inspector.effects[0].properties[mask_index].value,
+        PropertyValue::Bool(true)
+    );
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo Show Mask toggle");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[mask_index].value,
+        PropertyValue::Bool(false)
+    );
+
+    // The Look Enum round-trips through the same typed Inspector property
+    // action and undo.
+    let look_picker = &undone.inspector.effects[0].properties[21];
+    assert_eq!(look_picker.value, PropertyValue::Enum("none".to_owned()));
+    let look_action = inspector_effect_property_action(
+        Some(selection),
+        effect_id,
+        look_picker.address.clone(),
+        PropertyValue::Enum("teal_orange".to_owned()),
+    )
+    .expect("typed Look Enum edit action");
+    state.dispatch_action(look_action).expect("edit Look enum");
+    let after_look = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        after_look.inspector.effects[0].properties[21].value,
+        PropertyValue::Enum("teal_orange".to_owned())
+    );
+    state
+        .dispatch_action(mondrian_editor_state::Action::Undo)
+        .expect("undo Look enum edit");
+    let undone = AppUiPanelModels::from_app_state(&state);
+    assert_eq!(
+        undone.inspector.effects[0].properties[21].value,
+        PropertyValue::Enum("none".to_owned())
+    );
+
+    // The shared widget layer renders the eight Color rows with eight additional
+    // ColorPickers (the existing ColorPickerTrigger + Eyedropper route). Compare
+    // against a baseline that removes only the effect rows, so unrelated
+    // inspector pickers (if any) do not affect the count.
+    let localizer = chinese_localizer();
+    let mut baseline_model = undone.inspector.clone();
+    baseline_model.effects.clear();
+    let mut baseline_panel = inspector_panel(&baseline_model, &localizer);
+    baseline_panel.layout(Rect::new(0.0, 0.0, 380.0, 3000.0));
+    let baseline_nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&baseline_panel);
+    let baseline_color_pickers = baseline_nodes
+        .iter()
+        .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::ColorPicker)
+        .count();
+    let mut panel = inspector_panel(&undone.inspector, &localizer);
+    panel.layout(Rect::new(0.0, 0.0, 380.0, 3000.0));
+    let nodes = mondrian_ui_core::widget::collect_accessibility_nodes(&panel);
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| node.role == mondrian_ui_core::AccessibilityRole::ColorPicker)
+            .count(),
+        baseline_color_pickers + 8,
+        "eight additional ColorPicker affordances for the eight Color rows"
+    );
+
+    // The add-node allowlist reaches the new effect from the grade hierarchy;
+    // its label is the localized 综合调色 and there is exactly one entry.
+    state
+        .dispatch_action(
+            ProductAction::Grade(GradeProductAction::CreateDefinition(
+                GradeCreateDefinitionPayload {
+                    name: "Integrated Color Grade".to_owned(),
+                    assign_to: Some(GradeScope::Clip(clip_id)),
+                },
+            ))
+            .into_external_action(),
+        )
+        .expect("create clip grade");
+    models = AppUiPanelModels::from_app_state(&state);
+    let add_labels = models
+        .inspector
+        .grade
+        .add_node_actions
+        .iter()
+        .map(|action| action.label.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        add_labels.contains(&"综合调色"),
+        "add-node allowlist must expose 综合调色: {add_labels:?}"
+    );
+    assert_eq!(
+        add_labels.iter().filter(|label| **label == "综合调色").count(),
+        1,
+        "one add-node action for the new effect"
+    );
+
+    // Display only persisted rows when inspecting an invalid snapshot.
+    // Evaluation must reject every incomplete or extra field set.
+    let layout_error = |node: &mondrian_effects::EffectNode| {
+        let error = mondrian_effects::integrated_color::integrated_stages(
+            node,
+            TimelineTime::ZERO,
+            mondrian_core::WorkingColorSpace::LinearRec709,
+        )
+        .expect_err("malformed integrated color snapshot");
+        let mondrian_effects::IntegratedColorError::InvalidBag { reason } = error else {
+            panic!("expected a layout diagnostic, got {error:?}");
+        };
+        reason
+    };
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
+            .properties;
+        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[20..] {
+            assert!(
+                properties
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
+                    .is_some(),
+                "remove stored post-Stage-A row {parameter}"
+            );
+        }
+        assert_eq!(properties.iter().count(), 20);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        assert!(layout_error(stored).contains("look"));
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(
+            effect.properties.len(),
+            20,
+            "Stage A bag shows only its 20 stored rows"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels[..20].to_vec()
+        );
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.group_label.as_deref() == Some("基本校正")));
+        assert!(
+            effect
+                .properties
+                .iter()
+                .enumerate()
+                .all(|(index, property)| property.enum_labels.is_empty() != matches!(index, 2 | 19)),
+            "Stage A stored-only rows synthesize no Look menu"
+        );
+        assert!(effect.properties.iter().all(|property| property.label != "Look"));
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.label != "设置颜色" && property.label != "数量"));
+    }
+
+    // Saved 28-key Stage A+B bag: Inspector shows exactly the stored Basic
+    // Correction + Creative rows (localized Look menu) and synthesizes none of
+    // the sixteen Stage C rows.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
+            .properties;
+        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[28..] {
+            assert!(
+                properties
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
+                    .is_some(),
+                "remove stored Stage C row {parameter}"
+            );
+        }
+        assert_eq!(properties.iter().count(), 28);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        assert!(layout_error(stored).contains("hsl_set_color"));
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(
+            effect.properties.len(),
+            28,
+            "Stage A+B bag shows only its 28 stored rows"
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            fresh_labels[..28].to_vec()
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            {
+                let mut groups = vec![Some("基本校正"); 20];
+                groups.extend(vec![Some("创意"); 8]);
+                groups
+            }
+        );
+        assert_eq!(
+            effect.properties[21].enum_labels,
+            std::collections::BTreeMap::from([
+                ("none".to_owned(), "无".to_owned()),
+                ("warm_film".to_owned(), "暖调胶片".to_owned()),
+                ("cool_film".to_owned(), "冷调胶片".to_owned()),
+                ("faded_matte".to_owned(), "褪色哑光".to_owned()),
+                ("high_contrast".to_owned(), "高对比".to_owned()),
+                ("bleach_bypass".to_owned(), "漂白旁路".to_owned()),
+                ("monochrome".to_owned(), "单色".to_owned()),
+                ("teal_orange".to_owned(), "青橙".to_owned()),
+            ]),
+            "stored Stage B bag still localizes the Look menu"
+        );
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.group_label.as_deref() != Some("HSL 辅助")));
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.group_label.as_deref() != Some("晕影")));
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.label != "设置颜色" && property.label != "数量"));
+    }
+
+    // An unexpected LUT strength row remains visible for diagnosis. It cannot
+    // synthesize missing rows or satisfy the integrated definition.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
+            .properties;
+        for parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[20..] {
+            assert!(
+                properties
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
+                    .is_some(),
+                "remove stored post-Stage-A row {parameter}"
+            );
+        }
+        let stale = mondrian_core::automation::PropertyDescriptor::new(
+            EffectType::IntegratedColor.property_path("input_lut_strength"),
+            "输入 LUT 强度",
+            PropertyValue::Float(0.0),
+        );
+        properties.upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(stale));
+        assert_eq!(properties.iter().count(), 21);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        let reason = layout_error(stored);
+        assert!(reason.contains("input_lut_strength"), "{reason}");
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(effect.properties.len(), 21);
+        let mut expected_stale_labels = fresh_labels[..20].to_vec();
+        expected_stale_labels.push("输入 LUT 强度");
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            expected_stale_labels
+        );
+        assert!(
+            effect
+                .properties
+                .iter()
+                .all(|property| property.group_label.as_deref() != Some("创意")),
+            "stale bag synthesizes no Creative group rows"
+        );
+        assert!(effect
+            .properties
+            .iter()
+            .enumerate()
+            .all(|(index, property)| property.enum_labels.is_empty() != matches!(index, 2 | 19)));
+        assert!(effect.properties.iter().all(|property| property.label != "Look"));
+    }
+
+    // Malformed 29-key partial Stage C bag (Stage A+B + Show Mask only): the
+    // Inspector shows only the 29 stored rows in workbook order, localizes the
+    // stored Look menu and the stored Show Mask label, and never synthesizes the
+    // fifteen missing Stage C controls. The dialect gate names the missing keys.
+    {
+        let sequence = state.active_sequence_mut_uncommitted().expect("sequence");
+        let mut properties = mondrian_effects::instantiate_effect_node(EffectType::IntegratedColor)
+            .expect("fresh Integrated Color")
+            .properties;
+        for &parameter in &mondrian_effects::INTEGRATED_COLOR_PARAMETER_IDS[28..] {
+            if parameter == "hsl_show_mask" {
+                continue;
+            }
+            assert!(
+                properties
+                    .remove_property(&EffectType::IntegratedColor.property_path(parameter))
+                    .is_some(),
+                "remove missing Stage C row {parameter}"
+            );
+        }
+        assert_eq!(properties.iter().count(), 29);
+        sequence.video_tracks[0].clips[0].effects[0].properties = properties;
+    }
+    {
+        let stored =
+            &state.active_sequence().expect("sequence").video_tracks[0].clips[0].effects[0];
+        let reason = layout_error(stored);
+        assert!(reason.contains("hsl_add_color"), "{reason}");
+        assert!(reason.contains("vignette_feather"), "{reason}");
+        assert!(reason.contains("hsl_invert_mask"), "{reason}");
+        let models = AppUiPanelModels::from_app_state(&state);
+        let effect = &models.inspector.effects[0];
+        assert_eq!(
+            effect.properties.len(),
+            29,
+            "malformed partial shows stored rows only"
+        );
+        let mut expected_partial_labels = fresh_labels[..28].to_vec();
+        expected_partial_labels.push("显示蒙版");
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.label.as_str())
+                .collect::<Vec<_>>(),
+            expected_partial_labels
+        );
+        assert_eq!(
+            effect
+                .properties
+                .iter()
+                .map(|property| property.group_label.as_deref())
+                .collect::<Vec<_>>(),
+            {
+                let mut groups = vec![Some("基本校正"); 20];
+                groups.extend(vec![Some("创意"); 8]);
+                groups.push(Some("HSL 辅助"));
+                groups
+            }
+        );
+        assert_eq!(
+            effect.properties[21].enum_labels.len(),
+            8,
+            "stored Look menu still localizes all eight options"
+        );
+        assert_eq!(
+            effect.properties[28].value,
+            PropertyValue::Bool(false),
+            "stored Show Mask Bool keeps its default value"
+        );
+        for missing in &fresh_labels[28..] {
+            if *missing == "显示蒙版" {
+                continue;
+            }
+            assert!(
+                effect.properties.iter().all(|property| property.label.as_str() != *missing),
+                "malformed partial must not synthesize missing row {missing}"
+            );
+        }
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.group_label.as_deref() != Some("晕影")));
+        assert!(effect
+            .properties
+            .iter()
+            .all(|property| property.label != "输入 LUT 强度" && property.label != "数量"));
+    }
 }

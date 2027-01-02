@@ -1,6 +1,6 @@
 //! Clip（时间线剪辑片段）
 
-use crate::audio::AudioComponentEdit;
+use crate::audio::{AudioComponentEdit, AudioComponentSource};
 use glam::Vec2;
 use mondrian_core::{
     automation::{
@@ -9,12 +9,24 @@ use mondrian_core::{
         PropertyDescriptor, PropertyHost, PropertyMutation, PropertyValue,
     },
     effect_data::{EffectNode, EffectType},
-    mask_data::{MaskComponent, MaskShape, MaskShapeInterpolation},
+    mask_data::{MaskComponent, MaskParticipation, MaskShape, MaskShapeInterpolation},
     types::*,
     AuthoringFootprint, AuthoringFootprintCollector, AuthoringFootprintError, AuthoringList,
-    MondrianError, ParameterId, Result, TimeScale, TimelineTime,
+    MondrianError, ParameterId, Result, TimeScale, TimelineTime, TimelineTimeRange,
+    TitleMediaTimecodeSample, VisualSourceRetime,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub(crate) fn title_media_source_error(
+    clip_id: ClipId,
+    reason: impl std::fmt::Display,
+) -> MondrianError {
+    MondrianError::WorkflowStepFailed {
+        step_id: "timecode_title_media_source".to_owned(),
+        reason: format!("Clip {clip_id}: {reason}"),
+    }
+}
 
 /// 裁剪边缘
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +141,20 @@ impl Transform2D {
         })
     }
 
+    /// Whether a position, scale or rotation lane is already reserved for animation.
+    ///
+    /// Disabled curves retain their authored keys and must not be overwritten.
+    /// Anchor and opacity are independent. A missing intrinsic lane fails closed.
+    pub fn has_placement_animation(&self) -> bool {
+        [Self::POSITION_PATH, Self::SCALE_PATH, Self::ROTATION_PATH]
+            .into_iter()
+            .any(|path| {
+                self.properties
+                    .property(path)
+                    .is_none_or(|property| property.is_enabled() || property.is_animated())
+            })
+    }
+
     /// 求值为 3x3 仿射变换矩阵
     ///
     /// T(position) · R(rotation) · S(scale) · T(-anchor)
@@ -151,6 +177,21 @@ impl Transform2D {
             glam::Vec3::new(-scale.y * sin_r, scale.y * cos_r, 0.0),
             glam::Vec3::new(tx, ty, 1.0),
         )
+    }
+
+    /// Project display pixels into the sequence in compositor row order.
+    /// Keep the column-to-row conversion here so the Viewer, prepared
+    /// schedule and direct timeline evaluation agree even for reflections.
+    pub fn evaluate_affine(&self, time: TimelineTime) -> [f32; 6] {
+        let matrix = self.evaluate_matrix(time);
+        [
+            matrix.x_axis.x,
+            matrix.y_axis.x,
+            matrix.z_axis.x,
+            matrix.x_axis.y,
+            matrix.y_axis.y,
+            matrix.z_axis.y,
+        ]
     }
 
     pub fn evaluate_opacity(&self, time: TimelineTime) -> f32 {
@@ -660,6 +701,92 @@ impl Clip {
         Ok(clip)
     }
 
+    /// Create a Timecode Title on the ordinary generated-picture path.
+    pub fn new_timecode_title(
+        clock: mondrian_core::TitleTimecode,
+        font_family: impl Into<String>,
+        position: TimelineTime,
+        duration: TimelineTime,
+    ) -> Result<Self> {
+        let title = mondrian_core::BasicTitle::new_timecode(clock, font_family)?;
+        let mut clip = Self::with_content(ClipContent::BasicTitle { title }, position, duration)?;
+        clip.label = Some("时间码".to_owned());
+        Ok(clip)
+    }
+
+    /// Create a Numbers Title on the ordinary generated-picture path.
+    pub fn new_numbers_title(
+        font_family: impl Into<String>,
+        position: TimelineTime,
+        duration: TimelineTime,
+    ) -> Result<Self> {
+        let title = mondrian_core::BasicTitle::new_numbers(font_family)?;
+        let mut clip = Self::with_content(ClipContent::BasicTitle { title }, position, duration)?;
+        clip.label = Some("编号".to_owned());
+        Ok(clip)
+    }
+
+    /// Create a Clip Info Title on the generated-picture path.
+    pub fn new_clip_info_title(
+        font_family: impl Into<String>,
+        position: TimelineTime,
+        duration: TimelineTime,
+    ) -> Result<Self> {
+        let title = mondrian_core::BasicTitle::new_clip_info(font_family)?;
+        let mut clip = Self::with_content(ClipContent::BasicTitle { title }, position, duration)?;
+        clip.label = Some("片段信息".to_owned());
+        Ok(clip)
+    }
+
+    /// Create a native overlay with five individually bound metadata lines.
+    pub fn new_metadata_burn_in_title(
+        font_family: impl Into<String>,
+        position: TimelineTime,
+        duration: TimelineTime,
+    ) -> Result<Self> {
+        let title = mondrian_core::BasicTitle::new_metadata_burn_in(font_family)?;
+        let mut clip = Self::with_content(ClipContent::BasicTitle { title }, position, duration)?;
+        clip.label = Some("元数据刻录".to_owned());
+        Ok(clip)
+    }
+
+    pub(crate) fn clip_info_label<'a>(
+        &'a self,
+        field: mondrian_core::TitleClipInfoField,
+        title_assets: Option<&'a mondrian_core::TitleAssetMetadata>,
+    ) -> Option<&'a str> {
+        use mondrian_core::TitleClipInfoField;
+
+        let asset = || match self.content {
+            ClipContent::Media { asset_id, .. } => title_assets?.get(&asset_id),
+            _ => None,
+        };
+        let editorial = || self.media_interpretation()?.editorial_source.as_ref();
+        let label = match field {
+            TitleClipInfoField::ClipName => match self.content {
+                ClipContent::Media { .. }
+                | ClipContent::SolidColor { .. }
+                | ClipContent::NestedSequence { .. } => self.label.as_deref(),
+                ClipContent::BasicTitle { .. } | ClipContent::AdjustmentLayer { .. } => None,
+            },
+            TitleClipInfoField::ReelName => editorial()
+                .and_then(|source| source.reel_name())
+                .or_else(|| Some(asset()?.production.reel.as_ref()?.as_str())),
+            TitleClipInfoField::ExternalSourceId => editorial()?.external_source_id(),
+            TitleClipInfoField::AssetName => asset()?.asset_name.as_deref(),
+            TitleClipInfoField::FileName => asset()?.file_name.as_deref(),
+            TitleClipInfoField::MediaFrameRate => asset()?.media_frame_rate.as_deref(),
+            TitleClipInfoField::VideoCodec => asset()?.video_codec.as_deref(),
+            TitleClipInfoField::EncodedResolution => asset()?.encoded_resolution.as_deref(),
+            TitleClipInfoField::Scene => Some(asset()?.production.scene.as_ref()?.as_str()),
+            TitleClipInfoField::Shot => Some(asset()?.production.shot.as_ref()?.as_str()),
+            TitleClipInfoField::Take => Some(asset()?.production.take.as_ref()?.as_str()),
+            TitleClipInfoField::Camera => Some(asset()?.production.camera.as_ref()?.as_str()),
+            TitleClipInfoField::Keywords => Some(asset()?.production.keywords.as_ref()?.as_str()),
+        };
+        label.filter(|label| !label.trim().is_empty())
+    }
+
     pub fn new_adjustment_layer(
         asset_id: AssetId,
         position: TimelineTime,
@@ -900,6 +1027,68 @@ impl Clip {
         self.source_time_map.sample(local)
     }
 
+    pub(crate) fn sound_timecode_components(
+        &self,
+    ) -> impl Iterator<Item = AudioSourceComponentId> + '_ {
+        self.audio_components.iter().filter_map(|edit| match edit.source {
+            AudioComponentSource::Media { component_id } if edit.enabled => Some(component_id),
+            AudioComponentSource::Media { .. } | AudioComponentSource::NestedOutput { .. } => None,
+        })
+    }
+
+    pub(crate) fn sample_title_media_timecode(
+        &self,
+        sequence_time: TimelineTime,
+        sequence_rate: Rational,
+        retime: VisualSourceRetime,
+    ) -> Result<Option<TitleMediaTimecodeSample>> {
+        let ClipContent::Media { interpretation, .. } = &self.content else {
+            return Err(title_media_source_error(self.id, "expected a media Clip"));
+        };
+        let reference = interpretation
+            .editorial_source
+            .as_ref()
+            .and_then(|identity| identity.source_timecode())
+            .ok_or_else(|| title_media_source_error(self.id, "Clip has no editorial timecode"))?;
+        reference.validate().map_err(|error| title_media_source_error(self.id, error))?;
+
+        let available = TimelineTimeRange { start: self.position, duration: self.duration };
+        let sample = retime
+            .sample(sequence_time, available)
+            .map_err(|error| title_media_source_error(self.id, error))?;
+        let Some(target) = sample.source_sample else {
+            return Ok(None);
+        };
+        let sample_time =
+            crate::visual_schedule::project_clip_sample_time(target, sequence_rate, self.position)?;
+        let source =
+            interpretation.resolve_source_sample(self.timeline_to_source_sample(sample_time)?)?;
+        Ok(Some(TitleMediaTimecodeSample {
+            reference,
+            frame: source.to_frame_position(reference.frame_rate())?.frame,
+        }))
+    }
+
+    pub(crate) fn sample_metadata_source_timecode(
+        &self,
+        sequence_time: TimelineTime,
+        sequence_rate: Rational,
+    ) -> Result<Option<TitleMediaTimecodeSample>> {
+        let has_timecode = self
+            .media_interpretation()
+            .and_then(|interpretation| interpretation.editorial_source.as_ref())
+            .and_then(|identity| identity.source_timecode())
+            .is_some();
+        if !has_timecode {
+            return Ok(None);
+        }
+        self.sample_title_media_timecode(
+            sequence_time,
+            sequence_rate,
+            VisualSourceRetime::default(),
+        )
+    }
+
     /// Map one source-domain time back into this Clip's Sequence placement.
     ///
     /// This is used by source-handle admission to intersect an authored
@@ -950,6 +1139,7 @@ impl Clip {
         self.id = ClipId::new();
         self.content.fork_author_identities();
         self.transform.fork_author_identities();
+        let mut mask_identities = HashMap::with_capacity(self.masks.len());
         let mut effect_ids = std::collections::HashMap::new();
         let has_image_inputs = !self.effect_image_inputs.is_empty();
         for effect in &mut self.effects {
@@ -967,7 +1157,12 @@ impl Clip {
             }
         }
         for mask in &mut self.masks {
+            let original_id = mask.id;
             mask.id = MaskId::new();
+            mask_identities
+                .entry(original_id)
+                .and_modify(|id| *id = None)
+                .or_insert(Some(mask.id));
             if let Some(tracking) = &mut mask.tracking {
                 tracking.id = mondrian_core::TrackingId::new();
             }
@@ -975,6 +1170,11 @@ impl Clip {
                 shape_key.id = mondrian_core::KeyframeId::new();
             }
             mask.properties.fork_author_identities();
+        }
+        for effect in &mut self.effects {
+            effect
+                .properties
+                .remap_mask_references(|id| mask_identities.get(&id).copied().flatten());
         }
     }
 
@@ -1045,7 +1245,67 @@ impl Clip {
             .map(|(path, _)| path.to_string())
     }
 
+    /// Add source geometry ahead of the pixel stack without reordering any
+    /// existing instances. Raster effects still append at the end.
+    pub fn effect_insertion_index(&self, kind: &EffectType) -> Result<usize> {
+        if !kind.requires_title_geometry() {
+            return Ok(self.effects.len());
+        }
+        if !self.is_basic_title() {
+            return Err(effect_order_error(
+                "Vector Motion requires editable title geometry",
+            ));
+        }
+        self.title_geometry_prefix_len()
+    }
+
+    /// Exclusive end of the enabled geometry prefix. Disabled effects keep
+    /// their saved order and never move the rasterization boundary.
+    pub fn title_geometry_prefix_len(&self) -> Result<usize> {
+        self.check_geometry_order(self.effects.iter().map(|node| (node, node.is_enabled)))
+    }
+
+    fn check_geometry_order<'a>(
+        &self,
+        order: impl IntoIterator<Item = (&'a EffectNode, bool)>,
+    ) -> Result<usize> {
+        let mut end = 0;
+        let mut raster = false;
+        for (index, (node, enabled)) in order.into_iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            if !node.effect_type.requires_title_geometry() {
+                raster = true;
+                continue;
+            }
+            if !self.is_basic_title() {
+                return Err(effect_order_error(
+                    "Vector Motion requires editable title geometry",
+                ));
+            }
+            if raster || self.image_inputs_for_effect(node.id).is_some() {
+                return Err(effect_order_error(
+                    "Vector Motion must precede raster effects and cannot accept image connections",
+                ));
+            }
+            end = index + 1;
+        }
+        Ok(end)
+    }
+
+    /// Disabling a stage must remain possible when repairing an invalid stack.
+    pub fn validate_effect_enabled_change(&self, effect_id: EffectId, enabled: bool) -> Result<()> {
+        if enabled {
+            self.check_geometry_order(
+                self.effects.iter().map(|node| (node, node.is_enabled || node.id == effect_id)),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn set_effect_enabled(&mut self, effect_id: EffectId, enabled: bool) -> Result<()> {
+        self.validate_effect_enabled_change(effect_id, enabled)?;
         let effect =
             self.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(|| {
                 MondrianError::WorkflowStepFailed {
@@ -1089,10 +1349,26 @@ impl Clip {
             ));
         }
         let anchor = self.effect_index(anchor_id)?;
-        Ok(match placement {
+        let changed = match placement {
             EffectRelativePlacement::Before(_) => source.checked_add(1) != Some(anchor),
             EffectRelativePlacement::After(_) => anchor.checked_add(1) != Some(source),
-        })
+        };
+        if changed
+            && self
+                .effects
+                .iter()
+                .any(|node| node.is_enabled && node.effect_type.requires_title_geometry())
+        {
+            let mut order: Vec<_> = self.effects.iter().collect();
+            let moved = order.remove(source);
+            let anchor = anchor - usize::from(source < anchor);
+            order.insert(
+                anchor + usize::from(matches!(placement, EffectRelativePlacement::After(_))),
+                moved,
+            );
+            self.check_geometry_order(order.into_iter().map(|node| (node, node.is_enabled)))?;
+        }
+        Ok(changed)
     }
 
     /// Move one Effect immediately before or after another stable instance.
@@ -1164,6 +1440,23 @@ impl Clip {
             return Ok(false);
         }
         mask.enabled = enabled;
+        Ok(true)
+    }
+
+    /// Change where an unlocked Mask is used by the render graph.
+    pub fn set_mask_participation(
+        &mut self,
+        mask_id: MaskId,
+        participation: MaskParticipation,
+    ) -> Result<bool> {
+        let mask = self.mask_mut(mask_id)?;
+        if mask.locked {
+            return Err(mask_author_error(format!("Mask is locked: {mask_id}")));
+        }
+        if mask.participation == participation {
+            return Ok(false);
+        }
+        mask.participation = participation;
         Ok(true)
     }
 
@@ -1606,6 +1899,10 @@ mod tests {
                     op: EffectRenderOp::ColorAdjust { exposure, .. },
                     ..
                 } => Some(*exposure),
+                mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                    op: EffectRenderOp::ExposureGrade { grade },
+                    ..
+                } => Some(grade.master().exposure_stops()),
                 _ => None,
             })
             .unwrap_or(0.0)
@@ -1708,6 +2005,33 @@ mod tests {
         assert_eq!(clip.position, tt(12));
         assert_eq!(clip.duration, tt(30));
         assert!(clip.effects.is_empty());
+    }
+
+    #[test]
+    fn vector_motion_guards_source_order_and_enabled_edges_before_mutation() {
+        let mut title = Clip::new_basic_title("Test", "Sans", tt(0), tt(30)).unwrap();
+        let pixel = title.add_effect_node(EffectNode::new(EffectType::Sharpen));
+        let index = title.effect_insertion_index(&EffectType::VectorMotion).unwrap();
+        assert_eq!(index, 0);
+        let geometry =
+            title.insert_effect_node_at(index, EffectNode::new(EffectType::VectorMotion));
+        let after = EffectRelativePlacement::After(pixel);
+        assert!(title.reorder_effect_relative(geometry, after).is_err());
+        assert_eq!(title.effects[0].id, geometry);
+        assert!(title.set_effect_image_inputs(geometry, Some(vec![])).is_err());
+        title.set_effect_enabled(geometry, false).unwrap();
+        assert!(title.reorder_effect_relative(geometry, after).unwrap());
+        assert!(title.set_effect_enabled(geometry, true).is_err());
+        assert!(!title.effects[1].is_enabled);
+        title.set_effect_enabled(pixel, false).unwrap();
+        title.set_effect_enabled(geometry, true).unwrap();
+        assert!(title.set_effect_enabled(pixel, true).is_err());
+        assert_eq!(title.title_geometry_prefix_len().unwrap(), 2);
+
+        let mut media = Clip::new(AssetId::new(), tt(0), tt(30)).unwrap();
+        assert!(media.effect_insertion_index(&EffectType::VectorMotion).is_err());
+        media.add_effect_node(EffectNode::new(EffectType::VectorMotion));
+        assert!(media.title_geometry_prefix_len().is_err());
     }
 
     #[test]
@@ -2090,6 +2414,93 @@ mod tests {
     }
 
     #[test]
+    fn copied_clip_rebinds_only_unambiguous_local_effect_mask_references() {
+        let mut original = Clip::new(AssetId::new(), tt(0), tt(10)).unwrap();
+        let mut mask = MaskComponent::new("Geometry".to_owned(), MaskEvaluation::default());
+        mask.participation = MaskParticipation::EffectOnly;
+        let selected = mask.id;
+        original.masks.push(mask.clone());
+        mask.id = MaskId::new();
+        let duplicate = mask.id;
+        original.masks.extend([mask.clone(), mask]);
+        let missing = MaskId::new();
+        let mut effect = EffectNode::new(EffectType::External("test.clip_mask_reference".into()));
+        let authored = [
+            ("geometry", Some(selected)),
+            ("missing", Some(missing)),
+            ("duplicate", Some(duplicate)),
+            ("unbound", None),
+        ];
+        for (name, id) in authored {
+            let parameter = effect.effect_type.parameter_id(name).unwrap();
+            effect.properties.define(
+                PropertyDescriptor::new(name, name, PropertyValue::MaskReference(None))
+                    .with_parameter_id(parameter.clone()),
+            );
+            effect
+                .set_static_value_by_parameter(&parameter, PropertyValue::MaskReference(id))
+                .unwrap();
+        }
+        original.add_effect_node(effect);
+
+        let mut copied = original.clone();
+        copied.fork_visual_placement_identities();
+        assert_ne!(copied.masks[0].id, selected);
+        assert_eq!(copied.masks[0].participation, MaskParticipation::EffectOnly);
+        assert_ne!(copied.masks[1].id, copied.masks[2].id);
+        for (name, original_id) in authored {
+            let parameter = original.effects[0].effect_type.parameter_id(name).unwrap();
+            let copied_id = if name == "geometry" {
+                Some(copied.masks[0].id)
+            } else {
+                original_id
+            };
+            assert_eq!(
+                original.effects[0].evaluate_mask_reference_parameter(&parameter),
+                Some(original_id)
+            );
+            assert_eq!(
+                copied.effects[0].evaluate_mask_reference_parameter(&parameter),
+                Some(copied_id)
+            );
+        }
+    }
+
+    #[test]
+    fn mask_path_stroke_round_trips_and_follows_the_copied_clip_mask() {
+        let mut original = Clip::new(AssetId::new(), tt(0), tt(10)).unwrap();
+        let mut mask = MaskComponent::new("Stroke path".to_owned(), MaskEvaluation::default());
+        mask.participation = MaskParticipation::EffectOnly;
+        let selected = mask.id;
+        original.masks.push(mask);
+        let mut stroke: EffectNode =
+            mondrian_effects::EffectNodeExt::with_defaults(EffectType::MaskPathStroke);
+        let path = EffectType::MaskPathStroke.parameter_id("path").unwrap();
+        stroke
+            .set_static_value_by_parameter(&path, PropertyValue::MaskReference(Some(selected)))
+            .unwrap();
+        original.add_effect_node(stroke);
+
+        let encoded = serde_json::to_vec(&original).unwrap();
+        let mut restored: Clip = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored.effects[0].effect_type, EffectType::MaskPathStroke);
+        assert_eq!(restored.masks[0].id, selected);
+        assert_eq!(
+            restored.effects[0].evaluate_mask_reference_parameter(&path),
+            Some(Some(selected)),
+        );
+
+        restored.fork_visual_placement_identities();
+        assert_ne!(restored.id, original.id);
+        assert_ne!(restored.effects[0].id, original.effects[0].id);
+        assert_ne!(restored.masks[0].id, selected);
+        assert_eq!(
+            restored.effects[0].evaluate_mask_reference_parameter(&path),
+            Some(Some(restored.masks[0].id)),
+        );
+    }
+
+    #[test]
     fn adjustment_layer_instances_from_same_asset_do_not_share_state() {
         let shared_asset_id = AssetId::new();
         let mut first =
@@ -2103,7 +2514,7 @@ mod tests {
             EffectType::BasicCorrection,
         ));
         let exposure_id = EffectType::BasicCorrection
-            .parameter_id("exposure")
+            .parameter_id("master_exposure")
             .expect("exposure parameter ID");
         let exposure_path = first
             .effect_parameter_address(first_effect_id, &exposure_id)
@@ -2124,6 +2535,36 @@ mod tests {
     }
 
     // ── Anchor matrix tests ───────────────────────────────────────
+
+    #[test]
+    fn placement_animation_preserves_disabled_keys_and_ignores_anchor_and_opacity() {
+        for (path, occupies) in [
+            (Transform2D::POSITION_PATH, true),
+            (Transform2D::SCALE_PATH, true),
+            (Transform2D::ROTATION_PATH, true),
+            (Transform2D::ANCHOR_POINT_PATH, false),
+            (Transform2D::OPACITY_PATH, false),
+        ] {
+            let mut transform = Transform2D::identity();
+            transform.set_position(Vec2::new(20., 50.));
+            assert!(!transform.has_placement_animation());
+            let value = transform.properties.property(path).unwrap().static_value().clone();
+            transform
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: path.into(),
+                    keyframe: Keyframe::linear(tt(3), value),
+                })
+                .unwrap();
+            assert_eq!(transform.has_placement_animation(), occupies, "{path}");
+            transform
+                .apply_property_mutation(PropertyMutation::DisableAnimation {
+                    path: path.into(),
+                    time: tt(3),
+                })
+                .unwrap();
+            assert_eq!(transform.has_placement_animation(), occupies, "{path}");
+        }
+    }
 
     #[test]
     fn anchor_zero_is_backward_compatible() {

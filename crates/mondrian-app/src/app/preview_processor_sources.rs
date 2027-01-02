@@ -20,10 +20,17 @@ use mondrian_renderer::{
     TimelineTemporalDemandBatch, TimelineTemporalSource,
 };
 
-use super::preview_access_mode::{MediaPreviewKey, PreviewMediaWorkPolicy};
+use super::preview_access_mode::{
+    MediaPreviewKey, MediaPreviewRequestIntent, PreviewMediaWorkPolicy,
+};
+use super::preview_auxiliary::{reserve_auxiliary_working_set, PreviewAuxiliaryWorkReservation};
+use super::preview_frame_store::PreviewFrameStoreAdapter;
 use super::preview_media_frame::MediaPreviewFrame;
 use super::preview_processor_feedback::PreviewProcessorFeedbackScope;
-use super::preview_timeline_execution::{PreviewTimelineMediaFrame, PreviewTimelineTitleFrame};
+use super::preview_timeline_execution::auxiliary_projection::PreviewAuxiliaryProjectionContext;
+use super::preview_timeline_execution::{
+    PreviewTimelineMediaFrame, PreviewTimelineMediaRequest, PreviewTimelineTitleFrame,
+};
 use super::preview_title_task::PreviewTitleRasterRequest;
 use super::preview_unavailability::{PreviewOutputStage, PreviewUnavailability};
 use super::preview_viewer_plan::{ResolvedPreviewElement, ResolvedPreviewTransitionInput};
@@ -33,6 +40,30 @@ pub(crate) use child::PreviewProcessorSourceDefinitions;
 
 const SOURCE_WAIT_POLL: Duration = Duration::from_millis(1);
 const MAX_SOURCE_REQUEST_FRAMES: usize = 256;
+
+// Only a recipe is being frozen here; the source time will be rebound by
+// the invocation. All other evidence belongs to the original placement.
+fn processor_media_source(
+    program: &mondrian_renderer::PreparedVisualProgram,
+    clip_id: mondrian_core::ClipId,
+    content: &mondrian_core::timeline_data::ClipContent,
+) -> Option<TimelineTemporalSource> {
+    let mondrian_core::timeline_data::ClipContent::Media { asset_id, interpretation } = content
+    else {
+        return None;
+    };
+    Some(TimelineTemporalSource::Media {
+        analysis: program.clip_analysis_evidence(clip_id),
+        asset_id: *asset_id,
+        source_sample: mondrian_core::SourceSampleTarget::covering(
+            mondrian_core::TimelineTime::ZERO,
+        ),
+        color_space_override: interpretation.color_space_override,
+        alpha_interpretation: interpretation.alpha,
+        picture_overrides: interpretation.picture_overrides(),
+        auto_tone_map: program.schedule().auto_tone_map_media(),
+    })
+}
 
 #[derive(Debug, Clone)]
 struct MediaBinding {
@@ -221,9 +252,7 @@ impl PreviewProcessorSourceWork {
                 node.program(),
                 &node.evaluation().plan().elements,
             )? {
-                let mondrian_core::timeline_data::ClipContent::Media { asset_id, interpretation } =
-                    content
-                else {
+                let Some(source) = processor_media_source(node.program(), clip_id, content) else {
                     continue;
                 };
                 // A later exact Clip graph selects its own scale restriction.
@@ -236,21 +265,13 @@ impl PreviewProcessorSourceWork {
                     if !captured.insert((node.id(), clip_id, scale)) {
                         continue;
                     }
-                    let request = super::preview_timeline_execution::preview_temporal_media_request(
-                        *asset_id,
-                        // This is a rebindable physical recipe, not evidence
-                        // of a decoded frame or a mapped endpoint clock.
-                        mondrian_core::SourceSampleTarget::covering(
-                            mondrian_core::TimelineTime::ZERO,
-                        ),
-                        interpretation.color_space_override,
-                        interpretation.alpha,
-                        interpretation.picture_overrides(),
-                        node.program().schedule().auto_tone_map_media(),
+                    let request = PreviewTimelineMediaRequest::from_temporal(
+                        &source,
                         node.execution_resolution(),
                         node.color_context(),
                         scale,
-                    );
+                    )
+                    .expect("captured media recipe");
                     Arc::make_mut(&mut self.bindings).push(MediaBinding {
                         origin: MediaBindingOrigin::Declared { node: node.id(), clip_id, scale },
                         key: freeze(request),
@@ -274,10 +295,7 @@ impl PreviewProcessorSourceWork {
                 .collect();
             for domain in &definitions.domains {
                 for (clip_id, content) in child::runtime_source_clips(domain.program.schedule()) {
-                    let mondrian_core::timeline_data::ClipContent::Media {
-                        asset_id,
-                        interpretation,
-                    } = content
+                    let Some(source) = processor_media_source(&domain.program, clip_id, content)
                     else {
                         continue;
                     };
@@ -285,20 +303,13 @@ impl PreviewProcessorSourceWork {
                         mondrian_effects::EffectImageScaleRequirement::Any,
                         mondrian_effects::EffectImageScaleRequirement::Unit,
                     ] {
-                        let request =
-                            super::preview_timeline_execution::preview_temporal_media_request(
-                                *asset_id,
-                                mondrian_core::SourceSampleTarget::covering(
-                                    mondrian_core::TimelineTime::ZERO,
-                                ),
-                                interpretation.color_space_override,
-                                interpretation.alpha,
-                                interpretation.picture_overrides(),
-                                domain.program.schedule().auto_tone_map_media(),
-                                domain.resolution,
-                                &domain.color,
-                                scale,
-                            );
+                        let request = PreviewTimelineMediaRequest::from_temporal(
+                            &source,
+                            domain.resolution,
+                            &domain.color,
+                            scale,
+                        )
+                        .expect("captured media recipe");
                         if !captured.insert((
                             domain.program.sequence_id(),
                             clip_id,
@@ -515,15 +526,7 @@ impl PreviewProcessorSourceWork {
         if root.instance_path() == context.instance_path() {
             return self.source_key_in_node(Some(root), plan, source, scale);
         }
-        let TimelineTemporalSource::Media {
-            asset_id,
-            source_sample,
-            color_space_override,
-            picture_overrides,
-            alpha_interpretation,
-            auto_tone_map,
-        } = source
-        else {
+        let TimelineTemporalSource::Media { asset_id, source_sample, .. } = source else {
             return Err("child input has no captured media recipe".into());
         };
         let original = plan.current_source().map_err(|error| error.to_string())?;
@@ -539,17 +542,15 @@ impl PreviewProcessorSourceWork {
         if configuration != original {
             return Err("child source changed its original interpretation".into());
         }
-        let request = super::preview_timeline_execution::preview_temporal_media_request(
-            *asset_id,
-            mondrian_core::SourceSampleTarget::covering(mondrian_core::TimelineTime::ZERO),
-            *color_space_override,
-            *alpha_interpretation,
-            *picture_overrides,
-            *auto_tone_map,
+        let mut request = PreviewTimelineMediaRequest::from_temporal(
+            source,
             context.execution_resolution(),
             context.color_context(),
             scale,
-        );
+        )
+        .expect("matched media recipe");
+        request.source_sample =
+            mondrian_core::SourceSampleTarget::covering(mondrian_core::TimelineTime::ZERO);
         let mut selected = None;
         for binding in self.bindings.iter() {
             let MediaBindingOrigin::Captured { program, clip_id, request: captured } =
@@ -770,6 +771,7 @@ impl PreviewProcessorSourceWork {
                 }
             };
             for element in elements {
+                let element = element.without_auxiliary();
                 if let ResolvedPreviewElement::CrossDissolve { left, right, .. } = element {
                     transition(left);
                     transition(right);
@@ -777,6 +779,7 @@ impl PreviewProcessorSourceWork {
             }
         }
         for element in elements {
+            let element = element.without_auxiliary();
             if let ResolvedPreviewElement::Media { frame, prepared_effect_route, .. } = element {
                 media(frame, prepared_effect_route.as_deref());
             }
@@ -902,6 +905,11 @@ impl PreviewProcessorSourceWork {
 type SourceReply<T> = Result<T, PreviewUnavailability>;
 
 enum PreviewProcessorSourceDemand {
+    AuxiliaryWorkingSet {
+        bytes: usize,
+        projection: Option<Arc<PreviewAuxiliaryProjectionContext>>,
+        reply: mpsc::SyncSender<SourceReply<Option<PreviewAuxiliaryWorkReservation>>>,
+    },
     Media {
         keys: Vec<MediaPreviewKey>,
         ready: Vec<Option<MediaPreviewFrame>>,
@@ -934,6 +942,7 @@ impl std::fmt::Debug for PreviewProcessorSourceRequest {
             .field(
                 "sources",
                 &match &self.demand {
+                    PreviewProcessorSourceDemand::AuxiliaryWorkingSet { .. } => 0,
                     PreviewProcessorSourceDemand::Media { keys, .. } => keys.len(),
                     PreviewProcessorSourceDemand::Title { .. }
                     | PreviewProcessorSourceDemand::TitleMetadata { .. } => 1,
@@ -985,10 +994,28 @@ impl PreviewProcessorSourceRequest {
         true
     }
 
-    /// Poll through Runtime's ordinary admission path. Acquired frames are kept
-    /// across pending/admission retries, and no completion authority is created.
+    /// Media and title fixtures have no working-set authority.
+    #[cfg(test)]
     pub(crate) fn poll(
         &mut self,
+        fetch: impl FnMut(&MediaPreviewKey, PreviewMediaWorkPolicy) -> PreviewTimelineMediaFrame,
+        title: impl FnMut(&PreviewTitleRasterRequest) -> PreviewTimelineTitleFrame,
+        metadata: impl FnMut(
+            &PreviewTitleRasterRequest,
+        ) -> super::preview_title_task::PreviewTitleMetadataOutcome,
+    ) -> bool {
+        assert!(!matches!(
+            self.demand,
+            PreviewProcessorSourceDemand::AuxiliaryWorkingSet { .. }
+        ));
+        self.poll_with_store(&Default::default(), fetch, title, metadata)
+    }
+
+    /// Poll through Runtime's ordinary admission path. Acquired frames are kept
+    /// across pending/admission retries, and no completion authority is created.
+    pub(crate) fn poll_with_store(
+        &mut self,
+        store: &std::cell::RefCell<PreviewFrameStoreAdapter>,
         mut fetch: impl FnMut(&MediaPreviewKey, PreviewMediaWorkPolicy) -> PreviewTimelineMediaFrame,
         mut title: impl FnMut(&PreviewTitleRasterRequest) -> PreviewTimelineTitleFrame,
         mut metadata: impl FnMut(
@@ -1001,6 +1028,19 @@ impl PreviewProcessorSourceRequest {
         }
         self.retry_admission = false;
         let (keys, ready, reply) = match &mut self.demand {
+            PreviewProcessorSourceDemand::AuxiliaryWorkingSet { bytes, projection, reply } => {
+                let mut store = store.borrow_mut();
+                let result = (|| {
+                    if let Some(projection) = projection {
+                        projection.admit(&mut store)?;
+                    }
+                    reserve_auxiliary_working_set(&mut store, *bytes)
+                })();
+                if is_active() {
+                    let _ = reply.try_send(result);
+                }
+                return true;
+            }
             PreviewProcessorSourceDemand::Media { keys, ready, reply } => (keys, ready, reply),
             PreviewProcessorSourceDemand::Title { request, reply } => {
                 let result = title(request);
@@ -1054,10 +1094,11 @@ impl PreviewProcessorSourceRequest {
                 PreviewTimelineMediaFrame::Ready(frame) => {
                     if frame.presentation_quality()
                         != mondrian_playback::FramePresentationQuality::Ready
+                        || frame.source_key() != Some(key)
                     {
                         let _ = reply.try_send(Err(PreviewUnavailability::blocked(
                             PreviewOutputStage::MediaDecode,
-                            "plugin source dependency requires an exact Ready media sample",
+                            "frozen source dependency requires an exact Ready media sample",
                         )));
                         return true;
                     }
@@ -1098,14 +1139,19 @@ impl Drop for SourceWaitOwner {
     }
 }
 
+/// The bounded channel returns this same allocation on backpressure. The
+/// producer keeps its deadline, cancellation owner, reply port and frame
+/// leases intact for the next attempt.
+pub(crate) type PreviewSourcePublisher<'a> = dyn FnMut(
+        Box<PreviewProcessorSourceRequest>,
+    ) -> Result<(), mpsc::TrySendError<Box<PreviewProcessorSourceRequest>>>
+    + 'a;
+
 pub(crate) struct PreviewProcessorSourceClient<'a> {
     scope: PreviewProcessorFeedbackScope,
     work: &'a PreviewProcessorSourceWork,
     resolved: &'a [super::preview_viewer_plan::ResolvedPreviewElement],
-    publish: &'a mut dyn FnMut(
-        PreviewProcessorSourceRequest,
-    )
-        -> Result<(), mpsc::TrySendError<PreviewProcessorSourceRequest>>,
+    publish: &'a mut PreviewSourcePublisher<'a>,
 }
 
 impl<'a> PreviewProcessorSourceClient<'a> {
@@ -1131,10 +1177,7 @@ impl<'a> PreviewProcessorSourceClient<'a> {
     pub(crate) fn new(
         scope: PreviewProcessorFeedbackScope,
         work: &'a PreviewProcessorSourceWork,
-        publish: &'a mut dyn FnMut(
-            PreviewProcessorSourceRequest,
-        )
-            -> Result<(), mpsc::TrySendError<PreviewProcessorSourceRequest>>,
+        publish: &'a mut PreviewSourcePublisher<'a>,
     ) -> Self {
         Self { scope, work, publish, resolved: &[] }
     }
@@ -1345,9 +1388,34 @@ impl PreviewTimelineProcessorSources<'_, '_> {
 }
 
 impl PreviewProcessorSourceClient<'_> {
+    /// Reference roots release current attribution as soon as each wave is
+    /// consumed. Use the same bounded, deadline-aware transport as live inputs.
+    pub(super) fn fetch_reference_frames(
+        &mut self,
+        keys: &[MediaPreviewKey],
+        deadline: Option<Instant>,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
+        let mut policy = self.work.policy;
+        if let MediaPreviewRequestIntent::Current(demand) = policy.intent {
+            policy.intent = MediaPreviewRequestIntent::CurrentReference(demand);
+        }
+        self.fetch_media(keys.to_vec(), policy, deadline, control)
+    }
+
     pub(super) fn fetch(
         &mut self,
         keys: Vec<MediaPreviewKey>,
+        deadline: Option<Instant>,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
+        self.fetch_media(keys, self.work.policy, deadline, control)
+    }
+
+    fn fetch_media(
+        &mut self,
+        keys: Vec<MediaPreviewKey>,
+        policy: PreviewMediaWorkPolicy,
         deadline: Option<Instant>,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
@@ -1357,8 +1425,29 @@ impl PreviewProcessorSourceClient<'_> {
         if keys.is_empty() || keys.len() > MAX_SOURCE_REQUEST_FRAMES {
             return Err(unavailable("invalid source dependency batch size".into()));
         }
-        self.fetch_source(deadline, control, |reply| {
+        self.fetch_source(policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::Media { ready: vec![None; keys.len()], keys, reply }
+        })
+    }
+
+    /// Only Runtime owns the Store. Charge the actual decoded domains of this
+    /// sample before any child or root can materialize working pixels.
+    pub(super) fn reserve_auxiliary(
+        &mut self,
+        bytes: usize,
+        projection: Option<&Arc<PreviewAuxiliaryProjectionContext>>,
+        deadline: Option<Instant>,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<Option<PreviewAuxiliaryWorkReservation>, EffectTemporalExecutionError> {
+        if bytes == 0 && projection.is_none() {
+            return Ok(None);
+        }
+        self.fetch_source(self.work.policy, deadline, control, |reply| {
+            PreviewProcessorSourceDemand::AuxiliaryWorkingSet {
+                bytes,
+                projection: projection.cloned(),
+                reply,
+            }
         })
     }
 
@@ -1368,7 +1457,7 @@ impl PreviewProcessorSourceClient<'_> {
         deadline: Option<Instant>,
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<BasicTitleRasterFrame, EffectTemporalExecutionError> {
-        self.fetch_source(deadline, control, |reply| {
+        self.fetch_source(self.work.policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::Title { request, reply }
         })
     }
@@ -1380,7 +1469,7 @@ impl PreviewProcessorSourceClient<'_> {
         control: &mut EffectProcessorControl<'_>,
     ) -> Result<mondrian_renderer::BasicTitleRasterMetadata, EffectTemporalExecutionError> {
         let identity = request.identity();
-        let metadata = self.fetch_source(deadline, control, |reply| {
+        let metadata = self.fetch_source(self.work.policy, deadline, control, |reply| {
             PreviewProcessorSourceDemand::TitleMetadata { request, reply }
         })?;
         if !metadata.matches_request(identity) {
@@ -1443,6 +1532,7 @@ impl PreviewProcessorSourceClient<'_> {
     /// backpressure and shortened deadline; replies keep their physical types.
     fn fetch_source<T>(
         &mut self,
+        mut policy: PreviewMediaWorkPolicy,
         deadline: Option<Instant>,
         control: &mut EffectProcessorControl<'_>,
         demand: impl FnOnce(mpsc::SyncSender<SourceReply<T>>) -> PreviewProcessorSourceDemand,
@@ -1450,7 +1540,6 @@ impl PreviewProcessorSourceClient<'_> {
         let unavailable = |reason: String| -> EffectTemporalExecutionError {
             mondrian_effects::EffectExecutionError::InputUnavailable { reason }.into()
         };
-        let mut policy = self.work.policy;
         policy.deadline =
             [policy.deadline, deadline, control.deadline()].into_iter().flatten().min();
         let poll_wait = || {
@@ -1469,24 +1558,32 @@ impl PreviewProcessorSourceClient<'_> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let active = Arc::new(AtomicBool::new(true));
         let _owner = SourceWaitOwner(active.clone());
-        let mut request = PreviewProcessorSourceRequest {
+        let request = PreviewProcessorSourceRequest {
             scope: self.scope,
             policy,
             demand: demand(reply),
             active,
             retry_admission: false,
         };
-        loop {
-            check()?;
-            match (self.publish)(request) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(back)) => {
-                    request = back;
-                    std::thread::park_timeout(poll_wait());
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    check()?;
-                    return Err(unavailable("source request transport disconnected".into()));
+        check()?;
+        if self.resolved.is_empty()
+            || !request.try_reply_from_resolved(
+                super::preview_viewer_plan::resolved_preview_media_frames(self.resolved),
+            )
+        {
+            let mut request = Box::new(request);
+            loop {
+                match (self.publish)(request) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(back)) => {
+                        request = back;
+                        std::thread::park_timeout(poll_wait());
+                        check()?;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        check()?;
+                        return Err(unavailable("source request transport disconnected".into()));
+                    }
                 }
             }
         }

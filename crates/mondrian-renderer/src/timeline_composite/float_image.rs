@@ -328,7 +328,7 @@ pub(super) fn blend_layer(
     transform: [f32; 6],
     seed: i64,
     cpu: &TimelineCpuVisualExecutionLease,
-    execution: &mut FloatGraphExecution<'_, '_>,
+    execution: &mut FloatGraphExecution<'_, '_, '_>,
     live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<(EffectFloatFrame, CpuVisualKernelEvidence), EffectFloatExecutionError> {
@@ -397,7 +397,7 @@ fn blend_image(
     transform: [f32; 6],
     seed: i64,
     cpu: &TimelineCpuVisualExecutionLease,
-    execution: &mut FloatGraphExecution<'_, '_>,
+    execution: &mut FloatGraphExecution<'_, '_, '_>,
     live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<(EffectFloatFrame, CpuVisualKernelEvidence), EffectFloatExecutionError> {

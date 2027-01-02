@@ -1237,7 +1237,7 @@ fn request_discovery_bytes(
     // uses the same existing OS owner as audio workers, without claiming that
     // permanent OS refusal or a successful-kill wait is kernel-time bounded.
     let mut process = super::supervisor::ProcessOwner::with_staging(
-        command.spawn().map_err(|error| {
+        mondrian_core::native_child_launch::ordinary(|| command.spawn()).map_err(|error| {
             unavailable(format!("CLAP discovery worker failed to start: {error}"))
         })?,
         temp,

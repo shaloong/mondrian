@@ -403,6 +403,7 @@ pub(super) fn numeric_curve_edit_payload(
                 AnimationChannelValue::Number(value) => PropertyValue::Double(value),
                 AnimationChannelValue::Choice(_)
                 | AnimationChannelValue::Bytes(_)
+                | AnimationChannelValue::MaskCorrespondencePoints(_)
                 | AnimationChannelValue::ParametricCurves(_) => return None,
             };
             let value = match contract.offset_scalar(scalar, delta, steps)? {

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::app::AppMessage;
-use mondrian_core::default_basic_title_font_family;
+use mondrian_core::{default_basic_title_font_family, BasicTitleContentKind};
 
 const DEFAULT_BASIC_TITLE_DURATION_SECS: f64 = 5.0;
 
@@ -14,6 +14,33 @@ impl AppState {
     /// existing Track is occupied, the new Track and Clip are committed
     /// together so one Undo removes both.
     pub fn create_basic_title_at_playhead(&mut self) -> mondrian_core::Result<ClipId> {
+        self.create_title_at_playhead(BasicTitleContentKind::Text)
+    }
+
+    /// Place a generated Timecode Title using the same undoable placement rules.
+    pub fn create_timecode_title_at_playhead(&mut self) -> mondrian_core::Result<ClipId> {
+        self.create_title_at_playhead(BasicTitleContentKind::Timecode)
+    }
+
+    /// Place a generated Numbers Title using the same undoable placement rules.
+    pub fn create_numbers_title_at_playhead(&mut self) -> mondrian_core::Result<ClipId> {
+        self.create_title_at_playhead(BasicTitleContentKind::Numbers)
+    }
+
+    /// Place a Clip Info overlay using the normal undoable title placement rules.
+    pub fn create_clip_info_title_at_playhead(&mut self) -> mondrian_core::Result<ClipId> {
+        self.create_title_at_playhead(BasicTitleContentKind::ClipInfo)
+    }
+
+    /// Place a five-line metadata overlay as one undoable edit.
+    pub fn create_metadata_burn_in_at_playhead(&mut self) -> mondrian_core::Result<ClipId> {
+        self.create_title_at_playhead(BasicTitleContentKind::MetadataBurnIn)
+    }
+
+    fn create_title_at_playhead(
+        &mut self,
+        kind: BasicTitleContentKind,
+    ) -> mondrian_core::Result<ClipId> {
         let sequence = self.active_sequence().ok_or_else(|| {
             mondrian_core::MondrianError::WorkflowStepFailed {
                 step_id: "create_basic_title".to_owned(),
@@ -43,8 +70,19 @@ impl AppState {
             .max(1);
         let font_family = default_basic_title_font_family().to_owned();
 
+        let (description, status) = match kind {
+            BasicTitleContentKind::Text => ("创建基础标题", "status-title-created"),
+            BasicTitleContentKind::Timecode => ("创建时间码标题", "status-timecode-title-created"),
+            BasicTitleContentKind::Numbers => ("创建编号标题", "status-numbers-title-created"),
+            BasicTitleContentKind::ClipInfo => {
+                ("创建片段信息标题", "status-clip-info-title-created")
+            }
+            BasicTitleContentKind::MetadataBurnIn => {
+                ("创建元数据刻录", "status-metadata-burn-in-created")
+            }
+        };
         let (_sequence_id, clip_id) =
-            self.commit_active_sequence_edit("创建基础标题", move |sequence| {
+            self.commit_active_sequence_edit(description, move |sequence| {
                 let time_base = sequence.time_base();
                 let position =
                     TimelineTime::from_frame_position(FramePosition::new(start_frame, time_base))?;
@@ -78,7 +116,26 @@ impl AppState {
                     })
                     .unwrap_or_else(|| sequence.add_video_track());
 
-                let clip = Clip::new_basic_title("标题", font_family, position, duration)?;
+                let clip = match kind {
+                    BasicTitleContentKind::Text => {
+                        Clip::new_basic_title("标题", font_family, position, duration)?
+                    }
+                    BasicTitleContentKind::Timecode => Clip::new_timecode_title(
+                        mondrian_core::TitleTimecode::default(),
+                        font_family,
+                        position,
+                        duration,
+                    )?,
+                    BasicTitleContentKind::Numbers => {
+                        Clip::new_numbers_title(font_family, position, duration)?
+                    }
+                    BasicTitleContentKind::ClipInfo => {
+                        Clip::new_clip_info_title(font_family, position, duration)?
+                    }
+                    BasicTitleContentKind::MetadataBurnIn => {
+                        Clip::new_metadata_burn_in_title(font_family, position, duration)?
+                    }
+                };
                 let clip_id = clip.id;
                 sequence
                     .video_track_mut(track_id)
@@ -89,7 +146,7 @@ impl AppState {
                 Ok((sequence.id, clip_id))
             })?;
         self.select_clip_by_id(clip_id);
-        self.set_status_hint(AppMessage::new("status-title-created"), false);
+        self.set_status_hint(AppMessage::new(status), false);
         Ok(clip_id)
     }
 }
@@ -109,6 +166,66 @@ fn title_range_is_free(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timecode_title_menu_action_creates_an_undoable_clock_clip() {
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(Sequence::new("Timecode")));
+        state
+            .dispatch_action(crate::app::ui_actions::timeline_create_timecode_title_action())
+            .unwrap();
+
+        let clip = state
+            .active_sequence()
+            .unwrap()
+            .video_tracks
+            .iter()
+            .find_map(|track| track.clips.first())
+            .unwrap();
+        assert_eq!(
+            clip.content.basic_title().unwrap().timecode().unwrap(),
+            Some(mondrian_core::TitleTimecode::default())
+        );
+        assert!(state.undo_timeline().unwrap());
+        assert!(state
+            .active_sequence()
+            .unwrap()
+            .video_tracks
+            .iter()
+            .all(|track| track.clips.is_empty()));
+    }
+
+    #[test]
+    fn metadata_burn_in_action_creates_visible_defaults_and_undoes_as_one_edit() {
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(Sequence::new("Metadata")));
+        state
+            .dispatch_action(crate::app::ui_actions::timeline_create_metadata_burn_in_action())
+            .unwrap();
+        let clip = state
+            .active_sequence()
+            .unwrap()
+            .video_tracks
+            .iter()
+            .find_map(|track| track.clips.first())
+            .unwrap();
+        let title = clip.content.basic_title().unwrap();
+        assert_eq!(title.content_kind(), BasicTitleContentKind::MetadataBurnIn);
+        let lines = title.metadata_lines().unwrap().unwrap();
+        assert!(lines[0].enabled);
+        assert_eq!(
+            lines[0].field,
+            mondrian_core::TitleMetadataField::SequenceTimecode
+        );
+        assert!(lines[1..].iter().all(|line| !line.enabled));
+        assert!(state.undo_timeline().unwrap());
+        assert!(state
+            .active_sequence()
+            .unwrap()
+            .video_tracks
+            .iter()
+            .all(|track| track.clips.is_empty()));
+    }
 
     #[test]
     fn occupied_tracks_create_title_and_track_in_one_undo_step() {

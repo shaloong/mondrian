@@ -71,14 +71,17 @@ use crate::app_ui::interpret_asset_dialog::AppUiInterpretAssetDraft;
 #[cfg(test)]
 use crate::app_ui::localization::AppUiLocale;
 use crate::app_ui::localization::{export_progress_phase_message_id, Localizer};
+use crate::app_ui::mask_editor::{
+    MaskEditorAction, MaskEditorEdit, MaskEditorSession, MaskEditorTarget,
+};
 use crate::app_ui::menu_bar::MenuBar;
 use crate::app_ui::modal::ShellModal;
 use crate::app_ui::new_project_dialog::{default_project_file_name, AppUiNewProjectDraft};
 use crate::app_ui::notifications::NotificationOverlay;
 use crate::app_ui::panels::{
-    build_dock_tree_for_preset, build_dock_tree_from_layout, AppUiPanelModels,
-    AssetThumbnailSource, LayerCurveChannel, ScopesPanelModel, ViewerPanelModel,
-    ViewerPreviewSource,
+    build_dock_tree_for_preset, build_dock_tree_from_layout, configure_viewer_paint,
+    configure_viewer_power_window, AppUiPanelModels, AssetThumbnailSource, LayerCurveChannel,
+    ScopesPanelModel, ViewerPanelModel, ViewerPreviewSource,
 };
 use crate::app_ui::pending_close_dialog::PendingCloseDialogAction;
 use crate::app_ui::preferences_dialog::{AppUiPreferencesModel, PreferencesDialogTab};
@@ -967,9 +970,10 @@ pub fn try_resolve_app_shell_action(
         {
             let payload: AppShellRevealInFileManagerPayload = serde_json::from_value(payload)
                 .map_err(|err| app_shell_action_error(&name, err))?;
-            platform
-                .reveal_in_file_manager(&payload.path)
-                .map_err(|error| native_shell_error(&name, error))?;
+            mondrian_core::native_child_launch::ordinary(|| {
+                platform.reveal_in_file_manager(&payload.path)
+            })
+            .map_err(|error| native_shell_error(&name, error))?;
             Ok(None)
         }
         Action::Custom { namespace, name, payload }
@@ -1276,6 +1280,7 @@ pub struct AppUiAppRoot {
     floating: Vec<FloatingTools>,
     status_bar: StatusBar,
     notification_session_id: Option<AuthoringSessionId>,
+    mask_editor: MaskEditorSession,
     models: AppUiPanelModels,
     asset_folder_id: Option<String>,
     layer_curve_channel: LayerCurveChannel,
@@ -1317,6 +1322,7 @@ fn resource_asset_catalog_revision(
 
 fn resource_asset_choices(
     state: &AppState,
+    visual_only: bool,
 ) -> Result<Vec<crate::app_ui::resource_dialog::ResourceAssetChoice>> {
     let mut assets = state
         .asset_library()
@@ -1324,6 +1330,9 @@ fn resource_asset_choices(
         .transpose()?
         .unwrap_or_default()
         .into_iter()
+        .filter(|asset| {
+            !visual_only || crate::app_ui::resource_dialog::visual_source_asset_is_admitted(asset)
+        })
         .map(
             |asset| crate::app_ui::resource_dialog::ResourceAssetChoice {
                 id: asset.id,
@@ -1414,33 +1423,45 @@ impl AppUiAppRoot {
             let Some(property) = target.property(model) else {
                 return Ok(ResourceActionOutcome::Handled(None));
             };
-            let mondrian_core::PropertyValue::Resource(reference) = &property.value else {
-                return Ok(ResourceActionOutcome::Handled(None));
+            let draft = match &property.value {
+                mondrian_core::PropertyValue::Resource(reference) => ResourceDraft::new(
+                    target,
+                    reference.clone(),
+                    property.schema.clone(),
+                    state.authoring_session_id(),
+                    state.active_sequence_id(),
+                    state.current_project_path().map(Path::to_path_buf),
+                ),
+                mondrian_core::PropertyValue::VisualSource(reference) => {
+                    ResourceDraft::for_visual_source(
+                        target,
+                        *reference,
+                        property.schema.clone(),
+                        state.authoring_session_id(),
+                        state.active_sequence_id(),
+                        state.current_project_path().map(Path::to_path_buf),
+                    )
+                }
+                _ => return Ok(ResourceActionOutcome::Handled(None)),
             };
-            let draft = ResourceDraft::new(
-                target,
-                reference.clone(),
-                property.schema.clone(),
-                state.authoring_session_id(),
-                state.active_sequence_id(),
-                state.current_project_path().map(Path::to_path_buf),
-            );
             let (catalog_revision, assets) =
                 if draft.allows_kind(crate::app_ui::resource_dialog::ResourceKind::ProjectAsset) {
                     (
                         resource_asset_catalog_revision(state)?,
-                        resource_asset_choices(state)?,
+                        resource_asset_choices(state, draft.is_visual_source())?,
                     )
                 } else {
                     (None, Vec::new())
                 };
-            self.show_modal(ShellModal::Resource(Box::new(ResourceDialog::new(
+            let mut dialog = ResourceDialog::new(
                 draft,
                 property.label.clone(),
                 assets,
                 catalog_revision,
                 self.localizer.locale(),
-            ))));
+            );
+            dialog.refresh_visual_layers(state)?;
+            self.show_modal(ShellModal::Resource(Box::new(dialog)));
             self.layout(self.bounds);
             return Ok(ResourceActionOutcome::Handled(None));
         }
@@ -1513,6 +1534,25 @@ impl AppUiAppRoot {
                 if dialog.is_composing() || dialog.pending_inspection.is_some() {
                     return Ok(ResourceActionOutcome::Handled(None));
                 }
+                if dialog.draft.is_visual_layer_mode() {
+                    let author = match dialog.draft.confirmed_visual_layer() {
+                        Ok(Some(address)) => {
+                            dialog.refresh_visual_layers(state)?;
+                            if !dialog.admits_visual_layer(address) {
+                                dialog.set_error("visual-source-unavailable-layer");
+                                return Ok(ResourceActionOutcome::Handled(None));
+                            }
+                            dialog.draft.author_visual_layer_action(address)
+                        }
+                        Ok(None) => None,
+                        Err(key) => {
+                            dialog.set_error(key);
+                            return Ok(ResourceActionOutcome::Handled(None));
+                        }
+                    };
+                    self.modal = None;
+                    return Ok(ResourceActionOutcome::Handled(author));
+                }
                 let value = match dialog.draft.confirmed_value() {
                     Ok(Some(value)) => value,
                     Ok(None) => {
@@ -1557,6 +1597,14 @@ impl AppUiAppRoot {
                         .flatten();
                     if current.as_ref().is_none_or(|asset| asset.membership.is_retired()) {
                         dialog.set_error("resource-asset-missing");
+                        return Ok(ResourceActionOutcome::Handled(None));
+                    }
+                    if dialog.draft.is_visual_source()
+                        && current.as_ref().is_none_or(|asset| {
+                            !crate::app_ui::resource_dialog::visual_source_asset_is_admitted(asset)
+                        })
+                    {
+                        dialog.set_error("visual-source-asset-not-picture");
                         return Ok(ResourceActionOutcome::Handled(None));
                     }
                 }
@@ -1826,6 +1874,7 @@ impl AppUiAppRoot {
                 ),
             },
             notification_session_id: None,
+            mask_editor: MaskEditorSession::default(),
             models,
             asset_folder_id: None,
             layer_curve_channel: LayerCurveChannel::default(),
@@ -2531,6 +2580,7 @@ impl AppUiAppRoot {
         let Some(dialog) = self.modal.as_mut().and_then(ShellModal::as_resource_mut) else {
             return Ok(());
         };
+        dialog.refresh_visual_layers(state)?;
         if !dialog
             .draft
             .allows_kind(crate::app_ui::resource_dialog::ResourceKind::ProjectAsset)
@@ -2541,7 +2591,10 @@ impl AppUiAppRoot {
         if dialog.asset_catalog_revision != revision {
             // Capture the revision before reading rows. A concurrent later commit
             // then causes another refresh, rather than marking older rows current.
-            dialog.replace_asset_catalog(revision, resource_asset_choices(state)?);
+            dialog.replace_asset_catalog(
+                revision,
+                resource_asset_choices(state, dialog.draft.is_visual_source())?,
+            );
         }
         Ok(())
     }
@@ -2559,9 +2612,71 @@ impl AppUiAppRoot {
         }
     }
 
+    /// Intercept Viewer-only actions before any authoring or preview refresh.
+    /// The nested option separates an unrelated action from a consumed local action.
+    pub(super) fn try_handle_mask_editor_action(
+        &mut self,
+        action: &Action,
+        state: &AppState,
+    ) -> Option<Option<Action>> {
+        if let Some(edit) =
+            super::panels::reshape::resolve(action, state, self.models.viewer.reshape.as_ref())
+        {
+            return Some(edit);
+        }
+        let Some(MaskEditorAction { target, edit }) = MaskEditorAction::decode(action)? else {
+            return Some(None);
+        };
+        if MaskEditorTarget::selected(state) != Some(target) {
+            return Some(None);
+        }
+        match edit {
+            MaskEditorEdit::Presentation(setting) => {
+                if self.mask_editor.update(target, setting) {
+                    self.set_models(self.models.clone());
+                }
+                Some(None)
+            }
+            MaskEditorEdit::WriteShape { author_time, sequence_from_source, original, shape } => {
+                use crate::app::ui_actions::{
+                    visual_mask_write_shape_action, VisualMaskWriteShapePayload,
+                };
+                use crate::app_ui::panels::{mask_shape_from_viewer, viewer_power_window_model};
+                use mondrian_core::mask_data::MaskShapeInterpolation;
+                let replacement = state
+                    .active_sequence()
+                    .and_then(|sequence| viewer_power_window_model(state, sequence))
+                    .filter(|window| {
+                        window.target == target
+                            && window.overlay.editable
+                            && window.author_time == author_time
+                            && window.overlay.sequence_from_source == sequence_from_source
+                            && mask_shape_from_viewer(window.overlay.shape.clone()) == original
+                    })
+                    .map(|_| {
+                        visual_mask_write_shape_action(VisualMaskWriteShapePayload {
+                            clip_id: target.clip_id,
+                            mask_id: target.mask_id,
+                            interpolation: MaskShapeInterpolation::Hold,
+                            shape,
+                        })
+                    });
+                Some(replacement)
+            }
+        }
+    }
+
     /// Replace panel contents from a fresh model snapshot while preserving the
     /// root widget id and menu state.
     pub fn set_models(&mut self, mut models: AppUiPanelModels) {
+        self.mask_editor.sync(models.author_control_scope.map(|scope| scope.0));
+        if let Some((target, settings)) = &mut models.inspector.mask_editor {
+            *settings = self.mask_editor.settings(target.clip_id, target.mask_id);
+        }
+        if let Some(window) = &mut models.viewer.power_window {
+            window.presentation =
+                self.mask_editor.settings(window.target.clip_id, window.target.mask_id);
+        }
         if let Some(ShellModal::PanelDetails(dialog)) = &mut self.modal
             && !dialog.refresh(&self.models.export, &models.export, &self.localizer)
         {
@@ -2613,6 +2728,25 @@ impl AppUiAppRoot {
         let asset_grid_state = collect_asset_grid_state(&self.dock);
         let panel_list_state = collect_panel_list_state(&self.dock);
         let panel_scroll_state = collect_panel_scroll_state(&self.dock);
+        let mask_selection = if models.viewer.enabled
+            && models
+                .viewer
+                .power_window
+                .as_ref()
+                .is_some_and(|window| window.overlay.editable)
+            && self.models.author_control_scope == models.author_control_scope
+            && self
+                .models
+                .viewer
+                .power_window
+                .as_ref()
+                .zip(models.viewer.power_window.as_ref())
+                .is_some_and(|(previous, next)| previous.same_projection(next))
+        {
+            viewer_mask_selection(&self.dock).map(<[usize]>::to_vec)
+        } else {
+            None
+        };
         let keep_forms =
             same_author_scope && self.models.extensions.same_form_scope(&models.extensions);
         self.models = models;
@@ -2644,6 +2778,9 @@ impl AppUiAppRoot {
         restore_panel_list_state(&mut self.dock, &panel_list_state);
         restore_timeline_view_state(&mut self.dock, &timeline_state);
         restore_panel_scroll_state(&mut self.dock, &panel_scroll_state);
+        if let Some(selection) = mask_selection {
+            restore_viewer_mask_selection(&mut self.dock, selection);
+        }
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
             restore_dock_panel_state(&mut self.dock, &dock_panel_state);
@@ -2728,6 +2865,11 @@ impl AppUiAppRoot {
         if preview.is_none() && viewer.enabled && self.models.viewer.enabled {
             viewer.retain_presentation_from(&self.models.viewer, state, Some(&self.localizer));
         }
+        self.mask_editor.sync(state.authoring_session_id());
+        if let Some(window) = &mut viewer.power_window {
+            window.presentation =
+                self.mask_editor.settings(window.target.clip_id, window.target.mask_id);
+        }
         apply_viewer_zoom_mode_to_model(&mut viewer, self.viewer_zoom_mode);
         let preview_waiting = viewer.preview_waiting;
         self.models.scopes = ScopesPanelModel::from_viewer_with_settings(
@@ -2735,6 +2877,10 @@ impl AppUiAppRoot {
             self.models.scopes.settings,
             self.models.scopes.signal_color_space,
         );
+        let mask_projection_changed = self.models.viewer.power_window != viewer.power_window
+            || self.models.viewer.reshape != viewer.reshape
+            || self.models.viewer.qualifier_picker != viewer.qualifier_picker;
+        let paint_projection_changed = self.models.viewer.paint != viewer.paint;
         self.models.viewer = viewer;
         self.models.timeline.playhead_frame = frame;
         self.models.timeline.refresh_effect_markers(state, preview);
@@ -2771,6 +2917,7 @@ impl AppUiAppRoot {
         }
         let can_edit = self.models.inspector.is_editable;
         let selection = self.models.inspector.selected_clip;
+        let inspector_masks = self.models.inspector.masks.clone();
         let mut inspector_visibility_changed = false;
         let mut inspector_presentation_changed = false;
         self.models.inspector.refresh_parameter_presentation(state, preview, |change| {
@@ -2793,6 +2940,7 @@ impl AppUiAppRoot {
                             can_edit,
                             selection,
                             effect_id,
+                            &inspector_masks,
                         );
                     } else {
                         super::panels::update_inspector_choice_widget(
@@ -2834,7 +2982,12 @@ impl AppUiAppRoot {
                 inspector_visibility_changed,
             );
         }
-        update_viewer_widgets(&mut self.dock, &self.models.viewer);
+        update_viewer_widgets(
+            &mut self.dock,
+            &self.models.viewer,
+            mask_projection_changed,
+            paint_projection_changed,
+        );
         update_scopes_widgets(&mut self.dock, &self.models.scopes);
         update_timeline_playhead_widgets(
             &mut self.dock,
@@ -2851,7 +3004,7 @@ impl AppUiAppRoot {
         self.models
             .viewer
             .mark_presentation_pending_after_transport_intent(state, Some(&self.localizer));
-        update_viewer_widgets(&mut self.dock, &self.models.viewer);
+        update_viewer_widgets(&mut self.dock, &self.models.viewer, false, false);
     }
 
     /// Return the payload-free Viewer lifecycle meaning used by playback.
@@ -4007,6 +4160,7 @@ impl AppUiAppRoot {
                         sequence,
                         &self.project_color_environment,
                     )
+                    .at_camera_frame(self.models.timeline.playhead_frame)
                 });
                 if let Some(draft) = draft {
                     self.show_modal(ShellModal::sequence_settings_with_locale(
@@ -4322,7 +4476,12 @@ fn update_timeline_playhead_widgets(
     updated
 }
 
-pub(super) fn update_viewer_widgets(widget: &mut dyn Widget, model: &ViewerPanelModel) -> bool {
+pub(super) fn update_viewer_widgets(
+    widget: &mut dyn Widget,
+    model: &ViewerPanelModel,
+    mask_projection_changed: bool,
+    paint_projection_changed: bool,
+) -> bool {
     if let Some(source) = model.source.as_ref()
         && let Some(slider) = widget
             .as_any_mut()
@@ -4345,6 +4504,14 @@ pub(super) fn update_viewer_widgets(widget: &mut dyn Widget, model: &ViewerPanel
         return input.set_unfocused_value(source.frame);
     }
     if let Some(viewer) = widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>()) {
+        if mask_projection_changed {
+            configure_viewer_power_window(viewer, model.power_window.as_ref());
+            super::panels::reshape::configure(viewer, model.reshape.as_ref());
+            super::panels::configure_qualifier_picker(viewer, model.qualifier_picker);
+        }
+        if paint_projection_changed {
+            configure_viewer_paint(viewer, model.paint.as_ref());
+        }
         viewer.set_playback_frame_content_state(
             model.status.clone(),
             model.status_tone,
@@ -4354,16 +4521,43 @@ pub(super) fn update_viewer_widgets(widget: &mut dyn Widget, model: &ViewerPanel
             model.empty_message.clone(),
         );
         viewer.set_canvas_background(model.canvas_background);
+        viewer.set_status_detail(model.status_detail.clone());
         return true;
     }
 
     let mut updated = false;
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index) {
-            updated |= update_viewer_widgets(child, model);
+            updated |= update_viewer_widgets(
+                child,
+                model,
+                mask_projection_changed,
+                paint_projection_changed,
+            );
         }
     }
     updated
+}
+
+fn viewer_mask_selection(widget: &dyn Widget) -> Option<&[usize]> {
+    if let Some(viewer) = widget.as_any().and_then(|any| any.downcast_ref::<ViewerSurface>()) {
+        return viewer.selected_power_window_anchors();
+    }
+    (0..widget.child_count()).find_map(|index| widget.child(index).and_then(viewer_mask_selection))
+}
+
+fn restore_viewer_mask_selection(widget: &mut dyn Widget, selection: Vec<usize>) -> bool {
+    fn visit(widget: &mut dyn Widget, selection: &mut Option<Vec<usize>>) -> bool {
+        if let Some(viewer) =
+            widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>())
+        {
+            viewer.restore_power_window_anchors(selection.take().unwrap_or_default());
+            return true;
+        }
+        (0..widget.child_count())
+            .any(|index| widget.child_mut(index).is_some_and(|child| visit(child, selection)))
+    }
+    visit(widget, &mut Some(selection))
 }
 
 fn update_scopes_widgets(widget: &mut dyn Widget, model: &ScopesPanelModel) -> bool {
@@ -5042,7 +5236,9 @@ mod tests {
     };
     use crate::app::CrashRecoveryCandidate;
     use crate::app_ui::panels::ViewerPreviewState;
-    use crate::app_ui::test_utils::{event_ctx, DummyFocus, DummyShortcut, DummyTooltip};
+    use crate::app_ui::test_utils::{
+        event_ctx, mask_editor_test_state, DummyFocus, DummyShortcut, DummyTooltip,
+    };
     use crate::app_ui::window_controls::WindowControl;
     use glam::Vec2;
     use mondrian_core::timeline_data::{AssetMediaInterpretation, MediaColorInterpretation};
@@ -5715,6 +5911,85 @@ mod tests {
 
         root.handle_shell_action(Action::TogglePanel(PanelKind::Scopes), &platform, None);
         assert!(!root.is_panel_active(PanelKind::Scopes));
+    }
+
+    #[test]
+    fn app_root_focus_panel_switches_to_workspace_when_panel_is_absent() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+
+        let action =
+            root.handle_shell_action(Action::FocusPanel(PanelKind::Scopes), &platform, None);
+
+        assert_eq!(action, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Color);
+        assert_eq!(
+            active_index_for_dock_panel(&root, PanelKind::Scopes),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn app_root_focus_panel_returns_to_editing_for_timeline_when_absent() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        root.handle_shell_action(
+            Action::SwitchWorkspace(WorkspacePreset::Compositing),
+            &platform,
+            None,
+        );
+
+        let action =
+            root.handle_shell_action(Action::FocusPanel(PanelKind::Timeline), &platform, None);
+
+        assert_eq!(action, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Editing);
+        assert_eq!(
+            active_index_for_dock_panel(&root, PanelKind::Timeline),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn app_root_switch_workspace_rebuilds_dock_without_editor_action() {
+        let platform = FakePlatform::default();
+        let mut root = AppUiAppRoot::demo();
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+
+        let action = root.handle_shell_action(
+            Action::SwitchWorkspace(WorkspacePreset::Compositing),
+            &platform,
+            None,
+        );
+
+        assert_eq!(action, None);
+        assert_eq!(root.workspace_preset(), WorkspacePreset::Compositing);
+        assert_eq!(
+            menu_checked_for_action(
+                &root,
+                &Action::SwitchWorkspace(WorkspacePreset::Compositing)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            menu_checked_for_action(&root, &Action::SwitchWorkspace(WorkspacePreset::Editing)),
+            Some(false)
+        );
+        assert_eq!(
+            menu_checked_for_action(&root, &Action::TogglePanel(PanelKind::NodeGraph)),
+            Some(true)
+        );
+        assert_eq!(
+            menu_checked_for_action(&root, &Action::TogglePanel(PanelKind::Timeline)),
+            Some(false)
+        );
+        assert!((root.dock().ratio() - 0.42).abs() < f32::EPSILON);
+        assert_eq!(
+            active_index_for_dock_panel(&root, PanelKind::NodeGraph),
+            Some(0)
+        );
     }
 
     #[test]
@@ -6685,6 +6960,133 @@ mod tests {
         );
         assert_eq!(payload.settings.preview.resolution_scale, 0.25);
         assert!(!payload.settings.preview.cache_enabled);
+    }
+
+    #[test]
+    fn mask_editor_presentation_is_local_and_resets_with_authoring_session() {
+        use crate::app_ui::mask_editor::{
+            AnchorSelection, MaskEditorSetting, MaskEditorSettings, OverlayColor,
+        };
+
+        let (state, target) = mask_editor_test_state();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        let generation = state.project_author_generation();
+        let before = serde_json::to_value(state.active_sequence().unwrap()).unwrap();
+        for setting in [
+            MaskEditorSetting::Selection(AnchorSelection::Lasso),
+            MaskEditorSetting::Color(OverlayColor::Seafoam),
+            MaskEditorSetting::FillOpacity(40),
+            MaskEditorSetting::FillOpacity(101),
+            MaskEditorSetting::Outline(false),
+        ] {
+            let action = MaskEditorAction::action(target, MaskEditorEdit::Presentation(setting));
+            assert_eq!(
+                root.try_handle_mask_editor_action(&action, &state),
+                Some(None)
+            );
+        }
+        let expected = MaskEditorSettings {
+            selection: AnchorSelection::Lasso,
+            color: OverlayColor::Seafoam,
+            fill_opacity: 40,
+            outline: false,
+        };
+        assert_eq!(root.models.inspector.mask_editor, Some((target, expected)));
+        assert_eq!(
+            root.models.viewer.power_window.as_ref().unwrap().presentation,
+            expected
+        );
+        assert_eq!(state.project_author_generation(), generation);
+        assert_eq!(
+            serde_json::to_value(state.active_sequence().unwrap()).unwrap(),
+            before
+        );
+
+        let (other, other_target) = mask_editor_test_state();
+        assert_ne!(target.session, other_target.session);
+        root.set_models(AppUiPanelModels::from_app_state(&other));
+        let stale = MaskEditorAction::action(
+            target,
+            MaskEditorEdit::Presentation(MaskEditorSetting::Outline(false)),
+        );
+        assert_eq!(
+            root.try_handle_mask_editor_action(&stale, &other),
+            Some(None)
+        );
+        assert_eq!(
+            root.mask_editor.settings(target.clip_id, target.mask_id),
+            MaskEditorSettings::default()
+        );
+        assert_eq!(
+            root.models.inspector.mask_editor,
+            Some((other_target, MaskEditorSettings::default()))
+        );
+    }
+
+    #[test]
+    fn mask_editor_only_forwards_a_live_unlocked_shape_write() {
+        use crate::app::ui_actions::{visual_mask_set_locked_action, VisualMaskSetLockedPayload};
+        use crate::app_ui::panels::{mask_shape_from_viewer, viewer_power_window_model};
+        use mondrian_core::{mask_data::MaskShape, TimelineTime};
+
+        let (mut state, target) = mask_editor_test_state();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        let current = |state: &AppState| {
+            viewer_power_window_model(state, state.active_sequence().unwrap()).unwrap()
+        };
+        let window = current(&state);
+        let original = mask_shape_from_viewer(window.overlay.shape);
+        let shape = MaskShape::Ellipse { center: Vec2::splat(0.5), radii: Vec2::splat(0.3) };
+        let write = |author_time, original| {
+            MaskEditorAction::action(
+                target,
+                MaskEditorEdit::WriteShape {
+                    author_time,
+                    sequence_from_source: window.overlay.sequence_from_source,
+                    original,
+                    shape: shape.clone(),
+                },
+            )
+        };
+        let live = write(window.author_time, original.clone());
+        let track = &mut state.active_sequence_mut_uncommitted().unwrap().video_tracks[0];
+        track.clips[0].transform.set_position(Vec2::new(40., 30.));
+        assert_eq!(
+            root.try_handle_mask_editor_action(&live, &state),
+            Some(None)
+        );
+        let track = &mut state.active_sequence_mut_uncommitted().unwrap().video_tracks[0];
+        track.clips[0].transform.set_position(Vec2::ZERO);
+        let wrong_time = write(TimelineTime::new(1, 25).unwrap(), original.clone());
+        let wrong_shape = write(window.author_time, shape.clone());
+        for stale in [&wrong_time, &wrong_shape] {
+            assert_eq!(
+                root.try_handle_mask_editor_action(stale, &state),
+                Some(None)
+            );
+        }
+        let lock = |locked| {
+            visual_mask_set_locked_action(VisualMaskSetLockedPayload {
+                clip_id: target.clip_id,
+                mask_id: target.mask_id,
+                locked,
+            })
+        };
+        state.dispatch_action(lock(true)).unwrap();
+        assert_eq!(
+            root.try_handle_mask_editor_action(&live, &state),
+            Some(None)
+        );
+        state.dispatch_action(lock(false)).unwrap();
+        let generation = state.project_author_generation();
+        let forwarded = root.try_handle_mask_editor_action(&live, &state).flatten().unwrap();
+        state.dispatch_action(forwarded).unwrap();
+        assert_eq!(state.project_author_generation(), generation + 1);
+        assert_eq!(mask_shape_from_viewer(current(&state).overlay.shape), shape);
+        assert_eq!(
+            root.try_handle_mask_editor_action(&live, &state),
+            Some(None)
+        );
     }
 
     #[test]
@@ -8414,6 +8816,196 @@ mod tests {
         state.test_set_sequence(Some(sequence));
         state.select_clip_by_id(id).expect("selection");
         (state, id, target)
+    }
+
+    #[test]
+    fn visual_source_picker_preserves_missing_addresses_and_commits_one_undoable_write() {
+        use crate::app_ui::resource_dialog::{
+            InspectorPropertyTarget, ResourceActionOutcome, ResourceEditorAction, ResourceKind,
+            ResourceUpdate, VisualLayerAddress,
+        };
+        use mondrian_core::{
+            PropertyDescriptor, PropertyValue, TimelineTime, VisualSourceBoundary,
+            VisualSourceReference, VisualSourceRetime,
+        };
+        use mondrian_effects::*;
+        let _guard = crate::app_ui::test_utils::theme_test_guard();
+        let kind = EffectType::External(format!(
+            "test.visual-source.picker.{}",
+            uuid::Uuid::new_v4()
+        ));
+        let reference = VisualSourceReference::Asset {
+            asset_id: AssetId::new(),
+            retime: VisualSourceRetime {
+                time_offset: TimelineTime::new(-1001, 24000).unwrap(),
+                mode: VisualSourceBoundary::Transparent,
+            },
+        };
+        register_effect_definition(
+            EffectExtensionDefinitionBuilder::new(
+                kind.key(),
+                "Visual source picker fixture",
+                EffectColorDomainContract::SCENE_LINEAR,
+            )
+            .with_execution_contract(EffectExecutionContract::IDENTITY)
+            .with_branching_graph(|_, _, _| {})
+            .property(
+                PropertyDescriptor::new(
+                    "source",
+                    "Picture source",
+                    PropertyValue::VisualSource(reference),
+                )
+                .with_parameter_id(kind.parameter_id("source").unwrap()),
+            )
+            .build(),
+        )
+        .unwrap();
+        let effect = instantiate_effect_node(kind).unwrap();
+        let clip_id = mondrian_core::ClipId::new();
+        let target = InspectorPropertyTarget::Effect {
+            clip_id,
+            effect_id: effect.id,
+            parameter: effect.properties.property("source").unwrap().address(),
+        };
+        let mut clip = mondrian_timeline::Clip::new_basic_title(
+            "Title",
+            "Arial",
+            TimelineTime::ZERO,
+            TimelineTime::ONE,
+        )
+        .unwrap();
+        clip.id = clip_id;
+        clip.add_effect_node(effect);
+        let mut sequence = mondrian_timeline::Sequence::new("Visual source authoring");
+        sequence.video_tracks[1].add_clip(clip).unwrap();
+        let mut add_source = |track: usize, label: &str| {
+            let clip = mondrian_timeline::Clip::new_basic_title(
+                label,
+                "Arial",
+                TimelineTime::ZERO,
+                TimelineTime::ONE,
+            )
+            .unwrap();
+            let id = clip.id;
+            sequence.video_tracks[track].add_clip(clip).unwrap();
+            id
+        };
+        let earlier = add_source(0, "Earlier picture");
+        let later = add_source(2, "Later picture");
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        state.select_clip_by_id(clip_id).unwrap();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        let platform = FakePlatform::default();
+        let open = ResourceEditorAction::Open { target: target.clone() }.action();
+        root.try_handle_resource_action(&open, &state, &platform).unwrap();
+        let id = root.modal.as_ref().and_then(ShellModal::as_resource).unwrap().draft.id;
+        let outcome = root
+            .try_handle_resource_action(
+                &ResourceEditorAction::Confirm { id }.action(),
+                &state,
+                &platform,
+            )
+            .unwrap();
+        assert!(matches!(outcome, ResourceActionOutcome::Handled(None)));
+        assert!(root.modal.is_none());
+        assert!(
+            !state.can_undo_action(),
+            "keeping a missing reference creates no edit"
+        );
+        root.try_handle_resource_action(&open, &state, &platform).unwrap();
+        let id = root.modal.as_ref().and_then(ShellModal::as_resource).unwrap().draft.id;
+        root.try_handle_resource_action(
+            &ResourceEditorAction::Update {
+                id,
+                update: ResourceUpdate::Kind(ResourceKind::Unbound),
+            }
+            .action(),
+            &state,
+            &platform,
+        )
+        .unwrap();
+        let outcome = root
+            .try_handle_resource_action(
+                &ResourceEditorAction::Confirm { id }.action(),
+                &state,
+                &platform,
+            )
+            .unwrap();
+        let ResourceActionOutcome::Handled(Some(action)) = outcome else {
+            panic!("one authored VisualSource write");
+        };
+        state.dispatch_action(action).unwrap();
+        let localizer = Localizer::new(root.localizer.locale()).unwrap();
+        let read_value = |state: &AppState| {
+            let model =
+                crate::app_ui::panels::InspectorPanelModel::from_app_state(state, &localizer);
+            target.property(&model).unwrap().value.clone()
+        };
+        assert_eq!(
+            read_value(&state),
+            PropertyValue::VisualSource(VisualSourceReference::Unbound)
+        );
+        assert!(state.can_undo_action());
+        state.dispatch_action(Action::Undo).unwrap();
+        assert_eq!(read_value(&state), PropertyValue::VisualSource(reference));
+        assert!(
+            !state.can_undo_action(),
+            "one confirmation is exactly one history entry"
+        );
+        state.dispatch_action(Action::Redo).unwrap();
+        assert_eq!(
+            read_value(&state),
+            PropertyValue::VisualSource(VisualSourceReference::Unbound)
+        );
+        state.dispatch_action(Action::Undo).unwrap();
+        root.try_handle_resource_action(&open, &state, &platform).unwrap();
+        let id = root.modal.as_ref().and_then(ShellModal::as_resource).unwrap().draft.id;
+        let change = |update| ResourceEditorAction::Update { id, update }.action();
+        let confirm = ResourceEditorAction::Confirm { id }.action();
+        root.try_handle_resource_action(
+            &change(ResourceUpdate::Kind(ResourceKind::VisualLayer)),
+            &state,
+            &platform,
+        )
+        .unwrap();
+        let dialog = root.modal.as_ref().and_then(ShellModal::as_resource).unwrap();
+        assert!(dialog.admits_visual_layer(VisualLayerAddress::Clip(earlier)));
+        assert!(!dialog.admits_visual_layer(VisualLayerAddress::Clip(later)));
+        root.try_handle_resource_action(
+            &change(ResourceUpdate::VisualLayer(VisualLayerAddress::Clip(later))),
+            &state,
+            &platform,
+        )
+        .unwrap();
+        assert!(matches!(
+            root.try_handle_resource_action(&confirm, &state, &platform).unwrap(),
+            ResourceActionOutcome::Handled(None)
+        ));
+        assert!(root.modal.is_some());
+        root.try_handle_resource_action(
+            &change(ResourceUpdate::VisualLayer(VisualLayerAddress::Clip(
+                earlier,
+            ))),
+            &state,
+            &platform,
+        )
+        .unwrap();
+        let ResourceActionOutcome::Handled(Some(action)) =
+            root.try_handle_resource_action(&confirm, &state, &platform).unwrap()
+        else {
+            panic!("legal layer should yield an authored write");
+        };
+        state.dispatch_action(action).unwrap();
+        assert_eq!(
+            read_value(&state),
+            PropertyValue::VisualSource(VisualSourceReference::Clip {
+                clip_id: earlier,
+                retime: reference.retime().unwrap()
+            })
+        );
+        state.dispatch_action(Action::Undo).unwrap();
+        assert_eq!(read_value(&state), PropertyValue::VisualSource(reference));
     }
 
     #[test]

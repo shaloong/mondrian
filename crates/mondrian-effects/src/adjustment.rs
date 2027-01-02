@@ -1,16 +1,14 @@
-use crate::{
-    coverage::{has_positive_coverage, straight_rgba_from_premultiplied},
-    EffectExecutionError, EffectRenderOp,
-};
+use crate::{coverage::has_positive_coverage, EffectExecutionError, EffectRenderOp};
 use mondrian_core::{
     types::{BlendMode, WorkingColorSpace},
     EffectPassBlendPolicy,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::convert::Infallible;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-const GAUSSIAN_BOX_PASS_COUNT: usize = 3;
+pub(crate) const GAUSSIAN_BOX_PASS_COUNT: usize = 3;
 
 pub use crate::execution::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_pass, CustomEffectRenderProcessor,
@@ -161,8 +159,20 @@ pub(crate) fn apply_render_op(
                 },
             );
         }
+        EffectRenderOp::ExposureGrade { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "exposure_grade",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::WhiteBalance { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
+        }
+        EffectRenderOp::WhiteBalanceWorkbook { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "white_balance_workbook",
+                parameter: "requires_float32",
+            });
         }
         EffectRenderOp::Primaries { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
@@ -173,11 +183,50 @@ pub(crate) fn apply_render_op(
         EffectRenderOp::AscCdl { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
         }
-        EffectRenderOp::GamutCompression { grade } => {
-            apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
+        EffectRenderOp::GamutLimiter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "gamut_limiter",
+                parameter: "requires_float32",
+            });
         }
         EffectRenderOp::HighlightRecovery { grade } => {
             apply_point_grade_rgba8(working, |rgb| grade.apply(rgb));
+        }
+        EffectRenderOp::ShadowHighlight { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "shadow_highlight",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ShadowHighlightTemporal { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "shadow_highlight_temporal",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ColorCompressor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_compressor",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::GamutMapping { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "gamut_mapping",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ThreeWayColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "three_way_color",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::IntegratedColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "integrated_color",
+                parameter: "requires_float32",
+            });
         }
         EffectRenderOp::ColorCurves { curves } => {
             apply_point_grade_rgba8(working, |rgb| curves.apply(rgb));
@@ -188,15 +237,938 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::QualifierKeyer { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "qualifier_keyer",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::HueSaturationLightness { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "hue_saturation_lightness",
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::HueSaturation { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "hue_saturation",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::BlackAndWhite { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "black_and_white",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::FindEdges { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "find_edges",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Scatter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "scatter",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::RadialBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "radial_blur",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::ColorOffset { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_offset",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Extract { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "extract",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::BrightnessContrast { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "brightness_contrast",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Levels { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "levels",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::LinearColorKey { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "linear_color_key",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Split { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "split",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Bulge { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "bulge",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Flip { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "flip",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Ripple { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "ripple",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::WaveWarp { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "wave_warp",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Transform { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "transform",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::StabilizationWarp { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "stabilization_warp",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CornerPin { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "corner_pin",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::TurbulentDisplace { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "turbulent_displace",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Deband { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "deband",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Glow { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "glow",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::FractalNoise { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "fractal_noise",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ScreenKeyer { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "screen_keyer",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::MatteRefine { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "matte_refine",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Ramp { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "ramp",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Arithmetic { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "arithmetic",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::LeaveColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "leave_color",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChangeToColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "change_to_color",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::BroadcastSafe { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "broadcast_safe",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::HdrToneMapping { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "hdr_tone_mapping",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Choker { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "choker",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::TestSignals { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "test_signals",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::FourColorGradient { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "four_color_gradient",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Checkerboard { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "checkerboard",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CellPattern { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "cell_pattern",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Fractal { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "fractal",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::RemoveColorMatting { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "remove_color_matting",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::PhotoFilter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "photo_filter",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Equalize { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "equalize",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::AutoCorrect { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "auto_correct",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::AutoCorrectTemporal { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "auto_correct_temporal",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::PaintBucket { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "paint_bucket",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::PixelBurst { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "pixel_burst",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SphereGrid { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "sphere_grid",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Plasma { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "plasma",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ContourLights { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "contour_lights",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::JpegDamage { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "jpeg_damage",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::PaletteMap { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "palette_map",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChannelCombiner { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "channel_combiner",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Grid { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "grid",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CircleEllipse { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "circle_ellipse",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CircleEllipseV2 { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "circle_ellipse_v2",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Fill { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "fill",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ColorBalance { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_balance",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Minimax { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "minimax",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SpillSuppressor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "spill_suppressor",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChannelBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "channel_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Median { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "median",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::DustScratches { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "dust_scratches",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::KeyCleaner { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "key_cleaner",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::InnerOuterKey { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "inner_outer_key",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SetMatte { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "set_matte",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::DisplacementMap { .. } => {
+            return Err(EffectExecutionError::AuxiliaryRequiresFloat32);
+        }
+        EffectRenderOp::GrowBounds { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "grow_bounds",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Smear { .. }
+        | EffectRenderOp::Reshape { .. }
+        | EffectRenderOp::MaskPathStroke { .. }
+        | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::PointTrails { .. }
+        | EffectRenderOp::MotionWarp { .. }
+        | EffectRenderOp::VrConverter { .. }
+        | EffectRenderOp::DetailPreservingUpscale { .. }
+        | EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardField { .. }
+        | EffectRenderOp::Shatter { .. }
+        | EffectRenderOp::Foam { .. }
+        | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::WaveWorld { .. }
+        | EffectRenderOp::Fog3D { .. }
+        | EffectRenderOp::VectorBlur { .. }
+        | EffectRenderOp::LightRays { .. }
+        | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::FieldDepth { .. }
+        | EffectRenderOp::EnvironmentMap { .. }
+        | EffectRenderOp::SurfaceMap { .. }
+        | EffectRenderOp::LightingEffects { .. }
+        | EffectRenderOp::AdvancedLightning { .. }
+        | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::Liquify { .. }
+        | EffectRenderOp::DeadPixelFixer { .. }
+        | EffectRenderOp::FilmDamage { .. }
+        | EffectRenderOp::Glass { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: crate::execution::effect_render_op_name(op),
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::BilateralBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "bilateral_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SmartBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "smart_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SpatialGrain { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "spatial_grain",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChromaticAberrationRemoval { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "chromatic_aberration_removal",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Deinterlace { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "deinterlace",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Watercolor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "watercolor",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Scanlines { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "scanlines",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::LightLeak { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "light_leak",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ColorDifferenceKey { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_difference_key",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CineonConverter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "cineon_converter",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChromaticAdaptation { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "chromatic_adaptation",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::StarBurst { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "star_burst",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ColorSpaceTransform { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_space_transform",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::OcioColorSpaceTransform { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "ocio_color_space_transform",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ColorProfileConverter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_profile_converter",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::AcesTransform { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "aces_transform",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::LightSweep { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "light_sweep",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SolidComposite { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "solid_composite",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Shape { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "shape",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Beam { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "beam",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Strobe { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "strobe",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Highlight { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "highlight",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Abstraction { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "abstraction",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Cartoon { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "cartoon",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::RadialShadow { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "radial_shadow",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ZoomBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "zoom_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::PageTurn { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "page_turn",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::DifferenceMatte { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "difference_matte",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Blend { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "blend",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::MultiIdMatte { .. }
+        | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
+        | EffectRenderOp::ChannelExtract { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: crate::execution::effect_render_op_name(op),
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CleanPlate { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "clean_plate",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SetChannels { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "set_channels",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::AnaglyphStereo { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "anaglyph_stereo",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Calculations { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "calculations",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CompoundArithmetic { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "compound_arithmetic",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CompoundBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "compound_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Texturize { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "texturize",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::PictureInPicture { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "picture_in_picture",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::FilmLook { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "film_look",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Basic3D { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "basic_3d",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::CameraView { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "camera_view",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::BlankingFill { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "blanking_fill",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::SelectiveColor { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "selective_color",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Stroke { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "stroke",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::LensDistortion { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "lens_distortion",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::LensFlare { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "lens_flare",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::PolarCoordinates { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "polar_coordinates",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Mirror { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "mirror",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Convolution { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "convolution",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Offset { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "offset",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Noise { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "noise",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Spherize { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "spherize",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Magnify { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "magnify",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Dent { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "dent",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Warp { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "warp",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::GridWarp { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "grid_warp",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::BezierWarp { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "bezier_warp",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::VrRotateSphere { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vr_rotate_sphere",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::VrSphereToPlane { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vr_sphere_to_plane",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::VrProject2D { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vr_project_2d",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::WireRemoval { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "wire_removal",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::SimpleWireRemoval { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "simple_wire_removal",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::RoughenEdges { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "roughen_edges",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::EyedropperFill { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "eyedropper_fill",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Twirl { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "twirl",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::BrushStrokes { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "brush_strokes",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Bevel { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "bevel",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Kaleidoscope { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "kaleidoscope",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::MotionTile { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "motion_tile",
+                parameter: "requires_float32",
+            })
+        }
+        EffectRenderOp::Posterize { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "posterize",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Mosaic { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "mosaic",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Threshold { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "threshold",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Tint { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "tint",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Vibrance { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vibrance",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Tritone { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "tritone",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ColorEmboss { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_emboss",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Emboss { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "emboss",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::DropShadow { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "drop_shadow",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChannelMixer { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "channel_mixer",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::DirectionalBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "directional_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ShiftChannels { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "shift_channels",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::ChromaKey { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "chroma_key",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::ChromaKeyWorkbook { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "chroma_key_workbook",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::LumaKeyMatte { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "luma_key_matte",
                 parameter: "requires_float32",
             });
         }
@@ -211,10 +1183,34 @@ pub(crate) fn apply_render_op(
                 *working = gaussian_blur_rgba8(working, width as usize, height as usize, radius);
             }
         }
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            if grade.radius() > 1.0e-4 {
+                *working = gaussian_blur_rgba8_controlled(
+                    working,
+                    width as usize,
+                    height as usize,
+                    *grade,
+                );
+            }
+        }
         EffectRenderOp::Sharpen { amount } => {
-            if *amount > 1.0e-4 {
-                let blurred = box_blur_rgb(working, width as usize, height as usize, 1);
-                apply_unsharp_mask(working, &blurred, amount.clamp(0.0, 2.0));
+            let grade = crate::SharpenGrade::new(*amount).ok_or(
+                EffectExecutionError::InvalidRenderParameter { op: "sharpen", parameter: "amount" },
+            )?;
+            if grade.gain() > 0. {
+                let mut pixels = working
+                    .chunks_exact(4)
+                    .map(|p| [p[0], p[1], p[2], p[3]].map(|c| f32::from(c) / 255.))
+                    .collect::<Vec<_>>();
+                if !crate::sharpen_frame_f32(&mut pixels, width as usize, height as usize, grade) {
+                    return Err(EffectExecutionError::InvalidRenderParameter {
+                        op: "sharpen",
+                        parameter: "frame",
+                    });
+                }
+                for (dest, p) in working.chunks_exact_mut(4).zip(pixels) {
+                    dest.copy_from_slice(&p.map(unit_to_u8));
+                }
             }
         }
         EffectRenderOp::Vignette { intensity, feather } => {
@@ -241,6 +1237,12 @@ pub(crate) fn apply_render_op(
                 );
             }
         }
+        EffectRenderOp::PrismBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "prism_blur",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Grain { amount } => {
             if *amount > 1.0e-4 {
                 apply_grain(
@@ -252,6 +1254,30 @@ pub(crate) fn apply_render_op(
                 );
             }
         }
+        EffectRenderOp::FilmGrain { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "film_grain",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::Invert { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "invert",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::BoxBlur { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "box_blur",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::UnsharpMask { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "unsharp_mask",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Crop { left, top, right, bottom } => {
             let Some(bounds) = normalized_crop_bounds(width, height, *left, *top, *right, *bottom)
             else {
@@ -262,11 +1288,29 @@ pub(crate) fn apply_render_op(
             };
             apply_crop_rgba8(working, width, bounds);
         }
-        EffectRenderOp::TemporalFrameBlend { .. } => {
+        EffectRenderOp::CropControlled { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "crop_controlled",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::VignetteControlled { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vignette_controlled",
+                parameter: "requires_float32",
+            });
+        }
+        EffectRenderOp::TemporalFrameBlend { .. }
+        | EffectRenderOp::TemporalFrameResample { .. }
+        | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
+        | EffectRenderOp::MotionDeblur { .. }
+        | EffectRenderOp::MotionInterpolate { .. }
+        | EffectRenderOp::Deflicker { .. } => {
             return Err(EffectExecutionError::TemporalFrameProviderRequired);
         }
-        EffectRenderOp::Lut3D { lut, intensity } => {
-            lut.apply_rgba8_in_place(working, *intensity);
+        EffectRenderOp::Lut3D { lut, intensity, options } => {
+            lut.apply_rgba8_in_place_with_options(working, *intensity, *options);
         }
         EffectRenderOp::Custom { key, params, processor, .. } => {
             if let Some(processor) = processor {
@@ -680,40 +1724,538 @@ pub(crate) fn apply_render_op_f32(
     op: &EffectRenderOp,
     frame_seed: i64,
 ) -> bool {
-    match apply_render_op_f32_controlled(working, width, height, op, frame_seed, &mut || {
-        Ok::<(), Infallible>(())
-    }) {
+    match apply_render_op_f32_controlled(
+        working,
+        width,
+        height,
+        mondrian_core::ImageSampling::UNIT_SQUARE,
+        op,
+        frame_seed,
+        &mut || Ok::<(), Infallible>(()),
+    ) {
         Ok(supported) => supported,
-        Err(never) => match never {},
+        Err(error) => panic!("Float32 kernel failed: {error:?}"),
+    }
+}
+
+/// Scratch bytes owned by a CPU kernel in addition to its full raster slots.
+pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
+    match op {
+        EffectRenderOp::AutoCorrect { grade } => grade.face_metering().map_or(0, |profile| {
+            crate::face_detection::FacePlan::new(
+                profile,
+                crate::EffectFrameExtent::new(width, height),
+            )
+            .scratch_bytes()
+        }),
+        EffectRenderOp::AmbientOcclusion { grade } => grade.scratch_bytes() as usize,
+        EffectRenderOp::MultiIdMatte { grade, .. } => grade.scratch_bytes(width, height),
+        EffectRenderOp::DataMatte { grade } => {
+            usize::try_from(grade.scratch_bytes(width)).unwrap_or(usize::MAX)
+        }
+        EffectRenderOp::FieldDepth { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        EffectRenderOp::Emboss { grade } => grade.plan().scratch_bytes(width, height),
+        EffectRenderOp::ColorEmboss { grade } => grade.plan().scratch_bytes(width, height),
+        EffectRenderOp::EyedropperFill { grade } => grade.scratch_bytes(width, height),
+        EffectRenderOp::LumaKeyMatte { prepared } => {
+            prepared.scratch_bytes((width as usize).saturating_mul(height as usize))
+        }
+        // KEY-14 charges its complete scalar-plane budget as one RGBA-f32
+        // scratch frame in `render_op_f32_scratch_frame_upper_bound`; no
+        // explicit tile bytes are added on top.
+        EffectRenderOp::QualifierKeyer { .. } => 0,
+        // COL-09 Stage A is a scalar per-pixel pass with zero heap scratch. The
+        // reserved two-plane Stage B budget is charged as one scratch frame in
+        // `render_op_f32_scratch_frame_upper_bound`; no tile bytes are added.
+        EffectRenderOp::ThreeWayColor { .. } => 0,
+        EffectRenderOp::Split { grade } if !grade.is_identity() => {
+            usize::try_from(grade.projection_bytes(width, height)).unwrap_or(usize::MAX)
+        }
+        EffectRenderOp::Magnify { grade } if !grade.is_identity() => {
+            usize::try_from(crate::MagnifyGrade::gpu_upload_bytes(width, height))
+                .unwrap_or(usize::MAX)
+        }
+        EffectRenderOp::ColorOffset { grade } => grade.scratch_bytes(width, height),
+        EffectRenderOp::WaveWarp { grade } => grade.column_bytes(width),
+        EffectRenderOp::LensDistortion { grade } => grade.projection_bytes(width, height),
+        EffectRenderOp::RadialBlur { grade } => grade.projection_bytes(width, height),
+        EffectRenderOp::Ripple { grade } => grade.snapshot_bytes(width, height),
+        EffectRenderOp::DirectionalBlur { length, direction_degrees } => {
+            crate::DirectionalBlurPlan::new(*length, *direction_degrees)
+                .map_or(0, |plan| plan.scratch_bytes(width, height))
+        }
+        EffectRenderOp::GaussianBlur { radius } | EffectRenderOp::UnsharpMask { radius, .. } => {
+            valid_gaussian_radius(*radius).map_or(0, |r| {
+                crate::box_blur::BoxKernel::gaussian(r).suffix_bytes(
+                    crate::BoxBlurDirection::HorizontalAndVertical,
+                    width,
+                    height,
+                )
+            })
+        }
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            grade.kernel().suffix_bytes(grade.direction(), width, height)
+        }
+        EffectRenderOp::BoxBlur { radius, direction, .. } => {
+            direction.suffix_bytes(*radius, width, height)
+        }
+        EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
+        EffectRenderOp::LightRays { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        EffectRenderOp::CameraLensBlur { grade }
+        | crate::EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade { kernel: grade, .. } } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        EffectRenderOp::AdvancedLightning { grade } if grade.has_emission() => {
+            crate::advanced_lightning::LIGHTNING_CPU_GEOMETRY_BYTES
+        }
+        EffectRenderOp::PointTrails { grade } => grade
+            .scratch_bytes(crate::EffectFrameExtent::new(width, height))
+            .unwrap_or(usize::MAX),
+        EffectRenderOp::Paint { grade } => grade.scratch_bytes(width, height),
+        EffectRenderOp::Liquify { grade } => grade.scratch_bytes(width, height),
+        EffectRenderOp::DeadPixelFixer { grade } => grade.scratch_bytes(width, height),
+        EffectRenderOp::VectorBlur { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        EffectRenderOp::Glass { .. } => {
+            crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        EffectRenderOp::ParticleSystem { particles, blend, .. } => {
+            crate::particle_system::projected_record_capacity(particles)
+                .saturating_mul(std::mem::size_of::<crate::particle_system::RasterParticle>())
+                .saturating_add(if blend.uses_tiled_cpu() && !particles.is_empty() {
+                    2 * crate::particle_system::PARTICLE_BRUSH_INDEX_BYTES as usize
+                } else {
+                    0
+                })
+        }
+        EffectRenderOp::MaskPathStroke { geometry } => {
+            use crate::mask_path_stroke::{
+                MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES, MASK_PATH_STROKE_MAX_RETAINED_BYTES,
+            };
+            MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES
+                + MASK_PATH_STROKE_MAX_RETAINED_BYTES
+                + geometry.extra_prepare_bytes()
+        }
+        EffectRenderOp::Smear { grade } | EffectRenderOp::Reshape { grade } => {
+            grade.preparation_scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
+        _ => 0,
     }
 }
 
 /// Peak same-sized scratch images owned by the current CPU Float32 kernel in
 /// addition to its caller-owned mutable output.
-///
-/// Keep this beside the dispatcher so every executor admits the concrete
-/// implementation rather than maintaining a parallel memory model.
-pub(crate) const fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
+    if let EffectRenderOp::SphereGrid { grade } = op {
+        return 1 + usize::from(grade.needs_mean());
+    }
+    if let EffectRenderOp::ThreeWayColor { grade } = op {
+        return usize::from(!grade.is_identity() && grade.required_input_halo_pixels() > 0);
+    }
+    if let EffectRenderOp::Split { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::Offset { grade } = op {
+        return usize::from(grade.may_require_filtering());
+    }
+    if let EffectRenderOp::GaussianBlur { radius } = op {
+        return usize::from(
+            valid_gaussian_radius(*radius)
+                .is_some_and(|r| !crate::box_blur::BoxKernel::gaussian(r).is_identity()),
+        );
+    }
+    if let EffectRenderOp::GaussianBlurControlled { grade } = op {
+        return usize::from(!grade.kernel().is_identity());
+    }
+    if let EffectRenderOp::Convolution { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::FindEdges { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::Magnify { grade } = op {
+        // A resizing stage owns a separate output. Its consumed input
+        // becomes the associated source without a second full-frame copy.
+        return usize::from(!grade.is_identity() && grade.raster_change().is_identity());
+    }
+    if let EffectRenderOp::Sharpen { amount } = op {
+        return usize::from(*amount > 0.);
+    }
+    if let EffectRenderOp::RadialBlur { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::DirectionalBlur { length, .. } = op {
+        return usize::from(*length > crate::directional_blur::LENGTH_EPSILON);
+    }
+    if let EffectRenderOp::BoxBlur { radius, .. } = op {
+        return usize::from(*radius > f32::EPSILON);
+    }
+    if let EffectRenderOp::LensDistortion { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::WaveWarp { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::Qualifier { qualifier } = op {
+        return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);
+    }
+    if let EffectRenderOp::PixelBurst { grade } = op {
+        return if grade.time_seconds() < grade.start_time() {
+            0
+        } else {
+            3
+        };
+    }
+    if let EffectRenderOp::MotionWarp { grade } = op {
+        return usize::from(!grade.is_identity());
+    }
+    if let EffectRenderOp::FilmDamage { grade } = op {
+        return 1 + usize::from(grade.has_blur());
+    }
+    if let EffectRenderOp::PrismBlur { grade } = op {
+        // Two full-frame planes when the separable Gaussian is active
+        // (horizontal B plus P/T in A); one when only dispersion or vignette
+        // runs; none for the exact identity grade, which is never emitted.
+        if grade.is_identity() {
+            return 0;
+        }
+        return if grade.is_blur_active() { 2 } else { 1 };
+    }
+    render_op_f32_scratch_frame_upper_bound(op)
+}
+
+/// Scratch budget by operation kind, without inspecting shared prepared state.
+pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp) -> usize {
     match op {
-        EffectRenderOp::GaussianBlur { .. } | EffectRenderOp::Qualifier { .. } => 1,
-        EffectRenderOp::Sharpen { .. } => 2,
+        EffectRenderOp::GaussianBlur { .. }
+        | EffectRenderOp::GaussianBlurControlled { .. }
+        | EffectRenderOp::Qualifier { .. } => 1,
+        // KEY-14 reserves at most two scalar f32 planes (8 bytes/pixel) and
+        // conservatively charges one RGBA-f32 scratch frame (16 bytes/pixel).
+        EffectRenderOp::QualifierKeyer { .. } => 1,
+        // Two scalar mask planes (8 bytes/pixel) fit in one RGBA-f32 frame.
+        EffectRenderOp::ThreeWayColor { .. } => 1,
+        // COL-01 reserves up to two RGBA-f32 frame equivalents for its spatial
+        // Stage B sharpen and Stage C passes (mask refine, box blur, local
+        // sharpen). Point-only grades allocate none; the spatial path peaks at
+        // eight f32 planes = two RGBA-f32 equivalents, this declared ceiling.
+        EffectRenderOp::IntegratedColor { .. } => 2,
+        // Two f32 coverage grids and an inclusive f64 scanline fit in one
+        // RGBA32F frame, even at the more expensive single-row aspect ratio.
+        EffectRenderOp::DropShadow { grade } => (!grade.is_identity()) as usize,
+        // Controlled Crop builds one output plane before copying it back.
+        EffectRenderOp::CropControlled { .. } => 1,
+        // Prism Blur keeps at most P/T plus the horizontal Gaussian plane.
+        // The planner charges both planes for every active blur frame.
+        EffectRenderOp::PrismBlur { .. } => 2,
+        // COL-14 Shadow/Highlight Stage A uses at most five f32 planes
+        // (20 bytes/px), below two RGBA-f32 frame equivalents.
+        EffectRenderOp::ShadowHighlight { .. } => 2,
+        // Stage B reuses the same five-plane current-frame mapping core (tone,
+        // weight, horizontal numerator, horizontal denominator, output mean);
+        // its per-frame auto-amount/scene histograms are small scalar stack
+        // arrays, not full-frame planes. The schedule charges these two frame
+        // equivalents while the N window rasters are still resident.
+        EffectRenderOp::ShadowHighlightTemporal { .. } => 2,
+        EffectRenderOp::BoxBlur { .. } | EffectRenderOp::DirectionalBlur { .. } => 1,
+        EffectRenderOp::UnsharpMask { .. } => 1,
+        EffectRenderOp::Flip { grade } => {
+            (!grade.is_identity() && !grade.is_frame_permutation()) as usize
+        }
+        EffectRenderOp::Ripple { .. } => 0,
+        EffectRenderOp::WaveWarp { .. } => 1,
+        EffectRenderOp::Transform { .. } => 1,
+        EffectRenderOp::CornerPin { .. } | EffectRenderOp::StabilizationWarp { .. } => 1,
+        EffectRenderOp::TurbulentDisplace { .. } => 1,
+        EffectRenderOp::Deband { .. } => 2,
+        EffectRenderOp::Glow { .. } => 2,
+        EffectRenderOp::FractalNoise { .. } => 0,
+        EffectRenderOp::ScreenKeyer { .. } => 4,
+        EffectRenderOp::MatteRefine { .. } => 4,
+        EffectRenderOp::Ramp { .. } => 0,
+        EffectRenderOp::Arithmetic { .. } => 0,
+        EffectRenderOp::LeaveColor { .. } => 0,
+        EffectRenderOp::ChangeToColor { .. } => 0,
+        EffectRenderOp::BroadcastSafe { .. } => 0,
+        EffectRenderOp::HdrToneMapping { .. } => 0,
+        EffectRenderOp::TestSignals { .. } => 0,
+        EffectRenderOp::FourColorGradient { .. } => 0,
+        EffectRenderOp::Checkerboard { .. } => 0,
+        EffectRenderOp::CellPattern { .. } => 0,
+        EffectRenderOp::Fractal { .. } => 0,
+        EffectRenderOp::RemoveColorMatting { .. } => 0,
+        EffectRenderOp::PhotoFilter { .. } => 0,
+        EffectRenderOp::Equalize { .. } => 0,
+        EffectRenderOp::AutoCorrect { .. } => 0,
+        // The temporal window keeps only ≤5 integer histograms (~30 KiB) as
+        // scalar data; no full-frame plane or tile scratch.
+        EffectRenderOp::AutoCorrectTemporal { .. } => 0,
+        // A bitset plus either the live u32 flood frontier or two f32
+        // mask planes. Both peaks fit inside one RGBA-f32 frame.
+        EffectRenderOp::PaintBucket { .. } => 1,
+        // Atomic publication uses one staged output, plus at most two
+        // f32 frames for f64 band accumulation and stable source lists.
+        EffectRenderOp::PixelBurst { .. } => 3,
+        // The private accumulator and, for source-driven projection,
+        // at most one mean per source pixel (pitch is at least one).
+        EffectRenderOp::SphereGrid { .. } => 2,
+        // The cancellable generator publishes its private output only on success.
+        EffectRenderOp::Plasma { .. } => 1,
+        EffectRenderOp::JpegDamage { .. } => 0,
+        EffectRenderOp::PaletteMap { .. } => 0,
+        EffectRenderOp::ChannelCombiner { .. } => 0,
+        EffectRenderOp::Grid { .. } => 0,
+        // Both circle dialects are scalar pixel-local generators; no full-frame
+        // plane or tile scratch.
+        EffectRenderOp::CircleEllipse { .. } | EffectRenderOp::CircleEllipseV2 { .. } => 0,
+        EffectRenderOp::Fill { .. } => 0,
+        EffectRenderOp::ColorBalance { .. } => 0,
+        // One matte plane plus the separable intermediate: the design budgets
+        // two frames of scratch for the alpha morphology.
+        EffectRenderOp::Choker { .. } => 2,
+        // The erosion writes one intermediate, and the softening pass needs a
+        // second matte plane while the composite still reads the source.
+        EffectRenderOp::KeyCleaner { .. } => 2,
+        // The premultiplied source snapshot is the gate reference for both
+        // passes, and the horizontal pass writes a second full-frame plane.
+        EffectRenderOp::SmartBlur { .. } => 2,
+        EffectRenderOp::SpatialGrain { grade } => {
+            if grade.is_identity() {
+                0
+            } else {
+                1
+            }
+        }
+        EffectRenderOp::BilateralBlur { grade } => {
+            if grade.filters_neighbors() {
+                2
+            } else {
+                0
+            }
+        }
+        EffectRenderOp::Deinterlace { .. } => 0,
+        // The kernel keeps one straight snapshot of the source frame.
+        EffectRenderOp::Highlight { .. } => 1,
+        // The kernel keeps one straight snapshot of the source frame.
+        EffectRenderOp::Watercolor { .. } => 1,
+        EffectRenderOp::ChromaticAberrationRemoval { .. }
+        | EffectRenderOp::Basic3D { .. }
+        | EffectRenderOp::CameraView { .. } => 1,
+        EffectRenderOp::BlankingFill { grade } => {
+            if grade.warps_top_layer() {
+                1
+            } else {
+                2
+            }
+        }
+        EffectRenderOp::SetMatte { .. } => 0,
+        EffectRenderOp::DisplacementMap { .. } => 1,
+        EffectRenderOp::DifferenceMatte { .. } => 2,
+        // The blend kernel reads at most the second sample, so no scratch
+        // frame is needed beyond the destination.
+        EffectRenderOp::Blend { .. } => 0,
+        // The compound kernel reads at most the second sample, so no scratch
+        // frame is needed beyond the destination.
+        EffectRenderOp::CompoundArithmetic { .. } => 0,
+        EffectRenderOp::Calculations { .. } => 0,
+        EffectRenderOp::SetChannels { .. } => 0,
+        // The kernel snapshots the primary so resampled taps never read a
+        // rewritten pixel: exactly one frame of scratch.
+        EffectRenderOp::AnaglyphStereo { .. } => 1,
+        EffectRenderOp::MultiIdMatte { .. }
+        | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
+        | EffectRenderOp::ChannelExtract { .. } => 0,
+        EffectRenderOp::CleanPlate { .. } => 0,
+        // The kernel stages the whole source picture so the clamped disc taps
+        // read an unmodified frame: exactly one frame of scratch.
+        EffectRenderOp::CompoundBlur { .. } => 1,
+        // The kernel reads only the source pixel and the height map, so no
+        // scratch frame is needed beyond the destination.
+        EffectRenderOp::Texturize { .. } => 0,
+        // The frozen TRF-04 budget charges no scratch frame beyond the
+        // destination, even though the kernel snapshots the source raster so
+        // the resampled taps never read rewritten pixels.
+        EffectRenderOp::PictureInPicture { .. } => 0,
+        // The chain pings two intermediate planes for the matte, choke and
+        // feather stages, so the frozen budget charges two scratch frames.
+        EffectRenderOp::InnerOuterKey { .. } => 2,
+        EffectRenderOp::VrConverter { .. } | EffectRenderOp::GrowBounds { .. } => 0,
+        EffectRenderOp::Smear { .. } | EffectRenderOp::Reshape { .. } => 1,
+        EffectRenderOp::DetailPreservingUpscale { .. } => 1,
+        EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
+        EffectRenderOp::LightRays { .. } => 1,
+        EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::FieldDepth { .. } => 1,
+        EffectRenderOp::EnvironmentMap { .. }
+        | EffectRenderOp::SurfaceMap { .. }
+        | EffectRenderOp::LightingEffects { .. } => 1,
+        EffectRenderOp::AdvancedLightning { .. } => 1,
+        EffectRenderOp::Paint { .. } => 2,
+        EffectRenderOp::MotionWarp { .. } => 1,
+        EffectRenderOp::Liquify { .. } => 1,
+        EffectRenderOp::DeadPixelFixer { .. } => 1,
+        EffectRenderOp::FilmDamage { .. } => 2,
+        // The graph owns the disjoint output raster and charges it directly.
+        EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardField { .. }
+        | EffectRenderOp::Shatter { .. }
+        | EffectRenderOp::Foam { .. }
+        | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::WaveWorld { .. }
+        | EffectRenderOp::Fog3D { .. } => 0,
+        // One intermediate per pass plus the final destination: the design
+        // budgets four same-sized frames for the separable morphology chain.
+        EffectRenderOp::Minimax { .. } => 4,
+        EffectRenderOp::SpillSuppressor { .. } => 0,
+        // The kernel stages one source frame; a two-axis blur swaps the staged
+        // copy with the destination, so one frame of scratch covers both axes.
+        EffectRenderOp::ChannelBlur { .. } => 1,
+        // The median stages one source frame while the sliding histogram reads
+        // it, so a single pass needs one frame of scratch.
+        EffectRenderOp::Median { .. } => 1,
+        // The gate needs the median of the same window, and the window itself
+        // reads the staged source, so the repair still needs one scratch frame.
+        EffectRenderOp::DustScratches { .. } => 1,
+        EffectRenderOp::LensDistortion { .. } => 1,
+        EffectRenderOp::Threshold { .. } => 0,
+        EffectRenderOp::Tint { .. } => 0,
+        EffectRenderOp::Vibrance { .. } => 0,
+        EffectRenderOp::Tritone { .. } => 0,
+        EffectRenderOp::RadialBlur { .. } => 1,
+        EffectRenderOp::Mirror { grade } => !grade.is_axis_aligned() as usize,
+        EffectRenderOp::PolarCoordinates { .. } => 1,
+        EffectRenderOp::LensFlare { .. } => 0,
+        EffectRenderOp::Bulge { grade } => !grade.is_identity() as usize,
+        EffectRenderOp::Split { .. } => 1,
+        EffectRenderOp::ColorOffset { .. } => 0,
+        EffectRenderOp::Extract { .. } => 0,
+        EffectRenderOp::BrightnessContrast { .. } => 0,
+        EffectRenderOp::Levels { .. } => 0,
+        EffectRenderOp::LinearColorKey { .. } => 0,
+        EffectRenderOp::Convolution { .. } | EffectRenderOp::FindEdges { .. } => 1,
+        EffectRenderOp::Offset { .. } => 1,
+        EffectRenderOp::Twirl { grade } => !grade.is_identity() as usize,
+        EffectRenderOp::Spherize { grade } => !grade.is_identity() as usize,
+        // The kernel snapshots the straight frame, premultiplies a copy, and
+        // samples that copy, so it must never write the source in place.
+        EffectRenderOp::Magnify { .. } => 1,
+        EffectRenderOp::Dent { .. } => 0,
+        EffectRenderOp::Warp { .. } => 1,
+        EffectRenderOp::GridWarp { .. } => 1,
+        // The kernel snapshots the straight frame and premultiplies a copy, so
+        // it must never write the source in place.
+        EffectRenderOp::BezierWarp { .. } => 1,
+        // The kernel snapshots the straight frame and premultiplies a copy, so
+        // it must never write the source in place.
+        EffectRenderOp::VrRotateSphere { .. } => 1,
+        // The kernel snapshots the straight frame and premultiplies a copy, so
+        // it must never write the source in place.
+        EffectRenderOp::VrSphereToPlane { .. } => 1,
+        EffectRenderOp::VrProject2D { .. } => 1,
+        EffectRenderOp::WireRemoval { .. } => 1,
+        // Displaced output strips are capped at the input raster. Fade and
+        // Frame Offset update in place.
+        EffectRenderOp::SimpleWireRemoval { grade, .. } => grade.style().sampling_scratch_frames(),
+        EffectRenderOp::RoughenEdges { .. } => 1,
+        EffectRenderOp::EyedropperFill { .. } => 0,
+        EffectRenderOp::SelectiveColor { .. } => 0,
+        // The kernel snapshots the source frame before writing in place.
+        EffectRenderOp::Stroke { .. } => 1,
+        EffectRenderOp::Noise { .. } => 0,
+        EffectRenderOp::Mosaic { .. } => 0,
+        EffectRenderOp::Scatter { grade } => !grade.is_identity() as usize,
+        EffectRenderOp::BrushStrokes { grade } => !grade.is_identity() as usize,
+        EffectRenderOp::Bevel { .. } => 0,
+        EffectRenderOp::Kaleidoscope { grade } => !grade.is_identity() as usize,
+        EffectRenderOp::MotionTile { .. } => 1,
+        EffectRenderOp::Posterize { .. } => 0,
+        EffectRenderOp::ColorEmboss { .. } | EffectRenderOp::Emboss { .. } => 0,
+        EffectRenderOp::Sharpen { .. } => 1,
         EffectRenderOp::ChromaticAberration { .. } | EffectRenderOp::Custom { .. } => 1,
+        // Gamut Limiter v2 is a pure point kernel with no frame-owned scratch.
+        EffectRenderOp::GamutLimiter { .. } => 0,
+        // FLM-01 Film Grain Stage A is a scalar hash-lattice point kernel: no
+        // frame-owned scratch, temporal input or history.
+        EffectRenderOp::FilmGrain { .. } => 0,
+        // COL-23 Color Compressor is a scalar HSL point grade: no frame-owned
+        // scratch, temporal input or history.
+        EffectRenderOp::ColorCompressor { .. } => 0,
+        // CMT-07 Gamut Mapping is a scalar luminance/HSV point pipeline: no
+        // frame-owned scratch, temporal input or history.
+        EffectRenderOp::GamutMapping { .. } => 0,
         EffectRenderOp::ColorAdjust { .. }
+        | EffectRenderOp::ExposureGrade { .. }
         | EffectRenderOp::WhiteBalance { .. }
+        | EffectRenderOp::WhiteBalanceWorkbook { .. }
         | EffectRenderOp::Primaries { .. }
         | EffectRenderOp::HdrGrading { .. }
         | EffectRenderOp::AscCdl { .. }
-        | EffectRenderOp::GamutCompression { .. }
         | EffectRenderOp::HighlightRecovery { .. }
         | EffectRenderOp::ColorCurves { .. }
         | EffectRenderOp::HueSaturationLightness { .. }
+        | EffectRenderOp::HueSaturation { .. }
+        | EffectRenderOp::BlackAndWhite { .. }
+        | EffectRenderOp::ShiftChannels { .. }
+        | EffectRenderOp::ChannelMixer { .. }
         | EffectRenderOp::ChromaKey { .. }
+        | EffectRenderOp::ChromaKeyWorkbook { .. }
+        | EffectRenderOp::LumaKeyMatte { .. }
         | EffectRenderOp::MattePreview { .. }
         | EffectRenderOp::Vignette { .. }
+        | EffectRenderOp::VignetteControlled { .. }
         | EffectRenderOp::Grain { .. }
+        | EffectRenderOp::Invert { .. }
         | EffectRenderOp::Crop { .. }
         | EffectRenderOp::TemporalFrameBlend { .. }
-        | EffectRenderOp::Lut3D { .. } => 0,
+        | EffectRenderOp::TemporalFrameResample { .. }
+        | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
+        | EffectRenderOp::MotionDeblur { .. }
+        | EffectRenderOp::MotionInterpolate { .. }
+        | EffectRenderOp::Deflicker { .. }
+        | EffectRenderOp::Scanlines { .. }
+        | EffectRenderOp::LightLeak { .. }
+        | EffectRenderOp::ColorDifferenceKey { .. }
+        | EffectRenderOp::CineonConverter { .. }
+        | EffectRenderOp::ChromaticAdaptation { .. }
+        | EffectRenderOp::StarBurst { .. }
+        | EffectRenderOp::ColorSpaceTransform { .. }
+        | EffectRenderOp::OcioColorSpaceTransform { .. }
+        | EffectRenderOp::AcesTransform { .. }
+        | EffectRenderOp::LightSweep { .. }
+        | EffectRenderOp::MaskPathStroke { .. }
+        | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::PointTrails { .. }
+        | EffectRenderOp::Shape { .. }
+        | EffectRenderOp::SolidComposite { .. }
+        | EffectRenderOp::Beam { .. }
+        | EffectRenderOp::Strobe { .. }
+        | EffectRenderOp::Lut3D { .. }
+        | EffectRenderOp::ColorProfileConverter { .. } => 0,
+        // The staged result survives until the last cancellation checkpoint.
+        // Image analysis additionally holds a pair of scalar f64 planes.
+        // A bound input has its own sampled auxiliary frame.
+        EffectRenderOp::ContourLights { grade, .. } => match grade.stroke() {
+            crate::ContourLightsStrokeSource::MaskPaths => 1,
+            crate::ContourLightsStrokeSource::ImageContours => 2,
+        },
+        // The two blur passes each keep one full-frame plane.
+        EffectRenderOp::Abstraction { .. } => 2,
+        // The shade pre-blur and the ink edge pass each keep one plane.
+        EffectRenderOp::Cartoon { .. } => 2,
+        // The kernel snapshots the straight-alpha source before rewriting it.
+        EffectRenderOp::RadialShadow { .. } => 1,
+        EffectRenderOp::FilmLook { .. } => 2,
+        EffectRenderOp::ZoomBlur { .. } => 0,
+        EffectRenderOp::PageTurn { .. } => 0,
     }
 }
 
@@ -734,6 +2276,7 @@ pub(crate) struct EffectRasterRegion {
     width: u32,
     height: u32,
     complete_image: bool,
+    stage_bounds: Option<crate::EffectRasterBounds>,
 }
 
 impl EffectRasterRegion {
@@ -746,6 +2289,7 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: true,
+            stage_bounds: None,
         }
     }
 
@@ -765,6 +2309,7 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: false,
+            stage_bounds: None,
         }
     }
 
@@ -783,7 +2328,19 @@ impl EffectRasterRegion {
             width,
             height,
             complete_image: true,
+            stage_bounds: None,
         }
+    }
+
+    pub(crate) fn with_stage_bounds(mut self, bounds: Option<crate::EffectRasterBounds>) -> Self {
+        self.stage_bounds = bounds;
+        self
+    }
+
+    /// A complete allocation can be larger than the authoring grid or have a
+    /// signed origin. A tile only qualifies when it covers the whole grid.
+    const fn is_complete_image(self) -> bool {
+        self.complete_image || self.is_full_frame()
     }
 
     pub(crate) const fn is_full_frame(self) -> bool {
@@ -803,6 +2360,22 @@ impl EffectRasterRegion {
 
     pub(crate) const fn row_width(self) -> usize {
         self.width as usize
+    }
+
+    pub(crate) const fn x(self) -> i64 {
+        self.x
+    }
+
+    pub(crate) const fn y(self) -> i64 {
+        self.y
+    }
+
+    pub(crate) const fn width(self) -> u32 {
+        self.width
+    }
+
+    pub(crate) const fn height(self) -> u32 {
+        self.height
     }
 
     pub(crate) fn global_row_start(self, local_y: usize) -> u64 {
@@ -839,17 +2412,84 @@ impl EffectRasterRegion {
 /// boundaries inside long-running scalar kernels. An error aborts the
 /// operation immediately; callers own the partially mutated private buffer and
 /// must not publish it.
+#[derive(Debug)]
+pub(crate) enum ControlledRenderOpF32Error<E> {
+    MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
+    ParticleSystem(crate::particle_system::ParticleError),
+    PointTrails(crate::point_trails::PointTrailsError),
+    MotionWarp(crate::motion_warp::MotionWarpError),
+    OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    AutoCorrect(crate::AutoCorrectError),
+    ShadowHighlight(crate::ShadowHighlightError),
+    PaintBucket(crate::PaintBucketError),
+    PixelBurst(crate::PixelBurstError),
+    SphereGrid(crate::SphereGridError),
+    Plasma(crate::PlasmaError),
+    ContourLights(crate::ContourLightsError),
+    Frame(crate::EffectFloatFrameError),
+    Checkpoint(E),
+}
+
+impl<E> From<crate::EffectFloatFrameError> for ControlledRenderOpF32Error<E> {
+    fn from(error: crate::EffectFloatFrameError) -> Self {
+        Self::Frame(error)
+    }
+}
+
+impl<E> From<crate::motion_warp::MotionWarpError> for ControlledRenderOpF32Error<E> {
+    fn from(error: crate::motion_warp::MotionWarpError) -> Self {
+        Self::MotionWarp(error)
+    }
+}
+
+impl<E> From<crate::point_trails::PointTrailsError> for ControlledRenderOpF32Error<E> {
+    fn from(error: crate::point_trails::PointTrailsError) -> Self {
+        Self::PointTrails(error)
+    }
+}
+
+/// Each executor retains its public error variants. Dispatch the shared
+/// kernel error once, forwarding the caller's checkpoint without wrapping it.
+macro_rules! impl_render_op_error {
+    ($outer:ty) => {
+        impl From<$crate::adjustment::ControlledRenderOpF32Error<$outer>> for $outer {
+            fn from(error: $crate::adjustment::ControlledRenderOpF32Error<Self>) -> Self {
+                use $crate::adjustment::ControlledRenderOpF32Error as Kernel;
+                match error {
+                    Kernel::MaskPathStroke(e) => Self::MaskPathStroke(e),
+                    Kernel::ParticleSystem(e) => Self::ParticleSystem(e),
+                    Kernel::PointTrails(e) => Self::PointTrails(e),
+                    Kernel::MotionWarp(e) => Self::MotionWarp(e),
+                    Kernel::OcioColorSpaceTransform(e) => Self::OcioColorSpaceTransform(e),
+                    Kernel::AutoCorrect(e) => Self::AutoCorrect(e),
+                    Kernel::ShadowHighlight(e) => Self::ShadowHighlight(e),
+                    Kernel::PaintBucket(e) => Self::PaintBucket(e),
+                    Kernel::PixelBurst(e) => Self::PixelBurst(e),
+                    Kernel::SphereGrid(e) => Self::SphereGrid(e),
+                    Kernel::Plasma(e) => Self::Plasma(e),
+                    Kernel::ContourLights(e) => Self::ContourLights(e),
+                    Kernel::Frame(e) => e.into(),
+                    Kernel::Checkpoint(e) => e,
+                }
+            }
+        }
+    };
+}
+pub(crate) use impl_render_op_error;
+
 pub(crate) fn apply_render_op_f32_controlled<E>(
     working: &mut Vec<[f32; 4]>,
     width: u32,
     height: u32,
+    sampling: mondrian_core::ImageSampling,
     op: &EffectRenderOp,
     frame_seed: i64,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<bool, E> {
+) -> Result<bool, ControlledRenderOpF32Error<E>> {
     apply_render_op_f32_region_controlled(
         working,
         EffectRasterRegion::full_frame(width, height),
+        sampling,
         op,
         frame_seed,
         checkpoint,
@@ -866,6 +2506,450 @@ pub(crate) fn apply_render_op_f32_controlled<E>(
 pub(crate) fn apply_render_op_f32_region_controlled<E>(
     working: &mut Vec<[f32; 4]>,
     region: EffectRasterRegion,
+    sampling: mondrian_core::ImageSampling,
+    op: &EffectRenderOp,
+    frame_seed: i64,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, ControlledRenderOpF32Error<E>> {
+    use crate::{
+        mask_path_stroke::ControlledMaskPathStrokeError,
+        particle_system::{ControlledParticleError, ParticleError, ParticleRaster},
+    };
+    let extent = crate::EffectFrameExtent::new(region.frame_width, region.frame_height);
+    // A partial region was proven nonnegative by `is_valid_for`. A complete
+    // image may be placed at a signed origin, which `EffectPixelRoi` cannot
+    // represent; the full-frame-only kernels that consume this ROI fail closed
+    // for such placements instead of truncating the origin.
+    let roi = u32::try_from(region.x)
+        .ok()
+        .zip(u32::try_from(region.y).ok())
+        .map(|(x, y)| crate::EffectPixelRoi::new(x, y, region.width, region.height));
+    match op {
+        EffectRenderOp::OcioColorSpaceTransform { route } => {
+            if !region.is_valid_for(working.len()) {
+                return Ok(false);
+            }
+            crate::ocio_color_space_transform::apply_controlled(route, working, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::MotionWarp { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::motion_warp::apply_motion_warp_controlled(
+                working,
+                crate::EffectFrameExtent::new(region.width, region.height),
+                grade,
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::PointTrails { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let actual = crate::EffectFrameExtent::new(region.width, region.height);
+            let stage = region.stage_bounds.unwrap_or_else(|| {
+                // Complete images have an i32 origin. A full-grid tile always starts at zero.
+                crate::EffectRasterBounds::placed(actual, [region.x as i32, region.y as i32])
+            });
+            crate::point_trails::apply_point_trails_controlled(
+                working,
+                actual,
+                sampling,
+                &grade.with_stage(extent, stage),
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::MaskPathStroke { geometry } => {
+            if !region.is_valid_for(working.len()) {
+                return Err(ControlledRenderOpF32Error::MaskPathStroke(
+                    crate::mask_path_stroke::MaskPathStrokeError::InvalidPixelBuffer,
+                ));
+            }
+            let Some(roi) = roi else {
+                return Ok(false);
+            };
+            let wrap = |error| match error {
+                ControlledMaskPathStrokeError::Layout(error) => {
+                    ControlledRenderOpF32Error::MaskPathStroke(error)
+                }
+                ControlledMaskPathStrokeError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            };
+            let layout = geometry.prepare_controlled(extent, sampling, checkpoint).map_err(wrap)?;
+            layout.apply_region_f32_controlled(working, roi, checkpoint).map_err(wrap)?;
+            Ok(true)
+        }
+        EffectRenderOp::ParticleSystem { particles, blend, paths } => {
+            if !region.is_valid_for(working.len()) {
+                return Err(ControlledRenderOpF32Error::ParticleSystem(
+                    ParticleError::InvalidRaster,
+                ));
+            }
+            let Some(roi) = roi else {
+                return Ok(false);
+            };
+            checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint)?;
+            ParticleRaster::prepare_with_paths(particles, extent, sampling, paths.clone())
+                .map_err(ControlledRenderOpF32Error::ParticleSystem)?
+                .apply_region_f32(working, roi, *blend, checkpoint)
+                .map_err(|error| match error {
+                    ControlledParticleError::Particle(error) => {
+                        ControlledRenderOpF32Error::ParticleSystem(error)
+                    }
+                    ControlledParticleError::Caller(error) => {
+                        ControlledRenderOpF32Error::Checkpoint(error)
+                    }
+                })?;
+            Ok(true)
+        }
+        EffectRenderOp::LightRays { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let view = crate::EffectFloatFrameView::new(
+                crate::EffectFrameExtent::new(region.width, region.height),
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                working,
+            );
+            *working = crate::light_rays::render_light_rays(view, **grade, &mut || {
+                checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint)
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::AutoCorrect { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::auto_correct::apply_auto_correct_f32_controlled(
+                crate::EffectFrameExtent::new(region.width, region.height),
+                working.as_mut_slice(),
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::auto_correct::AutoCorrectControlledError::AutoCorrect(error) => {
+                    ControlledRenderOpF32Error::AutoCorrect(error)
+                }
+                crate::auto_correct::AutoCorrectControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })
+        }
+        // The bounded temporal op needs exact current/past/future samples that
+        // only the temporal executor holds. The single-frame CPU dispatcher
+        // refuses it before touching any pixel, for full and partial regions.
+        EffectRenderOp::AutoCorrectTemporal { .. } => Err(ControlledRenderOpF32Error::AutoCorrect(
+            crate::AutoCorrectError::TemporalWindowRequired,
+        )),
+        // Stage-B Shadow/Highlight likewise needs the exact current/past/future
+        // window owned only by the temporal executor. The single-frame CPU
+        // dispatcher refuses it typed before touching any pixel, full or partial.
+        EffectRenderOp::ShadowHighlightTemporal { .. } => {
+            Err(ControlledRenderOpF32Error::ShadowHighlight(
+                crate::ShadowHighlightError::TemporalWindowRequired,
+            ))
+        }
+        EffectRenderOp::PaintBucket { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let changed = crate::paint_bucket::apply_paint_bucket_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::paint_bucket::PaintBucketControlledError::PaintBucket(error) => {
+                    ControlledRenderOpF32Error::PaintBucket(error)
+                }
+                crate::paint_bucket::PaintBucketControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            // The adjustment dispatcher reports whether the op was admitted.
+            // An unchanged raster (empty frame or fully masked preview) is still
+            // a successfully executed Paint Bucket node.
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::PixelBurst { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let changed = crate::pixel_burst::apply_pixel_burst_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::pixel_burst::PixelBurstControlledError::PixelBurst(error) => {
+                    ControlledRenderOpF32Error::PixelBurst(error)
+                }
+                crate::pixel_burst::PixelBurstControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::SphereGrid { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let changed = crate::sphere_grid::apply_sphere_grid_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::sphere_grid::SphereGridControlledError::SphereGrid(error) => {
+                    ControlledRenderOpF32Error::SphereGrid(error)
+                }
+                crate::sphere_grid::SphereGridControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::Plasma { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let actual = crate::EffectFrameExtent::new(region.width, region.height);
+            let stage = region.stage_bounds.unwrap_or_else(|| {
+                crate::EffectRasterBounds::placed(actual, [region.x as i32, region.y as i32])
+            });
+            let changed = crate::plasma::apply_plasma_f32_controlled(
+                working.as_mut_slice(),
+                crate::plasma::PlasmaGrid::new(extent, stage, sampling),
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::plasma::PlasmaControlledError::Plasma(error) => {
+                    ControlledRenderOpF32Error::Plasma(error)
+                }
+                crate::plasma::PlasmaControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::ContourLights { grade, masks } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            let changed = crate::contour_lights::execute_contour_lights_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                None,
+                grade,
+                masks,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::contour_lights::ContourLightsControlledError::ContourLights(error) => {
+                    ControlledRenderOpF32Error::ContourLights(error)
+                }
+                crate::contour_lights::ContourLightsControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::LumaKeyMatte { prepared } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::apply_luma_key_matte_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                prepared,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::LumaKeyMatteError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::LumaKeyMatteError::AllocationUnavailable { required_bytes } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::AllocationUnavailable { required_bytes },
+                    )
+                }
+                crate::LumaKeyMatteError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::LumaKeyMatteError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+                crate::LumaKeyMatteError::RoiOutsideFrame { .. } => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::QualifierKeyer { keyer } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::apply_qualifier_keyer_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                keyer,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::QualifierKeyerExecutionError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::QualifierKeyerExecutionError::AllocationUnavailable { required_bytes } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::AllocationUnavailable { required_bytes },
+                    )
+                }
+                crate::QualifierKeyerExecutionError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::QualifierKeyerExecutionError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::ThreeWayColor { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::apply_three_way_color_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::ThreeWayColorExecutionError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::ThreeWayColorExecutionError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::ThreeWayColorExecutionError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::IntegratedColor { grade } => {
+            // COL-01 Stage A+B+C is FullFrame: a partial region is unreachable
+            // in a planned graph and fails closed without touching the buffer.
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::apply_integrated_color_rgba_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::IntegratedColorExecutionError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+                crate::IntegratedColorExecutionError::ExtentOverflow => {
+                    ControlledRenderOpF32Error::Frame(crate::EffectFloatFrameError::ExtentOverflow)
+                }
+                crate::IntegratedColorExecutionError::FrameTooSmall { expected, actual } => {
+                    ControlledRenderOpF32Error::Frame(
+                        crate::EffectFloatFrameError::ExtentMismatch { expected, actual },
+                    )
+                }
+            })?;
+            Ok(true)
+        }
+        EffectRenderOp::AdvancedLightning { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let view = crate::EffectFloatFrameView::new(
+                extent,
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                working,
+            );
+            *working = crate::advanced_lightning::lightning_pixels(
+                view,
+                extent,
+                crate::EffectRasterBounds::from_extent(extent),
+                **grade,
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::FilmDamage { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let view = crate::EffectFloatFrameView::new(
+                extent,
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                working,
+            );
+            *working = crate::film_damage::film_damage_pixels(
+                view,
+                extent,
+                crate::EffectRasterBounds::from_extent(extent),
+                **grade,
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
+            Ok(true)
+        }
+        _ => apply_render_op_f32_region_impl(working, region, sampling, op, frame_seed, checkpoint)
+            .map_err(ControlledRenderOpF32Error::Checkpoint),
+    }
+}
+
+fn apply_render_op_f32_region_impl<E>(
+    working: &mut Vec<[f32; 4]>,
+    region: EffectRasterRegion,
+    sampling: mondrian_core::ImageSampling,
     op: &EffectRenderOp,
     frame_seed: i64,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
@@ -896,7 +2980,15 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             )?;
             Ok(true)
         }
+        EffectRenderOp::ExposureGrade { grade } => {
+            crate::apply_exposure_grade_rgba_f32_controlled(working, *grade, checkpoint)?;
+            Ok(true)
+        }
         EffectRenderOp::WhiteBalance { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::WhiteBalanceWorkbook { grade } => {
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }
@@ -912,7 +3004,7 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }
-        EffectRenderOp::GamutCompression { grade } => {
+        EffectRenderOp::GamutLimiter { grade } => {
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }
@@ -928,14 +3020,1071 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
             Ok(true)
         }
-        EffectRenderOp::ChromaKey { keyer } => {
-            for chunk in working.chunks_mut(256) {
+        EffectRenderOp::HueSaturation { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::BlackAndWhite { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::FindEdges { grade } => crate::find_edges::apply_find_edges_f32_controlled(
+            working,
+            width as usize,
+            height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Scatter { grade } => {
+            // The hash uses absolute raster coordinates.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::scatter::apply_scatter_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::RadialBlur { grade } => {
+            crate::radial_blur::apply_radial_blur_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::ColorOffset { grade } => {
+            crate::color_offset::apply_color_offset_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Extract { grade } => crate::extract::apply_extract_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::BrightnessContrast { grade } => {
+            crate::brightness_contrast::apply_brightness_contrast_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Levels { grade } => {
+            crate::levels::apply_levels_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::LinearColorKey { grade } => {
+            crate::linear_color_key::apply_linear_color_key_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Split { grade } => crate::split::apply_split_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Bulge { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::bulge::apply_bulge_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Flip { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::flip::apply_flip_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Ripple { grade } => crate::ripple::apply_ripple_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::WaveWarp { grade } => crate::wave_warp::apply_wave_warp_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Transform { grade } => {
+            crate::transform::apply_transform_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::StabilizationWarp { warp } => {
+            crate::stabilization::apply_stabilization_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                warp.clone(),
+                checkpoint,
+            )
+        }
+        EffectRenderOp::CornerPin { grade } => {
+            crate::corner_pin::apply_corner_pin_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::TurbulentDisplace { grade } => {
+            crate::turbulent_displace::apply_turbulent_displace_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Deband { grade } => {
+            crate::deband::apply_deband_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Glow { grade } => {
+            crate::glow::apply_glow_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::FractalNoise { grade } => {
+            crate::fractal_noise::apply_fractal_noise_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ScreenKeyer { grade } => {
+            crate::screen_keyer::apply_screen_keyer_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::MatteRefine { grade } => {
+            crate::matte_refine::apply_matte_refine_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Ramp { grade } => {
+            crate::ramp::apply_ramp_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Arithmetic { grade } => {
+            crate::arithmetic::apply_arithmetic_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::LeaveColor { grade } => {
+            crate::leave_color::apply_leave_color_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::ChangeToColor { grade } => {
+            crate::change_to_color::apply_change_to_color_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::BroadcastSafe { grade } => {
+            crate::broadcast_safe::apply_broadcast_safe_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::HdrToneMapping { grade } => {
+            crate::hdr_tone_mapping::apply_hdr_tone_mapping_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::RemoveColorMatting { grade } => {
+            crate::remove_color_matting::apply_remove_color_matting_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::PhotoFilter { grade } => {
+            crate::photo_filter::apply_photo_filter_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        // Equalize histograms the entire raster, so a partial region must not be
+        // lowered through the unary region path.
+        EffectRenderOp::Equalize { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::equalize::apply_equalize_f32_controlled(
+                working.as_mut_slice(),
+                grade,
+                checkpoint,
+            )
+        }
+        // AutoCorrect requires the complete frame and is intercepted by the
+        // region wrapper before the unary implementation is reached.
+        EffectRenderOp::AutoCorrect { .. } => Ok(false),
+        // AutoCorrectTemporal is intercepted and explicitly refused by the
+        // region wrapper; this unary fallback never executes it.
+        EffectRenderOp::AutoCorrectTemporal { .. } => Ok(false),
+        // Paint Bucket reads the whole frame while flood-filling and is
+        // intercepted by the region wrapper before the unary path is reached.
+        EffectRenderOp::PaintBucket { .. } => Ok(false),
+        // Pixel Burst is full-frame only and is intercepted by the region
+        // wrapper before the unary path is reached.
+        EffectRenderOp::PixelBurst { .. } => Ok(false),
+        // Sphere Grid is full-frame only and is intercepted by the region
+        // wrapper before the unary path is reached.
+        EffectRenderOp::SphereGrid { .. } => Ok(false),
+        // Plasma is a full-frame generator and is intercepted by the region
+        // wrapper before the unary path is reached.
+        EffectRenderOp::Plasma { .. } => Ok(false),
+        EffectRenderOp::JpegDamage { grade } => {
+            crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::PaletteMap { grade } => {
+            crate::palette_map::apply_palette_map_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::ChannelCombiner { grade } => {
+            crate::channel_combiner::apply_channel_combiner_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Choker { grade } => {
+            crate::choker::apply_choker_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Minimax { grade } => {
+            crate::minimax::apply_minimax_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ChannelBlur { grade } => {
+            crate::channel_blur::apply_channel_blur_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Median { grade } => {
+            crate::median::apply_median_f32_controlled(
+                working,
+                region.width,
+                region.height,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::DustScratches { grade } => {
+            crate::dust_scratches::apply_dust_scratches_f32_controlled(
+                working,
+                region.width,
+                region.height,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::KeyCleaner { grade } => {
+            crate::key_cleaner::apply_key_cleaner_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::SetMatte { grade } => {
+            crate::set_matte::apply_set_matte_self_controlled(working, *grade, checkpoint)
+        }
+        EffectRenderOp::DisplacementMap { .. } => Ok(false),
+        // The difference matte reads a second raster, so the unary dispatch
+        // cannot lower it; the auxiliary path owns the kernel.
+        EffectRenderOp::DifferenceMatte { .. } => Ok(false),
+        // The blend reads a second raster, so the unary dispatch cannot lower
+        // it; the auxiliary path owns the kernel.
+        EffectRenderOp::Blend { .. } => Ok(false),
+        EffectRenderOp::MultiIdMatte { .. }
+        | EffectRenderOp::DataMatte { .. }
+        | EffectRenderOp::AmbientOcclusion { .. }
+        | EffectRenderOp::ChannelExtract { .. } => Ok(false),
+        EffectRenderOp::CleanPlate { .. } => Ok(false),
+        // Compound arithmetic reads a second raster, so the unary dispatch
+        // cannot lower it; the auxiliary path owns the kernel.
+        EffectRenderOp::CompoundArithmetic { .. } => Ok(false),
+        EffectRenderOp::SetChannels { grade } => {
+            crate::set_channels::apply_set_channels_controlled(working, *grade, checkpoint)?;
+            Ok(true)
+        }
+        // The anaglyph combination reads a second raster and samples arbitrary
+        // positions, so the unary dispatch cannot lower it; the auxiliary path
+        // owns the kernel.
+        EffectRenderOp::AnaglyphStereo { .. } => Ok(false),
+        EffectRenderOp::Calculations { grade } => {
+            crate::calculations::apply_calculations_controlled(working, *grade, checkpoint)?;
+            Ok(true)
+        }
+        // Compound blur reads a second raster and samples the whole frame, so
+        // the unary dispatch cannot lower it; the auxiliary path owns the kernel.
+        EffectRenderOp::CompoundBlur { .. } => Ok(false),
+        // Texturize reads a second raster and reads it on its own grid, so the
+        // unary dispatch cannot lower it; the auxiliary path owns the kernel.
+        EffectRenderOp::Texturize { .. } => Ok(false),
+        // Picture in picture resamples the complete source raster, so the
+        // unary region dispatch cannot lower a partial region.
+        EffectRenderOp::PictureInPicture { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::picture_in_picture::apply_picture_in_picture_controlled(
+                working.as_mut_slice(),
+                width,
+                height,
+                grade,
+                checkpoint,
+            )
+        }
+        // Inner/outer key samples the estimate from the whole frame and its
+        // separable stages read beyond a partial region, so the unary region
+        // dispatch only lowers the full frame.
+        EffectRenderOp::InnerOuterKey { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::key_inner_outer::apply_inner_outer_key_f32_controlled(
+                working.as_mut_slice(),
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        // These operations use the complete graph's raster and auxiliary inputs.
+        EffectRenderOp::Glass { .. }
+        | EffectRenderOp::VectorBlur { .. }
+        | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::DepthBlur { .. }
+        | EffectRenderOp::FieldDepth { .. }
+        | EffectRenderOp::EnvironmentMap { .. }
+        | EffectRenderOp::SurfaceMap { .. }
+        | EffectRenderOp::LightingEffects { .. }
+        | EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::Caustics { .. }
+        | EffectRenderOp::CardField { .. }
+        | EffectRenderOp::Shatter { .. }
+        | EffectRenderOp::Foam { .. }
+        | EffectRenderOp::TimeDisplacement { .. }
+        | EffectRenderOp::VrConverter { .. }
+        | EffectRenderOp::WaveWorld { .. }
+        | EffectRenderOp::Fog3D { .. } => Ok(false),
+        EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
+        EffectRenderOp::DetailPreservingUpscale { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            grade.apply_unity_controlled(
+                working,
+                crate::EffectFrameExtent::new(width, height),
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Smear { grade } | EffectRenderOp::Reshape { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            grade.apply_controlled(
+                working,
+                crate::EffectFrameExtent::new(width, height),
+                sampling,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Watercolor { grade } => crate::watercolor::apply_watercolor_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Scanlines { grade } => crate::scanlines::apply_scanlines_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Abstraction { grade } => {
+            crate::abstraction::apply_abstraction_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Cartoon { grade } => crate::cartoon::apply_cartoon_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            grade,
+            checkpoint,
+        ),
+        EffectRenderOp::RadialShadow { grade } => {
+            crate::radial_shadow::apply_radial_shadow_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::ZoomBlur { grade } => crate::zoom_blur::apply_zoom_blur_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::PageTurn { grade } => crate::page_turn::apply_page_turn_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::FilmLook { grade } => crate::film_look::apply_film_look_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Deinterlace { grade } => {
+            crate::deinterlace::apply_deinterlace_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::ChromaticAberrationRemoval { grade } => {
+            crate::chromatic_aberration_removal::apply_chromatic_aberration_removal_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Basic3D { grade } => crate::basic_3d::apply_basic_3d_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::CameraView { grade } => {
+            crate::camera_view::apply_camera_view_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::BlankingFill { grade } => {
+            crate::blanking_fill::apply_blanking_fill_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::BilateralBlur { grade } => {
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::bilateral_blur::apply_bilateral_blur_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::SmartBlur { grade } => {
+            crate::smart_blur::apply_smart_blur_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::SpatialGrain { grade } => {
+            if grade.calibration().is_some() {
+                return Ok(false);
+            }
+            crate::grain_spatial::apply_grain_spatial_controlled(
+                working,
+                [region.width as usize, region.height as usize],
+                *grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::TestSignals { grade } => {
+            crate::test_signals::apply_test_signals_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::FourColorGradient { grade } => {
+            crate::four_color_gradient::apply_four_color_gradient_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Checkerboard { grade } => {
+            crate::checkerboard::apply_checkerboard_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::CellPattern { grade } => {
+            crate::cell_pattern::apply_cell_pattern_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Fractal { grade } => {
+            crate::fractal::apply_fractal_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                region.frame_width() as usize,
+                region.frame_height() as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Grid { grade } => {
+            crate::grid::apply_grid_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::CircleEllipse { grade } => {
+            crate::circle_ellipse::apply_circle_ellipse_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::CircleEllipseV2 { grade } => {
+            crate::circle_ellipse_v2::apply_circle_ellipse_v2_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Fill { grade } => {
+            crate::fill::apply_fill_f32_region_controlled(
+                working,
+                region.x as usize,
+                region.y as usize,
+                region.width as usize,
+                region.height as usize,
+                region.frame_width(),
+                region.frame_height(),
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorBalance { grade } => {
+            crate::color_balance::apply_color_balance_f32_controlled(working, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::SelectiveColor { grade } => {
+            crate::selective_color::apply_selective_color_f32_region_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Stroke { grade } => {
+            crate::stroke::apply_stroke_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::SpillSuppressor { grade } => {
+            crate::spill_suppressor::apply_spill_suppressor_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::LensDistortion { grade } => {
+            crate::lens_distortion::apply_lens_distortion_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::LensFlare { grade } => crate::lens_flare::apply_lens_flare_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::PolarCoordinates { grade } => {
+            crate::polar_coordinates::apply_polar_coordinates_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Mirror { grade } => crate::mirror::apply_mirror_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Noise { grade } => crate::noise::apply_noise_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Spherize { grade } => crate::spherize::apply_spherize_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Magnify { grade } => crate::magnify::apply_magnify_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Dent { grade } => crate::dent::apply_dent_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Warp { grade } => crate::warp::apply_warp_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::GridWarp { grade } => crate::grid_warp::apply_grid_warp_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::BezierWarp { grade } => {
+            crate::bezier_warp::apply_bezier_warp_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::VrRotateSphere { grade } => {
+            crate::vr_rotate_sphere::apply_vr_rotate_sphere_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::VrSphereToPlane { grade } => {
+            crate::vr_sphere_to_plane::apply_vr_sphere_to_plane_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::VrProject2D { grade } => {
+            crate::vr_project_2d::apply_vr_project_2d_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::WireRemoval { grade } => {
+            crate::wire_removal::apply_wire_removal_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::SimpleWireRemoval { grade, frame_shift } => {
+            // A Frame Offset node must never be silently evaluated as its
+            // current frame by the single-frame dispatcher: only the temporal
+            // executor may supply the target-frame sample. A partial region is
+            // likewise refused because band geometry is in full-frame pixel
+            // coordinates.
+            if frame_shift.is_some() || !region.is_complete_image() {
+                return Ok(false);
+            }
+            match crate::simple_wire_removal::apply_simple_wire_removal_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            ) {
+                Ok(supported) => Ok(supported),
+                Err(crate::SimpleWireRemovalControlledError::Checkpoint(error)) => Err(error),
+                Err(crate::SimpleWireRemovalControlledError::ExtentMismatch { .. }) => Ok(false),
+            }
+        }
+        EffectRenderOp::RoughenEdges { grade } => {
+            crate::roughen_edges::apply_roughen_edges_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::EyedropperFill { grade } => {
+            crate::eyedropper_fill::apply_eyedropper_fill_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Twirl { grade } => crate::twirl::apply_twirl_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Offset { grade } => crate::offset::apply_offset_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Convolution { grade } => {
+            crate::convolution::apply_convolution_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::BrushStrokes { grade } => {
+            // Surface jitter is keyed by absolute raster coordinates.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::brush_strokes::apply_brush_strokes_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Bevel { grade } => crate::bevel::apply_bevel_f32_controlled(
+            working,
+            region.width as usize,
+            region.height as usize,
+            grade,
+            checkpoint,
+        ),
+        EffectRenderOp::Kaleidoscope { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::kaleidoscope::apply_kaleidoscope_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::MotionTile { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::motion_tile::apply_motion_tile_f32_controlled(
+                working,
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Posterize { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::Mosaic { grade } => {
+            // A tile-local origin would shift the grid and omit parts of edge blocks.
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::mosaic::apply_mosaic_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Threshold { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::Tint { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::Vibrance { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::Tritone { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply_rgb(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorEmboss { grade } => {
+            crate::color_emboss::apply_color_emboss_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Emboss { grade } => crate::emboss::apply_emboss_f32_controlled(
+            working,
+            width as usize,
+            height as usize,
+            *grade,
+            checkpoint,
+        ),
+        EffectRenderOp::DropShadow { grade } => {
+            crate::drop_shadow::apply_drop_shadow_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::ChannelMixer { grade } => {
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::DirectionalBlur { length, direction_degrees } => {
+            crate::directional_blur::apply_directional_blur_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                *length,
+                *direction_degrees,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::ShiftChannels { grade } => {
+            for chunk in working.chunks_mut(512) {
                 checkpoint()?;
                 for pixel in chunk {
-                    *pixel = [0.0, 0.0, 0.0, keyer.matte([pixel[0], pixel[1], pixel[2]])];
+                    if !crate::coverage::has_positive_coverage(pixel[3].clamp(0.0, 1.0)) {
+                        continue;
+                    }
+                    *pixel = grade.apply(*pixel);
                 }
             }
             Ok(true)
+        }
+        EffectRenderOp::ChromaKey { keyer } => crate::chroma_key::apply_selection_controlled(
+            working,
+            |rgba| keyer.matte([rgba[0], rgba[1], rgba[2]]),
+            checkpoint,
+        ),
+        EffectRenderOp::ChromaKeyWorkbook { keyer } => {
+            crate::chroma_key::apply_selection_controlled(
+                working,
+                |rgba| keyer.selection(rgba),
+                checkpoint,
+            )
         }
         EffectRenderOp::Qualifier { qualifier } => {
             crate::qualifier::apply_qualifier_rgba_f32_controlled(
@@ -956,33 +4105,29 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::GaussianBlur { radius } => {
-            let Some(radius) = valid_gaussian_radius(*radius) else {
+            let Ok(grade) = crate::GaussianBlurGrade::new(
+                *radius,
+                crate::BoxBlurDirection::HorizontalAndVertical,
+                1.,
+            ) else {
                 return Ok(false);
             };
-            if radius > 1.0e-4 {
-                gaussian_blur_rgba_f32_in_place_controlled(
-                    working.as_mut_slice(),
-                    width as usize,
-                    height as usize,
-                    radius,
-                    checkpoint,
-                )?;
-            }
-            Ok(true)
+            grade.apply_controlled(working, width as usize, height as usize, checkpoint)
+        }
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            grade.apply_controlled(working, width as usize, height as usize, checkpoint)
         }
         EffectRenderOp::Sharpen { amount } => {
-            let amount = amount.clamp(0.0, 2.0);
-            if amount > 1.0e-4 {
-                let blurred = gaussian_blur_rgba_f32_controlled(
-                    working,
-                    width as usize,
-                    height as usize,
-                    crate::effect::SHARPEN_BLUR_RADIUS_PIXELS,
-                    checkpoint,
-                )?;
-                apply_unsharp_mask_f32_controlled(working, &blurred, amount, checkpoint)?;
-            }
-            Ok(true)
+            let Some(grade) = crate::SharpenGrade::new(*amount) else {
+                return Ok(false);
+            };
+            crate::sharpen::apply_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )
         }
         EffectRenderOp::Vignette { intensity, feather } => {
             let intensity = intensity.clamp(0.0, 1.0);
@@ -993,8 +4138,17 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             }
             Ok(true)
         }
+        EffectRenderOp::VignetteControlled { grade } => {
+            crate::vignette::apply_vignette_f32_controlled(
+                working.as_mut_slice(),
+                region,
+                *grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
         EffectRenderOp::ChromaticAberration { amount } => {
-            if !region.complete_image && !region.is_full_frame() {
+            if !region.is_complete_image() {
                 return Ok(false);
             }
             let amount = amount.clamp(0.0, 1.0);
@@ -1004,11 +4158,234 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             }
             Ok(true)
         }
+        EffectRenderOp::PrismBlur { grade } => {
+            // The design's FullFrame requirement makes non-full calls
+            // unreachable in a planned graph; fail closed like the legacy op.
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::prism_blur::apply_prism_blur_f32_controlled(
+                working.as_mut_slice(),
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ShadowHighlight { grade } => {
+            // FullFrame requirement: a non-full region is unreachable in a
+            // planned graph; fail closed like the legacy op.
+            if !region.is_complete_image() {
+                return Ok(false);
+            }
+            crate::shadow_highlight::apply_shadow_highlight_f32_controlled(
+                working.as_mut_slice(),
+                width as usize,
+                height as usize,
+                *grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        // ShadowHighlightTemporal is intercepted and explicitly refused by the
+        // region wrapper; this unary fallback never executes it.
+        EffectRenderOp::ShadowHighlightTemporal { .. } => Ok(false),
+        EffectRenderOp::ColorCompressor { grade } => {
+            // COL-23 is a PixelLocal scalar point grade: every positive-
+            // coverage pixel goes through the shared 4096-pixel checkpointed
+            // helper (alpha gate, no scratch, no temporal read). The grade is
+            // always non-identity here because the builder emits it only then.
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
+        EffectRenderOp::GamutMapping { grade } => {
+            // CMT-07 is a PixelLocal scalar point pipeline: every positive-
+            // coverage pixel goes through the shared 4096-pixel checkpointed
+            // helper (alpha gate, no scratch, no temporal read). The grade is
+            // always non-identity here because the builder emits it only then.
+            apply_point_grade_rgba_f32_controlled(working, checkpoint, |rgb| grade.apply(rgb))?;
+            Ok(true)
+        }
         EffectRenderOp::Grain { amount } => {
             let amount = amount.clamp(0.0, 1.0);
             if amount > 1.0e-4 {
                 apply_grain_f32_region_controlled(working, region, amount, frame_seed, checkpoint)?;
             }
+            Ok(true)
+        }
+        EffectRenderOp::FilmGrain { grade } => {
+            crate::film_grain::apply_film_grain_f32_region_controlled(
+                working.as_mut_slice(),
+                region,
+                *grade,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::Highlight { grade } => {
+            crate::highlight::apply_highlight_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::LightLeak { grade } => {
+            crate::light_leak::apply_light_leak_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                frame_seed,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorDifferenceKey { grade } => {
+            crate::color_difference_key::apply_color_difference_key_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::CineonConverter { grade } => {
+            crate::cineon_converter::apply_cineon_converter_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ChromaticAdaptation { grade } => {
+            crate::chromatic_adaptation::apply_chromatic_adaptation_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::StarBurst { grade } => {
+            crate::star_burst::apply_star_burst_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorSpaceTransform { grade } => {
+            crate::color_space_transform::apply_color_space_transform_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::OcioColorSpaceTransform { .. } => Ok(false),
+        EffectRenderOp::AcesTransform { grade } => {
+            crate::aces_transform::apply_aces_transform_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::LightSweep { grade } => {
+            crate::light_sweep::apply_light_sweep_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::SolidComposite { grade } => {
+            crate::solid_composite::apply_solid_composite_f32_controlled(
+                working, grade, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Shape { grade } => {
+            crate::shape::apply_shape_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Beam { grade } => {
+            crate::beam::apply_beam_f32_controlled(working, width, height, grade, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::Strobe { grade } => {
+            crate::strobe::apply_strobe_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                grade,
+                checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::Invert { channels, blend_with_original } => {
+            for chunk in working.chunks_mut(4_096) {
+                checkpoint()?;
+                for pixel in chunk {
+                    if !has_positive_coverage(pixel[3].clamp(0.0, 1.0)) {
+                        continue;
+                    }
+                    *pixel =
+                        crate::invert::invert_rgba_f32(*pixel, *channels, *blend_with_original);
+                }
+            }
+            checkpoint()?;
+            Ok(true)
+        }
+        EffectRenderOp::BoxBlur { radius, iterations, direction, repeat_edge_pixels } => {
+            crate::box_blur::apply_box_blur_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                *radius,
+                *iterations,
+                *direction,
+                *repeat_edge_pixels,
+                checkpoint,
+            )
+        }
+        EffectRenderOp::UnsharpMask { gain, radius, threshold } => {
+            let Some(radius) = crate::unsharp_mask::unsharp_mask_kernel_radius(*radius) else {
+                return Ok(false);
+            };
+            if *gain <= crate::unsharp_mask::MIN_EFFECTIVE_GAIN {
+                return Ok(true);
+            }
+            let blurred = gaussian_blur_rgba_f32_controlled(
+                working,
+                width as usize,
+                height as usize,
+                radius,
+                checkpoint,
+            )?;
+            crate::unsharp_mask::apply_unsharp_mask_f32(working, &blurred, *gain, *threshold);
+            checkpoint()?;
             Ok(true)
         }
         EffectRenderOp::Crop { left, top, right, bottom } => {
@@ -1025,12 +4402,55 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             apply_crop_rgba_f32_region_controlled(working, region, bounds, checkpoint)?;
             Ok(true)
         }
-        EffectRenderOp::TemporalFrameBlend { .. } => Ok(false),
-        EffectRenderOp::Lut3D { lut, intensity } => {
-            lut.apply_rgba_f32_in_place_controlled(working, *intensity, checkpoint)?;
+        EffectRenderOp::CropControlled { grade } => {
+            // Zoom resamples the whole kept rectangle into the output frame,
+            // so a partial output region cannot produce complete pixels.
+            if grade.zoom() && !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::crop::apply_crop_f32_controlled(
+                working.as_mut_slice(),
+                region,
+                *grade,
+                checkpoint,
+            )?;
             Ok(true)
         }
-        EffectRenderOp::Custom { .. } => Ok(false),
+        EffectRenderOp::TemporalFrameBlend { .. }
+        | EffectRenderOp::TemporalFrameResample { .. }
+        | EffectRenderOp::TemporalGrain { .. }
+        | EffectRenderOp::MotionBlur { .. }
+        | EffectRenderOp::MotionDeblur { .. }
+        | EffectRenderOp::MotionInterpolate { .. }
+        | EffectRenderOp::Deflicker { .. } => Ok(false),
+        EffectRenderOp::Lut3D { lut, intensity, options } => {
+            lut.apply_rgba_f32_in_place_with_options_controlled(
+                working, *intensity, *options, checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => {
+            lut.apply_rgba_f32_with_input_shaping(working, 1.0, *sqrt_input, checkpoint)?;
+            Ok(true)
+        }
+        // Mask path geometry is prepared by the region dispatcher so it can
+        // distinguish a geometry error from an execution checkpoint.
+        EffectRenderOp::MaskPathStroke { .. }
+        | EffectRenderOp::ContourLights { .. }
+        | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::PointTrails { .. }
+        | EffectRenderOp::MotionWarp { .. }
+        | EffectRenderOp::LightRays { .. }
+        | EffectRenderOp::AdvancedLightning { .. }
+        | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::Liquify { .. }
+        | EffectRenderOp::DeadPixelFixer { .. }
+        | EffectRenderOp::FilmDamage { .. }
+        | EffectRenderOp::Custom { .. }
+        | EffectRenderOp::LumaKeyMatte { .. }
+        | EffectRenderOp::QualifierKeyer { .. }
+        | EffectRenderOp::ThreeWayColor { .. }
+        | EffectRenderOp::IntegratedColor { .. } => Ok(false),
     }
 }
 
@@ -1373,6 +4793,11 @@ fn apply_point_grade_rgba_f32_controlled<E>(
     checkpoint: &mut impl FnMut() -> Result<(), E>,
     grade: impl Fn([f32; 3]) -> [f32; 3],
 ) -> Result<(), E> {
+    // Point grades are bandwidth bound: measured on a 1280x720 frame they run at
+    // 300-890 MP/s, i.e. already at the single-thread DRAM stream rate, so
+    // splitting the frame across cores buys nothing and the per-call thread
+    // spawn costs more than it saves (channel mixer regressed 1.4 ms -> 3.1 ms).
+    // The 4096-pixel chunks exist purely for cancellation checkpoints.
     for chunk in buffer.chunks_mut(4_096) {
         checkpoint()?;
         for pixel in chunk {
@@ -1436,12 +4861,25 @@ fn valid_gaussian_radius(radius: f32) -> Option<f32> {
 }
 
 fn gaussian_blur_rgba8(input: &[u8], width: usize, height: usize, radius: f32) -> Vec<u8> {
+    match crate::GaussianBlurGrade::new(radius, crate::BoxBlurDirection::HorizontalAndVertical, 1.0)
+    {
+        Ok(grade) => gaussian_blur_rgba8_controlled(input, width, height, grade),
+        Err(_) => input.to_vec(),
+    }
+}
+
+fn gaussian_blur_rgba8_controlled(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+) -> Vec<u8> {
     let required_len = width.saturating_mul(height).saturating_mul(4);
-    if radius <= 1.0e-4 || required_len == 0 || input.len() != required_len {
+    if grade.kernel().is_identity() || required_len == 0 || input.len() != required_len {
         return input.to_vec();
     }
 
-    let float_input = input
+    let mut float_input = input
         .chunks_exact(4)
         .map(|pixel| {
             [
@@ -1452,12 +4890,13 @@ fn gaussian_blur_rgba8(input: &[u8], width: usize, height: usize, radius: f32) -
             ]
         })
         .collect::<Vec<_>>();
-    gaussian_blur_rgba_f32(&float_input, width, height, radius)
-        .into_iter()
-        .flat_map(|pixel| pixel.map(unit_to_u8))
-        .collect()
+    if !crate::gaussian_blur_frame_f32(&mut float_input, width, height, grade) {
+        return input.to_vec();
+    }
+    float_input.into_iter().flat_map(|pixel| pixel.map(unit_to_u8)).collect()
 }
 
+#[cfg(test)]
 fn gaussian_blur_rgba_f32(
     input: &[[f32; 4]],
     width: usize,
@@ -1472,6 +4911,21 @@ fn gaussian_blur_rgba_f32(
     }
 }
 
+#[cfg(test)]
+fn gaussian_blur_rgba_f32_by_grade(
+    input: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+) -> Vec<[f32; 4]> {
+    match gaussian_blur_rgba_f32_controlled_by_grade(input, width, height, grade, &mut || {
+        Ok::<(), Infallible>(())
+    }) {
+        Ok(output) => output,
+        Err(never) => match never {},
+    }
+}
+
 fn gaussian_blur_rgba_f32_controlled<E>(
     input: &[[f32; 4]],
     width: usize,
@@ -1479,66 +4933,36 @@ fn gaussian_blur_rgba_f32_controlled<E>(
     radius: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
+    let Ok(grade) =
+        crate::GaussianBlurGrade::new(radius, crate::BoxBlurDirection::HorizontalAndVertical, 1.0)
+    else {
+        checkpoint()?;
+        return Ok(input.to_vec());
+    };
+    gaussian_blur_rgba_f32_controlled_by_grade(input, width, height, grade, checkpoint)
+}
+
+fn gaussian_blur_rgba_f32_controlled_by_grade<E>(
+    input: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Vec<[f32; 4]>, E> {
     checkpoint()?;
     let mut output = input.to_vec();
     checkpoint()?;
-    gaussian_blur_rgba_f32_in_place_controlled(
-        output.as_mut_slice(),
-        width,
-        height,
-        radius,
-        checkpoint,
-    )?;
+    grade.apply_controlled(&mut output, width, height, checkpoint)?;
     Ok(output)
 }
 
-fn gaussian_blur_rgba_f32_in_place_controlled<E>(
-    pixels: &mut [[f32; 4]],
-    width: usize,
-    height: usize,
-    radius: f32,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
-    checkpoint()?;
-    if radius <= 1.0e-4 || width == 0 || height == 0 || pixels.len() != width * height {
-        return Ok(());
-    }
-
-    for chunk in pixels.chunks_mut(4_096) {
-        checkpoint()?;
-        for pixel in chunk {
-            let alpha = pixel[3].clamp(0.0, 1.0);
-            pixel[0] *= alpha;
-            pixel[1] *= alpha;
-            pixel[2] *= alpha;
-            pixel[3] = alpha;
-        }
-    }
-    let mut scratch = vec![[0.0; 4]; pixels.len()];
-    checkpoint()?;
-
-    let kernel = gaussian_fractional_box_kernel(radius);
-    for _ in 0..GAUSSIAN_BOX_PASS_COUNT {
-        apply_fractional_box_blur_pass_controlled(
-            pixels,
-            &mut scratch,
-            width,
-            height,
-            kernel,
-            checkpoint,
-        )?;
-    }
-
-    unpremultiply_rgba_controlled(pixels, checkpoint)
-}
-
 #[derive(Debug, Clone, Copy)]
-struct FractionalBoxKernel {
-    whole_radius: usize,
-    edge_weight: f32,
+pub(crate) struct FractionalBoxKernel {
+    pub(crate) whole_radius: usize,
+    pub(crate) edge_weight: f32,
 }
 
-fn gaussian_fractional_box_kernel(radius: f32) -> FractionalBoxKernel {
+pub(crate) fn gaussian_fractional_box_kernel(radius: f32) -> FractionalBoxKernel {
     let sigma = radius / 3.0;
     let target_pass_variance = sigma * sigma / GAUSSIAN_BOX_PASS_COUNT as f32;
     let whole_radius = (((1.0 + 12.0 * target_pass_variance).sqrt() - 1.0) * 0.5).floor() as usize;
@@ -1573,130 +4997,6 @@ pub(crate) fn gaussian_blur_input_halo(radius: f32) -> Option<u32> {
     let per_pass = kernel.whole_radius.checked_add(usize::from(kernel.edge_weight > 0.0))?;
     u32::try_from(per_pass.checked_mul(GAUSSIAN_BOX_PASS_COUNT)?).ok()
 }
-
-fn apply_fractional_box_blur_pass_controlled<E>(
-    pixels: &mut [[f32; 4]],
-    scratch: &mut [[f32; 4]],
-    width: usize,
-    height: usize,
-    kernel: FractionalBoxKernel,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
-    let radius = kernel.whole_radius;
-    let edge_weight = kernel.edge_weight;
-    if radius == 0 && edge_weight <= f32::EPSILON {
-        return checkpoint();
-    }
-
-    // Keep the sliding accumulator wider than the stored frame. ROI execution
-    // deliberately replaces pixels outside the exact finite halo with zero.
-    // A Float32 accumulator can retain cancellation residue from those
-    // irrelevant pixels and make a cropped result differ from the same pixels
-    // in a full-frame execution. Float64 accumulation keeps that residue below
-    // the final Float32 rounding threshold without changing the public working
-    // precision or the admitted halo.
-    let normalization =
-        1.0 / (radius.saturating_mul(2).saturating_add(1) as f64 + 2.0 * f64::from(edge_weight));
-    for y in 0..height {
-        checkpoint()?;
-        let row_start = y * width;
-        let mut sum = [0.0_f64; 4];
-        for offset in -(radius as isize)..=radius as isize {
-            let sample_x = offset.clamp(0, width as isize - 1) as usize;
-            add_rgba(&mut sum, pixels[row_start + sample_x]);
-        }
-        for x in 0..width {
-            let left_edge =
-                (x as isize - radius as isize - 1).clamp(0, width as isize - 1) as usize;
-            let right_edge =
-                (x as isize + radius as isize + 1).clamp(0, width as isize - 1) as usize;
-            let mut weighted = sum;
-            add_scaled_rgba(&mut weighted, pixels[row_start + left_edge], edge_weight);
-            add_scaled_rgba(&mut weighted, pixels[row_start + right_edge], edge_weight);
-            scratch[row_start + x] = weighted.map(|channel| (channel * normalization) as f32);
-            let remove_x = (x as isize - radius as isize).clamp(0, width as isize - 1) as usize;
-            let add_x = (x as isize + radius as isize + 1).clamp(0, width as isize - 1) as usize;
-            subtract_rgba(&mut sum, pixels[row_start + remove_x]);
-            add_rgba(&mut sum, pixels[row_start + add_x]);
-        }
-    }
-
-    for x in 0..width {
-        checkpoint()?;
-        let mut sum = [0.0_f64; 4];
-        for offset in -(radius as isize)..=radius as isize {
-            let sample_y = offset.clamp(0, height as isize - 1) as usize;
-            add_rgba(&mut sum, scratch[sample_y * width + x]);
-        }
-        for y in 0..height {
-            let upper_edge =
-                (y as isize - radius as isize - 1).clamp(0, height as isize - 1) as usize;
-            let lower_edge =
-                (y as isize + radius as isize + 1).clamp(0, height as isize - 1) as usize;
-            let mut weighted = sum;
-            add_scaled_rgba(&mut weighted, scratch[upper_edge * width + x], edge_weight);
-            add_scaled_rgba(&mut weighted, scratch[lower_edge * width + x], edge_weight);
-            pixels[y * width + x] = weighted.map(|channel| (channel * normalization) as f32);
-            let remove_y = (y as isize - radius as isize).clamp(0, height as isize - 1) as usize;
-            let add_y = (y as isize + radius as isize + 1).clamp(0, height as isize - 1) as usize;
-            subtract_rgba(&mut sum, scratch[remove_y * width + x]);
-            add_rgba(&mut sum, scratch[add_y * width + x]);
-        }
-    }
-    checkpoint()
-}
-
-fn add_rgba(sum: &mut [f64; 4], pixel: [f32; 4]) {
-    for channel in 0..4 {
-        sum[channel] += f64::from(pixel[channel]);
-    }
-}
-
-fn add_scaled_rgba(sum: &mut [f64; 4], pixel: [f32; 4], scale: f32) {
-    for channel in 0..4 {
-        sum[channel] += f64::from(pixel[channel]) * f64::from(scale);
-    }
-}
-
-fn subtract_rgba(sum: &mut [f64; 4], pixel: [f32; 4]) {
-    for channel in 0..4 {
-        sum[channel] -= f64::from(pixel[channel]);
-    }
-}
-
-fn unpremultiply_rgba_controlled<E>(
-    pixels: &mut [[f32; 4]],
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
-    for chunk in pixels.chunks_mut(4_096) {
-        checkpoint()?;
-        for pixel in chunk {
-            *pixel = straight_rgba_from_premultiplied(*pixel);
-        }
-    }
-    checkpoint()
-}
-
-fn apply_unsharp_mask_f32_controlled<E>(
-    buffer: &mut [[f32; 4]],
-    blurred: &[[f32; 4]],
-    amount: f32,
-    checkpoint: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
-    for (buffer_chunk, blurred_chunk) in buffer.chunks_mut(4_096).zip(blurred.chunks(4_096)) {
-        checkpoint()?;
-        for (pixel, softened) in buffer_chunk.iter_mut().zip(blurred_chunk) {
-            if !has_positive_coverage(pixel[3].clamp(0.0, 1.0)) {
-                continue;
-            }
-            for channel in 0..3 {
-                pixel[channel] += (pixel[channel] - softened[channel]) * amount;
-            }
-        }
-    }
-    checkpoint()
-}
-
 fn apply_vignette_f32_region_controlled<E>(
     buffer: &mut [[f32; 4]],
     region: EffectRasterRegion,
@@ -1739,8 +5039,8 @@ fn apply_chromatic_aberration_f32_controlled<E>(
     amount: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
-    let mut output = input.to_vec();
     checkpoint()?;
+    let mut output = input.to_vec();
     let width = region.width as usize;
     let height = region.height as usize;
     let center_x = region.frame_width.saturating_sub(1) as f32 * 0.5;
@@ -1758,68 +5058,31 @@ fn apply_chromatic_aberration_f32_controlled<E>(
             let dy = region.y as f32 + y as f32 - center_y;
             let distance = ((dx * dx + dy * dy).sqrt() / center_x.max(center_y).max(1.0)).min(1.0);
             let shift = maximum_shift * distance;
-            output[index][0] = sample_premultiplied_channel_f32(
-                input,
-                width,
-                height,
-                x as f32 + shift,
-                y as f32,
-                0,
-            );
-            output[index][1] =
-                sample_premultiplied_channel_f32(input, width, height, x as f32, y as f32, 1);
-            output[index][2] = sample_premultiplied_channel_f32(
-                input,
-                width,
-                height,
-                x as f32 - shift,
-                y as f32,
-                2,
-            );
+            let row = &input[y * width..(y + 1) * width];
+            output[index][0] = sample_associated_row_channel(row, x as f32 + shift, 0);
+            let alpha = input[index][3].clamp(0.0, 1.0);
+            output[index][1] = (input[index][1] * alpha) / alpha;
+            output[index][2] = sample_associated_row_channel(row, x as f32 - shift, 2);
         }
     }
     checkpoint()?;
     Ok(output)
 }
 
-fn sample_premultiplied_channel_f32(
-    input: &[[f32; 4]],
-    width: usize,
-    height: usize,
-    x: f32,
-    y: f32,
-    channel: usize,
-) -> f32 {
-    let x = x.clamp(0.0, width.saturating_sub(1) as f32);
-    let y = y.clamp(0.0, height.saturating_sub(1) as f32);
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(width.saturating_sub(1));
-    let y1 = (y0 + 1).min(height.saturating_sub(1));
-    let fraction_x = x - x0 as f32;
-    let fraction_y = y - y0 as f32;
-    let sample = |sample_x: usize, sample_y: usize| {
-        let pixel = input[sample_y * width + sample_x];
-        let alpha = pixel[3].clamp(0.0, 1.0);
-        (pixel[channel] * alpha, alpha)
-    };
-    let (top_left, alpha_top_left) = sample(x0, y0);
-    let (top_right, alpha_top_right) = sample(x1, y0);
-    let (bottom_left, alpha_bottom_left) = sample(x0, y1);
-    let (bottom_right, alpha_bottom_right) = sample(x1, y1);
-    let interpolate = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let premultiplied = interpolate(
-        interpolate(top_left, top_right, fraction_x),
-        interpolate(bottom_left, bottom_right, fraction_x),
-        fraction_y,
-    );
-    let alpha = interpolate(
-        interpolate(alpha_top_left, alpha_top_right, fraction_x),
-        interpolate(alpha_bottom_left, alpha_bottom_right, fraction_x),
-        fraction_y,
-    );
+// Legacy aberration has no vertical displacement. Keep its two-tap arithmetic
+// and the sampled pair's own coverage, independent of the central pixel.
+fn sample_associated_row_channel(row: &[[f32; 4]], x: f32, channel: usize) -> f32 {
+    let x = x.clamp(0.0, (row.len() - 1) as f32);
+    let left = x as usize;
+    let right = (left + 1).min(row.len() - 1);
+    let fraction = x - left as f32;
+    let alpha_left = row[left][3].clamp(0.0, 1.0);
+    let alpha_right = row[right][3].clamp(0.0, 1.0);
+    let a = row[left][channel] * alpha_left;
+    let b = row[right][channel] * alpha_right;
+    let alpha = alpha_left + (alpha_right - alpha_left) * fraction;
     if has_positive_coverage(alpha) {
-        premultiplied / alpha
+        (a + (b - a) * fraction) / alpha
     } else {
         0.0
     }
@@ -2005,7 +5268,7 @@ fn apply_grain(buffer: &mut [u8], width: usize, height: usize, amount: f32, fram
     }
 }
 
-fn blend_mode_rgb(mode: BlendMode, base: [f32; 3], blend: [f32; 3]) -> [f32; 3] {
+pub(crate) fn blend_mode_rgb(mode: BlendMode, base: [f32; 3], blend: [f32; 3]) -> [f32; 3] {
     match mode {
         BlendMode::Hue => set_lum(set_sat(blend, sat(base)), lum(base)),
         BlendMode::Saturation => set_lum(set_sat(base, sat(blend)), lum(base)),
@@ -2033,7 +5296,7 @@ fn blend_mode_rgb(mode: BlendMode, base: [f32; 3], blend: [f32; 3]) -> [f32; 3] 
     }
 }
 
-fn blend_mode_channel(mode: BlendMode, base: f32, blend: f32) -> f32 {
+pub(crate) fn blend_mode_channel(mode: BlendMode, base: f32, blend: f32) -> f32 {
     match mode {
         BlendMode::Normal | BlendMode::Dissolve => blend,
         BlendMode::Multiply => base * blend,
@@ -2130,7 +5393,7 @@ fn blend_mode_channel(mode: BlendMode, base: f32, blend: f32) -> f32 {
     }
 }
 
-fn lum(c: [f32; 3]) -> f32 {
+pub(crate) fn lum(c: [f32; 3]) -> f32 {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
 }
 
@@ -2139,14 +5402,22 @@ fn clip_color(c: [f32; 3]) -> [f32; 3] {
     let n = c[0].min(c[1]).min(c[2]);
     let x = c[0].max(c[1]).max(c[2]);
     if n < 0.0 {
-        let t = l / (l - n);
+        let span = l - n;
+        if span <= 0.0 {
+            return [l.clamp(0.0, 1.0); 3];
+        }
+        let t = l / span;
         [
             (l + (c[0] - l) * t),
             (l + (c[1] - l) * t),
             (l + (c[2] - l) * t),
         ]
     } else if x > 1.0 {
-        let t = (1.0 - l) / (x - l);
+        let span = x - l;
+        if span <= 0.0 {
+            return [l.clamp(0.0, 1.0); 3];
+        }
+        let t = (1.0 - l) / span;
         [
             (l + (c[0] - l) * t),
             (l + (c[1] - l) * t),
@@ -2158,15 +5429,20 @@ fn clip_color(c: [f32; 3]) -> [f32; 3] {
 }
 
 fn set_lum(c: [f32; 3], target_lum: f32) -> [f32; 3] {
+    // A neutral color has no chroma to preserve. Shifting it arithmetically
+    // can round just outside the gamut, leaving a zero span for clipping.
+    if c[0] == c[1] && c[1] == c[2] {
+        return [target_lum.clamp(0.0, 1.0); 3];
+    }
     let d = target_lum - lum(c);
     clip_color([c[0] + d, c[1] + d, c[2] + d])
 }
 
-fn sat(c: [f32; 3]) -> f32 {
+pub(crate) fn sat(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
-fn set_sat(c: [f32; 3], target_sat: f32) -> [f32; 3] {
+pub(crate) fn set_sat(c: [f32; 3], target_sat: f32) -> [f32; 3] {
     let mut result = c;
     let mut idx: [usize; 3] = [0, 1, 2];
     idx.sort_by(|&a, &b| c[a].partial_cmp(&c[b]).unwrap_or(std::cmp::Ordering::Equal));
@@ -2560,7 +5836,7 @@ mod tests {
             &mut rgba8,
             1,
             1,
-            &EffectRenderOp::GaussianBlur { radius: 201.0 },
+            &EffectRenderOp::GaussianBlur { radius: 30001.0 },
             0,
         )
         .expect_err("out-of-contract radius must fail closed");
@@ -2580,6 +5856,246 @@ mod tests {
             &EffectRenderOp::GaussianBlur { radius: f32::NAN },
             0,
         ));
+    }
+
+    fn gaussian_test_grade(
+        radius: f32,
+        direction: crate::BoxBlurDirection,
+        repeat_edge_pixels: f32,
+    ) -> crate::GaussianBlurGrade {
+        crate::GaussianBlurGrade::new(radius, direction, repeat_edge_pixels)
+            .expect("valid Gaussian blur test grade")
+    }
+
+    #[test]
+    fn gaussian_controlled_directions_spread_only_along_selected_axes() {
+        const WIDTH: usize = 7;
+        const HEIGHT: usize = 7;
+        const CENTER: usize = HEIGHT / 2 * WIDTH + WIDTH / 2;
+        let mut input = vec![[0.0_f32; 4]; WIDTH * HEIGHT];
+        input[CENTER] = [0.8, 0.25, 0.5, 1.0];
+        let grade = |direction| gaussian_test_grade(3.5, direction, 1.0);
+        let both = gaussian_blur_rgba_f32_by_grade(
+            &input,
+            WIDTH,
+            HEIGHT,
+            grade(crate::BoxBlurDirection::HorizontalAndVertical),
+        );
+        let horizontal = gaussian_blur_rgba_f32_by_grade(
+            &input,
+            WIDTH,
+            HEIGHT,
+            grade(crate::BoxBlurDirection::Horizontal),
+        );
+        let vertical = gaussian_blur_rgba_f32_by_grade(
+            &input,
+            WIDTH,
+            HEIGHT,
+            grade(crate::BoxBlurDirection::Vertical),
+        );
+
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let index = y * WIDTH + x;
+                if y != HEIGHT / 2 {
+                    assert_eq!(horizontal[index][3], 0.0);
+                } else if x != WIDTH / 2 {
+                    assert!(horizontal[index][3] > 0.0);
+                }
+                if x != WIDTH / 2 {
+                    assert_eq!(vertical[index][3], 0.0);
+                } else if y != HEIGHT / 2 {
+                    assert!(vertical[index][3] > 0.0);
+                }
+                if x != WIDTH / 2 && y != HEIGHT / 2 {
+                    assert!(both[index][3] > 0.0);
+                }
+            }
+        }
+        assert_ne!(both, horizontal);
+        assert_ne!(both, vertical);
+        assert_ne!(horizontal, vertical);
+        assert_eq!(both, gaussian_blur_rgba_f32(&input, WIDTH, HEIGHT, 3.5));
+    }
+
+    #[test]
+    fn gaussian_controlled_repeat_edge_pixels_is_continuous_across_the_border() {
+        const SIZE: usize = 9;
+        let constant = [[0.25_f32, 0.5, 0.75, 1.0]; SIZE * SIZE];
+        let center = SIZE / 2 * SIZE + SIZE / 2;
+        let output = |repeat| {
+            gaussian_blur_rgba_f32_by_grade(
+                &constant,
+                SIZE,
+                SIZE,
+                gaussian_test_grade(3.0, crate::BoxBlurDirection::HorizontalAndVertical, repeat),
+            )
+        };
+        let zero = output(0.0);
+        let quarter = output(0.25);
+        let half = output(0.5);
+        let three_quarters = output(0.75);
+        let one = output(1.0);
+        let border_alpha =
+            [&zero, &quarter, &half, &three_quarters, &one].map(|pixels| pixels[0][3]);
+        for pair in border_alpha.windows(2) {
+            assert!(pair[0] < pair[1], "repeat weight must change continuously");
+        }
+        assert!(border_alpha[0] > 0.0);
+        assert!((border_alpha[4] - 1.0).abs() <= 1.0e-6);
+        let just_below_half = output(0.49);
+        let just_above_half = output(0.51);
+        assert!(just_below_half[0][3] < just_above_half[0][3]);
+        assert!(just_above_half[0][3] - just_below_half[0][3] < 0.02);
+        for pixels in [&zero, &quarter, &half, &three_quarters, &one] {
+            for channel in 0..4 {
+                assert!((pixels[center][channel] - constant[center][channel]).abs() <= 1.0e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_controlled_huge_radius_preserves_constant_fields_in_every_direction() {
+        let input = vec![[1.75_f32, 0.25, -0.5, 0.4]; 5 * 5];
+        for direction in [
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            crate::BoxBlurDirection::Horizontal,
+            crate::BoxBlurDirection::Vertical,
+        ] {
+            for repeat_edge_pixels in [0.0, 0.5, 1.0] {
+                let output = gaussian_blur_rgba_f32_by_grade(
+                    &input,
+                    5,
+                    5,
+                    gaussian_test_grade(30_000.0, direction, repeat_edge_pixels),
+                );
+                for pixel in &output {
+                    assert!(pixel.iter().all(|channel| channel.is_finite()));
+                }
+                if repeat_edge_pixels == 1.0 {
+                    for pixel in output {
+                        for (actual, expected) in pixel.into_iter().zip([1.75, 0.25, -0.5, 0.4]) {
+                            assert!((actual - expected).abs() <= 2.0e-4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_controlled_legacy_defaults_match_legacy_outputs_bitwise() {
+        let float_input = (0..7 * 5)
+            .map(|index| {
+                let value = index as f32 / 35.0;
+                [value, 1.0 - value, value * 0.5, 0.25 + value * 0.75]
+            })
+            .collect::<Vec<_>>();
+        let legacy_float = gaussian_blur_rgba_f32(&float_input, 7, 5, 3.5);
+        let controlled_float = gaussian_blur_rgba_f32_by_grade(
+            &float_input,
+            7,
+            5,
+            gaussian_test_grade(3.5, crate::BoxBlurDirection::HorizontalAndVertical, 1.0),
+        );
+        assert_eq!(legacy_float.len(), controlled_float.len());
+        for (legacy, controlled) in legacy_float.iter().zip(&controlled_float) {
+            for channel in 0..4 {
+                assert_eq!(legacy[channel].to_bits(), controlled[channel].to_bits());
+            }
+        }
+
+        let byte_input =
+            (0..9 * 6 * 4).map(|index| ((index * 53 + 17) % 251) as u8).collect::<Vec<_>>();
+        assert_eq!(
+            gaussian_blur_rgba8(&byte_input, 9, 6, 2.25),
+            gaussian_blur_rgba8_controlled(
+                &byte_input,
+                9,
+                6,
+                gaussian_test_grade(2.25, crate::BoxBlurDirection::HorizontalAndVertical, 1.0,),
+            )
+        );
+    }
+
+    #[test]
+    fn gaussian_controlled_rgba8_executes_direction_and_repeat_edge_weight() {
+        const WIDTH: usize = 9;
+        const HEIGHT: usize = 9;
+        const CENTER: usize = HEIGHT / 2 * WIDTH + WIDTH / 2;
+        let mut impulse = vec![0_u8; WIDTH * HEIGHT * 4];
+        impulse[CENTER * 4..CENTER * 4 + 4].copy_from_slice(&[220, 100, 40, 255]);
+        let run = |mut pixels: Vec<u8>, direction, repeat| {
+            apply_render_op(
+                &mut pixels,
+                WIDTH as u32,
+                HEIGHT as u32,
+                &EffectRenderOp::GaussianBlurControlled {
+                    grade: gaussian_test_grade(2.0, direction, repeat),
+                },
+                0,
+            )
+            .expect("valid controlled Gaussian blur");
+            pixels
+        };
+        let horizontal = run(impulse.clone(), crate::BoxBlurDirection::Horizontal, 1.0);
+        let vertical = run(impulse.clone(), crate::BoxBlurDirection::Vertical, 1.0);
+        let both = run(
+            impulse.clone(),
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            1.0,
+        );
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let alpha = |pixels: &[u8]| pixels[(y * WIDTH + x) * 4 + 3];
+                if y != HEIGHT / 2 {
+                    assert_eq!(alpha(&horizontal), 0);
+                }
+                if x != WIDTH / 2 {
+                    assert_eq!(alpha(&vertical), 0);
+                }
+            }
+        }
+        assert!(horizontal[(HEIGHT / 2 * WIDTH + WIDTH / 2 - 1) * 4 + 3] > 0);
+        assert!(vertical[((HEIGHT / 2 - 1) * WIDTH + WIDTH / 2) * 4 + 3] > 0);
+        assert!(both[((HEIGHT / 2 - 1) * WIDTH + WIDTH / 2 - 1) * 4 + 3] > 0);
+        assert_ne!(horizontal, vertical);
+        assert_ne!(both, horizontal);
+        assert_ne!(both, vertical);
+
+        let field = [200_u8, 100, 50, 255].repeat(WIDTH * HEIGHT);
+        let opaque = run(
+            field.clone(),
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            1.0,
+        );
+        let transparent_edges = run(
+            field.clone(),
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            0.0,
+        );
+        assert_eq!(opaque, field);
+        assert_eq!(opaque[CENTER * 4 + 3], 255);
+        assert_eq!(transparent_edges[CENTER * 4 + 3], 255);
+        assert!(transparent_edges[3] < 255);
+        assert_ne!(opaque, transparent_edges);
+    }
+
+    #[test]
+    fn gaussian_controlled_handles_empty_and_mismatched_buffers() {
+        let grade = gaussian_test_grade(2.0, crate::BoxBlurDirection::HorizontalAndVertical, 1.0);
+        assert!(gaussian_blur_rgba_f32_by_grade(&[], 0, 0, grade).is_empty());
+        assert!(gaussian_blur_rgba8_controlled(&[], 0, 0, grade).is_empty());
+        let mismatch = vec![[0.25_f32; 4]; 3];
+        assert_eq!(
+            gaussian_blur_rgba_f32_by_grade(&mismatch, 2, 2, grade),
+            mismatch
+        );
+        let mismatched_bytes = vec![1_u8, 2, 3, 4, 5];
+        assert_eq!(
+            gaussian_blur_rgba8_controlled(&mismatched_bytes, 2, 2, grade),
+            mismatched_bytes
+        );
     }
 
     #[test]
@@ -3132,6 +6648,7 @@ mod tests {
                 ops: vec![EffectRenderOp::Lut3D {
                     lut: Arc::new(crate::PreparedLut3D::new(lut)),
                     intensity: 1.0,
+                    options: Default::default(),
                 }],
             },
             0,
@@ -3177,6 +6694,7 @@ mod tests {
         let supported = apply_render_op_f32_region_controlled(
             &mut region_pixels,
             EffectRasterRegion::new(4, 4, 2, 1, 2, 2),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
             &EffectRenderOp::Crop { left: 0.25, top: 0.25, right: 0.25, bottom: 0.25 },
             0,
             &mut || Ok::<(), Infallible>(()),
@@ -3205,6 +6723,185 @@ mod tests {
             error,
             EffectExecutionError::InvalidRenderParameter { op: "crop", parameter: "insets" }
         ));
+    }
+
+    #[test]
+    fn crop_controlled_rgba8_is_rejected_and_requires_float32() {
+        let grade =
+            crate::CropGrade::new(0.25, 0.25, 0.25, 0.25, true, 5.0).expect("valid CropGrade");
+        let error = apply_render_op(
+            &mut vec![255, 255, 255, 255],
+            1,
+            1,
+            &EffectRenderOp::CropControlled { grade },
+            0,
+        )
+        .expect_err("RGBA8 must not execute controlled Crop");
+
+        assert!(matches!(
+            error,
+            EffectExecutionError::InvalidRenderParameter {
+                op: "crop_controlled",
+                parameter: "requires_float32",
+            }
+        ));
+    }
+
+    #[test]
+    fn exposure_grade_rgba8_is_rejected_and_requires_float32() {
+        let neutral = crate::ExposureStage::new(0.0, 0.0, 1.0).expect("neutral exposure stage");
+        let grade = crate::ExposureGrade::new(
+            crate::ExposureChannels::Master,
+            crate::ExposureStage::new(1.0, 0.0, 1.0).expect("exposed master stage"),
+            neutral,
+            neutral,
+            neutral,
+            false,
+        )
+        .expect("valid exposure grade");
+        let error = apply_render_op(
+            &mut vec![255, 255, 255, 255],
+            1,
+            1,
+            &EffectRenderOp::ExposureGrade { grade },
+            0,
+        )
+        .expect_err("RGBA8 must not execute the Float32 exposure grade");
+
+        assert!(matches!(
+            error,
+            EffectExecutionError::InvalidRenderParameter {
+                op: "exposure_grade",
+                parameter: "requires_float32",
+            }
+        ));
+    }
+
+    #[test]
+    fn crop_controlled_zoom_refuses_partial_regions_without_writing() {
+        let grade =
+            crate::CropGrade::new(0.25, 0.25, 0.25, 0.25, true, 5.0).expect("valid CropGrade");
+        let source = vec![[0.2, 0.4, 0.6, 1.0]; 4];
+        let mut region_pixels = source.clone();
+
+        let supported = apply_render_op_f32_region_controlled(
+            &mut region_pixels,
+            EffectRasterRegion::new(4, 4, 1, 1, 2, 2),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &EffectRenderOp::CropControlled { grade },
+            0,
+            &mut || Ok::<(), Infallible>(()),
+        )
+        .expect("refuse partial-region zoom Crop");
+
+        assert!(!supported);
+        assert_eq!(region_pixels, source);
+    }
+
+    #[test]
+    fn crop_controlled_partial_feather_uses_complete_frame_edges() {
+        let grade = crate::CropGrade::new(0.0, 0.0, 0.0, 0.0, false, 3.0).expect("valid CropGrade");
+        let op = EffectRenderOp::CropControlled { grade };
+        let source = (0..16)
+            .map(|index| {
+                let x = (index % 4) as f32;
+                let y = (index / 4) as f32;
+                [0.1 + x * 0.05, 0.2 + y * 0.04, 0.3, 0.5]
+            })
+            .collect::<Vec<_>>();
+        let mut whole_frame = source.clone();
+        assert!(apply_render_op_f32_region_controlled(
+            &mut whole_frame,
+            EffectRasterRegion::new(4, 4, 0, 0, 4, 4),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &op,
+            0,
+            &mut || Ok::<(), Infallible>(()),
+        )
+        .expect("whole-frame feathered Crop"));
+        let mut region = source[5..7].to_vec();
+        region.extend_from_slice(&source[9..11]);
+        let supported = apply_render_op_f32_region_controlled(
+            &mut region,
+            EffectRasterRegion::new(4, 4, 1, 1, 2, 2),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &op,
+            0,
+            &mut || Ok::<(), Infallible>(()),
+        )
+        .expect("partial-region feathered Crop");
+
+        assert!(supported);
+        for (index, pixel) in region.iter().enumerate() {
+            let source_index = 5 + (index / 2) * 4 + (index % 2);
+            assert_eq!(pixel[..3], source[source_index][..3]);
+            assert_eq!(*pixel, whole_frame[source_index]);
+            assert!((pixel[3] - 0.25).abs() <= 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn crop_controlled_checkpoints_cover_dispatch_entry_and_each_output_row() {
+        let grade = crate::CropGrade::new(0.0, 0.0, 0.0, 0.0, true, 2.0).expect("valid CropGrade");
+        let mut pixels = vec![[0.3, 0.5, 0.7, 1.0]; 12];
+        let mut checkpoints = 0;
+        let mut checkpoint = || {
+            checkpoints += 1;
+            Ok::<(), Infallible>(())
+        };
+
+        let supported = apply_render_op_f32_region_controlled(
+            &mut pixels,
+            EffectRasterRegion::new(4, 3, 0, 0, 4, 3),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &EffectRenderOp::CropControlled { grade },
+            0,
+            &mut checkpoint,
+        )
+        .expect("checkpointed Crop");
+
+        assert!(supported);
+        // One dispatcher entry check, one kernel planning check, then one
+        // cooperative check per output row.
+        assert_eq!(checkpoints, 1 + 1 + 3);
+    }
+
+    #[test]
+    fn crop_controlled_zero_controls_match_legacy_f32_crop() {
+        fn apply(pixels: &mut Vec<[f32; 4]>, op: &EffectRenderOp) -> bool {
+            apply_render_op_f32_region_controlled(
+                pixels,
+                EffectRasterRegion::new(4, 4, 0, 0, 4, 4),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                op,
+                0,
+                &mut || Ok::<(), Infallible>(()),
+            )
+            .expect("execute f32 Crop")
+        }
+
+        let legacy = EffectRenderOp::Crop { left: 0.25, top: 0.25, right: 0.25, bottom: 0.25 };
+        let grade =
+            crate::CropGrade::new(0.25, 0.25, 0.25, 0.25, false, 0.0).expect("valid CropGrade");
+        let controlled = EffectRenderOp::CropControlled { grade };
+        let source = (0..16)
+            .map(|index| {
+                let x = (index % 4) as f32;
+                let y = (index / 4) as f32;
+                [0.05 + x * 0.07, 0.11 + y * 0.09, 0.2 + (x + y) * 0.05, 1.0]
+            })
+            .collect::<Vec<_>>();
+        let mut legacy_pixels = source.clone();
+        let mut controlled_pixels = source;
+
+        assert!(apply(&mut legacy_pixels, &legacy));
+        assert!(apply(&mut controlled_pixels, &controlled));
+
+        assert_eq!(legacy_pixels, controlled_pixels);
+        assert_eq!(
+            legacy_pixels.iter().filter(|pixel| pixel[3] == 1.0).count(),
+            4
+        );
     }
 }
 

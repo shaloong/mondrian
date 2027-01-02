@@ -240,6 +240,8 @@ fn video_asset_with_picture(
             picture,
             frame_rate: Rational::new(25, 1),
             frame_rate_proven: true,
+            source_timecode: None,
+            production: Default::default(),
             pixel_format,
             pixel_format_proven,
             color_range: DecodedVideoRange::Limited,
@@ -275,7 +277,17 @@ fn static_decode_slot_follows_frozen_asset_kind_not_path_extension() {
         video_asset_with_sampling_evidence(path, Some(ColorSpace::Rec709), true, 8, true);
     let config = proxy_config(root.join("proxy"));
     let context = color_context();
-    for kind in [AssetKind::Video, AssetKind::StillImage] {
+    use mondrian_core::SourceSampleTarget;
+    let zero = SourceSampleTarget::covering(TimelineTime::ZERO);
+    let timed = SourceSampleTarget::strict_predecessor(TimelineTime::new(4, 24).unwrap());
+    let preroll = SourceSampleTarget::covering(TimelineTime::new(-1, 24).unwrap());
+    for (kind, source_sample, physical) in [
+        (AssetKind::Video, zero, zero),
+        (AssetKind::StillImage, zero, zero),
+        (AssetKind::Video, timed, timed),
+        (AssetKind::StillImage, timed, zero),
+        (AssetKind::StillImage, preroll, zero),
+    ] {
         asset.kind = kind.clone();
         let PreviewMediaSourceOutcome::Ready(resolved) =
             resolve_preview_media_source(PreviewMediaSourceRequest {
@@ -283,7 +295,7 @@ fn static_decode_slot_follows_frozen_asset_kind_not_path_extension() {
                 color_space_override: None,
                 alpha_interpretation: AlphaInterpretation::Straight,
                 picture_overrides: Default::default(),
-                source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+                source_sample,
                 input_color: &context,
                 prefer_proxy: false,
                 request_missing_proxy_generation: false,
@@ -300,6 +312,7 @@ fn static_decode_slot_follows_frozen_asset_kind_not_path_extension() {
             resolved.key.decode.source().is_still_image(),
             kind == AssetKind::StillImage
         );
+        assert_eq!(resolved.key.source_sample(), physical);
         let picture = resolved.key.original_picture.expect("admitted original source");
         assert_eq!(picture.fingerprint, asset.source_fingerprint().unwrap());
         assert_eq!(

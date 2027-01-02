@@ -2336,6 +2336,8 @@ fn export_resource_policy(
         effect_cache_entries: (effect_cache_entries / cache_divisor).max(1),
         effect_cache_bytes: (effect_cache_bytes / cache_divisor).max(1),
         effect_working_bytes: active_effect_cpu_working_bytes(class, effect_working_bytes),
+        clean_plate_backing_bytes: ExportExecutionResourcePolicy::default()
+            .clean_plate_backing_bytes,
         effect_gpu_working_bytes: effect_working_bytes,
         temporal_working_source_bytes: match class {
             MachineResourceClass::BelowMinimum => 0,

@@ -190,7 +190,7 @@ impl FfmpegChild {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let child = command.spawn()?;
+        let child = mondrian_core::native_child_launch::ordinary(|| command.spawn())?;
         #[allow(unused_mut)]
         let mut owner = Self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -349,6 +349,23 @@ pub const MASK_PROP_INVERT: &str = "invert";
 pub const MASK_PROP_MASK_OP: &str = "mask_op";
 pub const MASK_PROP_SHAPE: &str = "shape";
 
+/// How an enabled clip mask participates in the render graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskParticipation {
+    /// Available to effects and included in the clip's coverage stack.
+    #[default]
+    ClipCoverage,
+    /// Available to effects by author identity, outside the clip's coverage stack.
+    EffectOnly,
+}
+
+impl MaskParticipation {
+    fn is_clip_coverage(&self) -> bool {
+        *self == Self::ClipCoverage
+    }
+}
+
 /// A single mask component on a clip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -361,6 +378,9 @@ pub struct MaskComponent {
     /// Scalar animatable properties (feather, opacity, expansion, invert, mask_op).
     pub properties: PropertyBag,
     pub enabled: bool,
+    /// Which parts of the render graph may use this enabled mask.
+    #[serde(default, skip_serializing_if = "MaskParticipation::is_clip_coverage")]
+    pub participation: MaskParticipation,
     pub locked: bool,
     pub shape_animation_enabled: bool,
     /// Last completed recomputable tracking lineage, when shape keys were
@@ -376,6 +396,7 @@ impl PartialEq for MaskComponent {
             && self.shape_keyframes == other.shape_keyframes
             && self.properties == other.properties
             && self.enabled == other.enabled
+            && self.participation == other.participation
             && self.locked == other.locked
             && self.shape_animation_enabled == other.shape_animation_enabled
             && self.tracking == other.tracking
@@ -482,10 +503,16 @@ impl MaskComponent {
             .into(),
             properties,
             enabled: true,
+            participation: MaskParticipation::ClipCoverage,
             locked: false,
             shape_animation_enabled: false,
             tracking: None,
         }
+    }
+
+    /// Whether this mask contributes to the clip's final picture coverage.
+    pub fn applies_clip_coverage(&self) -> bool {
+        self.enabled && self.participation == MaskParticipation::ClipCoverage
     }
 
     pub fn shape_keyframes(&self) -> &[MaskShapeKeyframe] {
@@ -743,46 +770,42 @@ impl MaskComponent {
         Ok(true)
     }
 
+    /// Resolve shape geometry without evaluating opacity, feather or other
+    /// coverage controls. Held geometry is borrowed so time-dependent consumers
+    /// can reuse derived data for every sample that shares a key.
+    pub fn shape_at(&self, time: TimelineTime) -> std::borrow::Cow<'_, MaskShape> {
+        use std::borrow::Cow;
+        let keys = &self.shape_keyframes;
+        let Some(first) = keys.first() else {
+            return Cow::Owned(MaskShape::default());
+        };
+        if !self.shape_animation_enabled || time <= first.time {
+            return Cow::Borrowed(&first.shape);
+        }
+        // Keys are strictly ordered. An exact key owns its outgoing segment.
+        let end = keys.partition_point(|key| key.time <= time);
+        let left = &keys[end - 1];
+        if left.time == time || left.interpolation == MaskShapeInterpolation::Hold {
+            return Cow::Borrowed(&left.shape);
+        }
+        let Some(right) = keys.get(end) else {
+            return Cow::Borrowed(&left.shape);
+        };
+        let duration = right.time.checked_sub(left.time).map(TimelineTime::to_f64).unwrap_or(0.);
+        let elapsed = time.checked_sub(left.time).map(TimelineTime::to_f64).unwrap_or(0.);
+        let fraction = if duration > 0. {
+            (elapsed / duration) as f32
+        } else {
+            0.
+        };
+        interpolate_shape(&left.shape, &right.shape, fraction)
+            .map(Cow::Owned)
+            .unwrap_or_else(|| Cow::Borrowed(&left.shape))
+    }
+
     /// Evaluate the mask properties at a given time.
     pub fn evaluate_at(&self, time: TimelineTime) -> MaskEvaluation {
-        let shape = if self.shape_keyframes.is_empty() {
-            MaskShape::default()
-        } else if !self.shape_animation_enabled
-            || self.shape_keyframes.len() == 1
-            || time <= self.shape_keyframes[0].time
-        {
-            self.shape_keyframes[0].shape.clone()
-        } else if time
-            >= self.shape_keyframes.last().map(|key| key.time).unwrap_or(TimelineTime::ZERO)
-        {
-            self.shape_keyframes.last().map(|key| key.shape.clone()).unwrap_or_default()
-        } else {
-            let mut result = self.shape_keyframes[0].shape.clone();
-            for pair in self.shape_keyframes.windows(2) {
-                let t0 = pair[0].time;
-                let t1 = pair[1].time;
-                if time >= t0 && time <= t1 {
-                    result = match pair[0].interpolation {
-                        MaskShapeInterpolation::Hold => pair[0].shape.clone(),
-                        MaskShapeInterpolation::Linear => {
-                            let duration =
-                                t1.checked_sub(t0).map(TimelineTime::to_f64).unwrap_or(0.0);
-                            let elapsed =
-                                time.checked_sub(t0).map(TimelineTime::to_f64).unwrap_or(0.0);
-                            let fraction = if duration > 0.0 {
-                                (elapsed / duration) as f32
-                            } else {
-                                0.0
-                            };
-                            interpolate_shape(&pair[0].shape, &pair[1].shape, fraction)
-                                .unwrap_or_else(|| pair[0].shape.clone())
-                        }
-                    };
-                    break;
-                }
-            }
-            result
-        };
+        let shape = self.shape_at(time).into_owned();
 
         let feather = self
             .properties
@@ -1010,6 +1033,7 @@ impl crate::AuthoringFootprint for MaskComponent {
             shape_keyframes,
             properties,
             enabled: _,
+            participation: _,
             locked: _,
             shape_animation_enabled: _,
             tracking,
@@ -1201,6 +1225,30 @@ mod tests {
     }
 
     #[test]
+    fn mask_participation_preserves_legacy_json_and_round_trips_effect_only() {
+        let legacy = MaskComponent::new("Window".into(), MaskEvaluation::default());
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("participation").is_none());
+        let decoded: MaskComponent = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(decoded, legacy);
+        assert!(decoded.applies_clip_coverage());
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy_json);
+
+        let mut geometry = legacy.clone();
+        geometry.participation = MaskParticipation::EffectOnly;
+        let json = serde_json::to_value(&geometry).unwrap();
+        assert_eq!(json["participation"], "effect_only");
+        let decoded: MaskComponent = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, geometry);
+        assert_ne!(decoded, legacy);
+        assert!(!decoded.applies_clip_coverage());
+        assert_eq!(
+            decoded.evaluate_at(TimelineTime::ZERO),
+            legacy.evaluate_at(TimelineTime::ZERO)
+        );
+    }
+
+    #[test]
     fn mask_component_partial_eq_includes_animation_toggle() {
         let kf = MaskEvaluation::default();
         let a = MaskComponent::new("A".into(), kf);
@@ -1265,6 +1313,30 @@ mod tests {
         } else {
             panic!("expected Rectangle");
         }
+    }
+
+    #[test]
+    fn mask_shape_hold_yields_to_the_authored_key_at_its_exact_time() {
+        let rectangle = MaskShape::default();
+        let ellipse = |x| MaskShape::Ellipse {
+            center: Vec2::new(x, 0.5),
+            radii: Vec2::splat(0.25),
+        };
+        let mut mask = MaskComponent::new(
+            "M1".into(),
+            MaskEvaluation { shape: rectangle.clone(), ..Default::default() },
+        );
+        mask.set_shape_animation_enabled(true, TimelineTime::ZERO).unwrap();
+        let time = |ticks, rate| TimelineTime::new(ticks, rate).unwrap();
+        mask.write_shape(time(1, 3), ellipse(0.25), MaskShapeInterpolation::Linear)
+            .unwrap();
+        mask.write_shape(time(2, 3), ellipse(0.75), MaskShapeInterpolation::Hold)
+            .unwrap();
+
+        assert_eq!(mask.evaluate_at(time(999, 3000)).shape, rectangle);
+        assert_eq!(mask.evaluate_at(time(1000, 3000)).shape, ellipse(0.25));
+        assert_eq!(mask.evaluate_at(time(1, 2)).shape, ellipse(0.5));
+        assert_eq!(mask.evaluate_at(time(2, 3)).shape, ellipse(0.75));
     }
 
     #[test]

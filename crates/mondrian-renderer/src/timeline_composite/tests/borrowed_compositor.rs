@@ -242,6 +242,7 @@ fn borrowed_ordered_compositor_matches_independent_pixels_and_resident_owner() {
             working_float_view(fixture.source.rgba_f32()),
             &graph,
             0,
+            mondrian_effects::IDENTITY_AFFINE,
             test_color_runtime(space),
             &mut EffectProcessorControl::uncancelled(),
         )
@@ -301,6 +302,7 @@ impl CompositeInput {
             frame_seed: 17,
         };
         let media = |opacity, endpoint| crate::TimelineMediaPlan {
+            analysis: None,
             placement: placement(endpoint),
             asset_id: mondrian_core::AssetId::new(),
             color_space_override: None,
@@ -472,6 +474,7 @@ fn owned_complete_input_preserves_order_aliases_exact_time_roi_and_explicit_alph
         working_float_view(fixture.source.rgba_f32()),
         &graph,
         0,
+        mondrian_effects::IDENTITY_AFFINE,
         test_color_runtime(space),
         &mut EffectProcessorControl::uncancelled(),
     )
@@ -522,6 +525,7 @@ fn borrowed_compositor_admits_transition_capacity_without_copying_the_source() {
                 working_float_view(fixture.source.rgba_f32()),
                 &graph,
                 0,
+                mondrian_effects::IDENTITY_AFFINE,
                 test_color_runtime(space),
                 &mut EffectProcessorControl::uncancelled(),
             )
@@ -606,6 +610,7 @@ fn borrowed_compositor_inherits_original_ocio_for_adjustment_domains() {
                 working_float_view(fixture.source.rgba_f32()),
                 &graph,
                 0,
+                mondrian_effects::IDENTITY_AFFINE,
                 test_color_runtime(space),
                 &mut EffectProcessorControl::uncancelled(),
             )
@@ -734,6 +739,7 @@ fn borrowed_compositor_reuses_original_nested_instances_and_retires_them_on_stop
             working_float_view(fixture.source.rgba_f32()),
             &graph,
             0,
+            mondrian_effects::IDENTITY_AFFINE,
             test_color_runtime(space),
             &mut EffectProcessorControl::uncancelled(),
         )
@@ -765,6 +771,7 @@ fn borrowed_compositor_reuses_original_nested_instances_and_retires_them_on_stop
         working_float_view(fixture.source.rgba_f32()),
         &graph,
         0,
+        mondrian_effects::IDENTITY_AFFINE,
         test_color_runtime(space),
         &mut EffectProcessorControl::new(&mut checkpoint),
     )
@@ -785,6 +792,7 @@ fn borrowed_compositor_reuses_original_nested_instances_and_retires_them_on_stop
         working_float_view(fixture.source.rgba_f32()),
         &graph,
         0,
+        mondrian_effects::IDENTITY_AFFINE,
         test_color_runtime(space),
         &mut EffectProcessorControl::uncancelled(),
     )
@@ -797,4 +805,90 @@ fn borrowed_compositor_reuses_original_nested_instances_and_retires_them_on_stop
     assert_eq!(session.diagnostics().cache_entries, 0);
     session.retire_processor_resources();
     assert_eq!(facts.dropped.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn borrowed_compositor_scene_lighting_tracks_the_original_layer_after_grow_bounds() {
+    use mondrian_core::{SceneLightFalloff, SceneLightSample, SceneLightSource};
+    use mondrian_effects::{
+        EffectRenderOp, GlassChannel, GlassEffectLight, GlassGrade, GlassMaterial, GrowBoundsGrade,
+        SceneLighting,
+    };
+    let grade = GlassGrade::new(
+        GlassChannel::Alpha,
+        0.,
+        0.,
+        0.,
+        100.,
+        [1.; 3],
+        GlassEffectLight::Distant { direction_degrees: 0., height: 100. },
+        GlassMaterial {
+            ambient: 0.,
+            diffuse: 100.,
+            specular: 0.,
+            roughness: 0.1,
+            metal: 0.,
+        },
+        true,
+    )
+    .unwrap();
+    let light = Arc::new(
+        SceneLighting::freeze(&[SceneLightSample {
+            source: SceneLightSource::Point {
+                position: [0.5, 0.5, 1.0],
+                falloff: SceneLightFalloff::None,
+            },
+            ..Default::default()
+        }])
+        .unwrap(),
+    );
+    let graph = |pad| {
+        let mut ops = vec![];
+        if pad {
+            ops.push(EffectRenderOp::GrowBounds { grade: GrowBoundsGrade::new(1.0).unwrap() });
+        }
+        ops.push(EffectRenderOp::Glass { grade, lighting: None, projection: None });
+        compile_reference_effect_graph(&EffectRenderPlan { ops })
+            .unwrap()
+            .bind_scene_lighting(Some(&light), None)
+    };
+
+    let space = WorkingColorSpace::LinearRec709;
+    let mut scratch = TimelineCompositeScratch::default();
+    let mut layers = fixture(&scratch, space);
+    layers.pass = graph(false);
+    let mut render = |padded| {
+        layers.identity = graph(padded);
+        let resident = composite_timeline_elements_color_frame(
+            3,
+            2,
+            &layers.elements(),
+            TimelineCompositeOptions::default(),
+            test_color_runtime(space),
+            &mut scratch,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        let mut session = EffectExecutionSession::default();
+        session.bind_generation(92);
+        let borrowed = apply_effect_graph_f32(
+            &mut session,
+            &mut scratch.color_execution,
+            working_float_view(layers.source.rgba_f32()),
+            &register(&layers),
+            0,
+            mondrian_effects::IDENTITY_AFFINE,
+            test_color_runtime(space),
+            &mut EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        assert_eq!(borrowed.pixels(), resident.rgba_f32().data);
+        borrowed.pixels().to_vec()
+    };
+    let unpadded = render(false);
+    assert!(unpadded[0][0] > unpadded[2][0]);
+    // Transparent padding leaves every original flat-surface sample fixed.
+    // A transform translated once by the final bounds and again at the
+    // illumination stage moves the point light and breaks this equality.
+    assert_eq!(render(true), unpadded);
 }

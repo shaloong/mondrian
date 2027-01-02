@@ -29,6 +29,7 @@ fn borrowed_raster_keeps_its_reference_and_rejects_equal_area_shape_mismatch() {
         &graph,
         17,
         crate::EffectProcessorInputRegion::FullFrame,
+        &[],
         &mut 0,
         &mut EffectProcessorControl::uncancelled(),
     )
@@ -50,6 +51,7 @@ fn borrowed_raster_keeps_its_reference_and_rejects_equal_area_shape_mismatch() {
         &graph,
         17,
         crate::EffectProcessorInputRegion::FullFrame,
+        &[],
         &mut 0,
         &mut EffectProcessorControl::uncancelled(),
     )
@@ -1180,7 +1182,7 @@ fn whole_layout_action_matches_images_across_scalar_shapes_and_shared_branches()
             kind: EffectGraphNodeKind::MaskCombine {
                 left: id(3),
                 right: id(4),
-                mask_op: crate::mask::MaskOp::Add,
+                mask_op: crate::MaskCombineMode::Coverage(crate::mask::MaskOp::Add),
             },
         },
         EffectGraphNode {
@@ -1194,7 +1196,12 @@ fn whole_layout_action_matches_images_across_scalar_shapes_and_shared_branches()
         },
         EffectGraphNode {
             id: id(7),
-            kind: EffectGraphNodeKind::MatteMix { base: id(1), graded: id(2), matte: id(3) },
+            kind: EffectGraphNodeKind::MatteMix {
+                base: id(1),
+                graded: id(2),
+                matte: id(3),
+                amount: 1.0,
+            },
         },
         EffectGraphNode {
             id: id(8),
@@ -1296,6 +1303,290 @@ fn whole_layout_action_matches_images_across_scalar_shapes_and_shared_branches()
             );
         }
     }
+}
+
+#[test]
+fn spatial_layout_and_pixels_share_signed_growth_sampling_and_support() {
+    let nominal = EffectFrameExtent::new(8, 6);
+    let extent = EffectFrameExtent::new(3, 2);
+    let origin = [-2, 7];
+    let base = || {
+        image(
+            origin,
+            extent,
+            vec![[1.5, 0.5, 0.25, 1.0]; 6],
+            ColorFrameAlpha::StraightCoverage,
+        )
+    };
+    let support = super::image_values::rectangular_support(
+        extent,
+        origin,
+        nominal,
+        ImageSampling::UNIT_SQUARE,
+    )
+    .unwrap();
+    for input in [base().with_support(support).unwrap(), base()] {
+        for (op, dimensions, shifted) in [
+            (
+                EffectRenderOp::GrowBounds { grade: crate::GrowBoundsGrade::new(2.0).unwrap() },
+                (7, 6),
+                [-4, 5],
+            ),
+            (
+                EffectRenderOp::DetailPreservingUpscale {
+                    grade: crate::DetailPreservingUpscaleGrade::new(
+                        200.0,
+                        0.0,
+                        0.0,
+                        Default::default(),
+                    )
+                    .unwrap(),
+                },
+                (6, 4),
+                [-4, 6],
+            ),
+        ] {
+            let graph = linear(vec![
+                op,
+                EffectRenderOp::ChromaticAberration { amount: 0.25 },
+            ]);
+            let mut control = EffectProcessorControl::uncancelled();
+            let expected = query(
+                &mut session(1024 * 1024),
+                Some(input.layout()),
+                &graph,
+                nominal,
+                &mut control,
+            )
+            .unwrap();
+            let actual = execute(
+                &mut session(1024 * 1024),
+                Some(&input),
+                &graph,
+                nominal,
+                &mut control,
+            )
+            .unwrap();
+            let output = EffectFrameExtent::new(dimensions.0, dimensions.1);
+            assert_eq!(actual.layout(), expected);
+            assert_eq!(expected.raster(), Some((output, shifted)));
+            assert_eq!(expected.sampling(), input.layout().sampling());
+            assert_eq!(
+                expected.support().is_some(),
+                input.layout().support().is_some()
+            );
+            if let Some(support) = expected.support() {
+                assert_eq!(
+                    support,
+                    super::image_values::rectangular_support(
+                        output,
+                        shifted,
+                        nominal,
+                        expected.sampling()
+                    )
+                    .unwrap()
+                );
+            }
+        }
+    }
+}
+
+fn map_graph(amount: f32) -> Arc<CompiledEffectGraph> {
+    let grade = crate::VectorBlurGrade::new(
+        crate::VectorBlurType::Natural,
+        amount,
+        0.,
+        0.,
+        crate::VectorBlurProperty::Red,
+        0.,
+        [0.25, 0.5, 0.25],
+    )
+    .unwrap();
+    let mut builder = crate::EffectGraphBuilderState::new();
+    let primary = builder.current_output();
+    let auxiliary = builder.append_external_input(
+        7,
+        format(ColorFrameAlpha::StraightCoverage),
+        crate::EffectColorDomainContract::SCENE_LINEAR,
+    );
+    let output = builder.add_auxiliary_effect_with_role(
+        primary,
+        auxiliary,
+        EffectRenderOp::VectorBlur { grade },
+        crate::AuxiliaryRole::Map,
+    );
+    builder.set_current_output(output);
+    compile_reference_render_graph(builder.finish()).expect("independent map slot")
+}
+
+#[test]
+fn optional_map_layout_matches_the_kernel_for_associated_inputs_and_noop_grades() {
+    let extent = EffectFrameExtent::new(3, 2);
+    // The frame entry point declares the whole viewport as known support.
+    // Supply exactly that metadata to the independent, pixel-free query.
+    let support = crate::EffectImageSupport::rectangular_raster(
+        extent,
+        [0, 0],
+        extent,
+        ImageSampling::UNIT_SQUARE,
+    )
+    .unwrap();
+    let input = image(
+        [0, 0],
+        extent,
+        vec![[0.25, 0.125, 0.0, 0.5]; 6],
+        ColorFrameAlpha::PremultipliedFloat,
+    )
+    .with_support(support)
+    .unwrap();
+    let primary = input.image().unwrap().0.view();
+    let map = image(
+        [0, 0],
+        extent,
+        vec![[0.5, 0., 0., 1.]; 6],
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let binding = crate::AuxiliaryFloatInput {
+        slot: 7,
+        raster: crate::AuxiliaryFloatFrame::new(
+            map.image().unwrap().0.view(),
+            crate::AuxiliaryPolicy::MATCH_PRIMARY,
+        ),
+    };
+    for (amount, alpha) in [
+        (0.0, ColorFrameAlpha::PremultipliedFloat),
+        (5.0, ColorFrameAlpha::StraightCoverage),
+    ] {
+        let graph = map_graph(amount);
+        let mut control = EffectProcessorControl::uncancelled();
+        let mut bank = session(1024 * 1024);
+        let expected = bank
+            .query_compiled_image_layout_f32_with_auxiliary(
+                Some(input.layout()),
+                extent,
+                primary.format(),
+                primary.sampling(),
+                &graph,
+                37,
+                &[binding.into()],
+                &mut control,
+            )
+            .unwrap();
+        let actual = bank
+            .execute_compiled_image_coverage_from_frame_f32_with_auxiliary(
+                primary,
+                &graph,
+                37,
+                crate::EffectProcessorInputRegion::FullFrame,
+                &[binding],
+                &mut control,
+            )
+            .unwrap()
+            .into_complete();
+        assert_eq!(expected.format().alpha(), alpha);
+        assert_eq!(expected.support(), Some(support));
+        assert_eq!(actual.layout(), expected);
+        let pixel = actual.image().unwrap().0.pixels()[0];
+        let red = if amount == 0.0 { 0.25 } else { 0.5 };
+        assert!((pixel[0] - red).abs() < 1e-6, "{pixel:?}");
+    }
+}
+
+#[test]
+fn complete_image_and_layout_reject_duplicate_slots_before_dispatch() {
+    let extent = EffectFrameExtent::new(2, 1);
+    let input = image(
+        [0, 0],
+        extent,
+        vec![[0.25, 0.125, 0.0, 0.5]; 2],
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let primary = input.image().unwrap().0.view();
+    let binding = crate::AuxiliaryFloatInput {
+        slot: 7,
+        raster: crate::AuxiliaryFloatFrame::new(primary, crate::AuxiliaryPolicy::MATCH_PRIMARY),
+    };
+    let layout = crate::AuxiliaryFloatLayout::from(binding);
+    let graph = map_graph(5.);
+    let mut bank = session(1024 * 1024);
+    let mut control = EffectProcessorControl::uncancelled();
+    let query = bank
+        .query_compiled_image_layout_f32_with_auxiliary(
+            Some(input.layout()),
+            extent,
+            primary.format(),
+            primary.sampling(),
+            &graph,
+            37,
+            &[layout; 2],
+            &mut control,
+        )
+        .unwrap_err();
+    let render = bank
+        .execute_compiled_image_coverage_from_frame_f32_with_auxiliary(
+            primary,
+            &graph,
+            37,
+            crate::EffectProcessorInputRegion::FullFrame,
+            &[binding; 2],
+            &mut control,
+        )
+        .unwrap_err();
+    for err in [query, render] {
+        assert!(matches!(
+            err,
+            EffectFloatExecutionError::AuxiliaryInput(
+                crate::EffectExecutionError::InvalidAuxiliaryFrame {
+                    slot: 7,
+                    reason: "duplicate_slot"
+                }
+            )
+        ));
+    }
+    let wrong_size = crate::AuxiliaryFloatLayout { extent: EffectFrameExtent::new(1, 1), ..layout };
+    assert!(matches!(
+        bank.query_compiled_image_layout_f32_with_auxiliary(
+            Some(input.layout()),
+            extent,
+            primary.format(),
+            primary.sampling(),
+            &graph,
+            37,
+            &[wrong_size],
+            &mut control,
+        ),
+        Err(EffectFloatExecutionError::AuxiliaryInput(
+            crate::EffectExecutionError::InvalidAuxiliaryFrame {
+                slot: 7,
+                reason: "resolution_mismatch"
+            }
+        ))
+    ));
+}
+
+#[test]
+fn complete_spatial_image_is_distinct_from_a_tile_of_the_same_size() {
+    use crate::adjustment::{apply_render_op_f32_region_controlled, EffectRasterRegion};
+    let mut pixels = vec![[1.0, 0.5, 0.0, 1.0]; 16];
+    let mut apply = |region| {
+        apply_render_op_f32_region_controlled(
+            &mut pixels,
+            region,
+            ImageSampling::UNIT_SQUARE,
+            &EffectRenderOp::ChromaticAberration { amount: 0.5 },
+            0,
+            &mut || Ok::<(), ()>(()),
+        )
+        .unwrap()
+    };
+    assert!(!apply(EffectRasterRegion::new(8, 8, 1, 1, 4, 4)));
+    assert!(apply(EffectRasterRegion::complete_image(
+        8,
+        8,
+        [-1, 1],
+        4,
+        4
+    )));
 }
 
 #[test]
@@ -1823,7 +2114,7 @@ fn complete_masks_and_grade_mattes_use_signed_alignment_and_original_alpha_laws(
                     kind: EffectGraphNodeKind::MaskCombine {
                         left: EffectGraphNodeId(1),
                         right: EffectGraphNodeId(2),
-                        mask_op: op,
+                        mask_op: crate::MaskCombineMode::Coverage(op),
                     },
                 },
                 source(4, picture.clone()),
@@ -1864,6 +2155,7 @@ fn complete_masks_and_grade_mattes_use_signed_alignment_and_original_alpha_laws(
                     base: EffectGraphNodeId(1),
                     graded: EffectGraphNodeId(2),
                     matte: EffectGraphNodeId(3),
+                    amount: 1.0,
                 },
             },
         ],
@@ -2135,9 +2427,9 @@ fn aligned_mask_and_matte_kernels_match_narrow_inputs_on_signed_rasters() {
                 compact,
             ));
             let kind = if mode < 4 {
-                ScalarImageJoin::Masks(op)
+                ScalarImageJoin::Masks(crate::MaskCombineMode::Coverage(op))
             } else if mode == 9 {
-                ScalarImageJoin::Matte
+                ScalarImageJoin::Matte { amount: 1.0 }
             } else {
                 ScalarImageJoin::Mask { invert: mode == 8, op }
             };
@@ -2172,4 +2464,162 @@ fn aligned_mask_and_matte_kernels_match_narrow_inputs_on_signed_rasters() {
             );
         }
     }
+}
+
+#[test]
+fn motion_warp_uses_the_actual_complete_image_and_charges_one_snapshot() {
+    let extent = EffectFrameExtent::new(32, 16);
+    let nominal = EffectFrameExtent::new(65, 49);
+    let grade = MotionWarpGrade::reframe([0., 0., 1., 1.], [0.25, 0., 0.75, 1.]).unwrap();
+    let op = EffectRenderOp::MotionWarp { grade: Arc::new(grade) };
+    assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 1);
+    assert_eq!(
+        crate::adjustment::render_op_tile_scratch_bytes(&op, 32, 16),
+        0
+    );
+    let graph = linear(vec![op]);
+    let input = image(
+        [-5, 4],
+        extent,
+        vec![[2., -0.3, 0.12, 0.5]; 512],
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let run = |bytes| {
+        execute(
+            &mut session(bytes),
+            Some(&input),
+            &graph,
+            nominal,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+    };
+    let bytes = input.retained_bytes() * 3;
+    assert!(
+        matches!(run(bytes-1),Err(EffectFloatExecutionError::WorkingSetBudgetExceeded{required_bytes,budget_bytes})
+         if required_bytes==budget_bytes+1)
+    );
+    let frame = run(bytes).unwrap();
+    assert_eq!(frame.layout().raster(), Some((extent, [-5, 4])));
+    let pixels = frame.image().unwrap().0.pixels();
+    assert_eq!(pixels[0], [0.; 4]);
+    assert_eq!(pixels[8], [2., -0.3, 0.12, 0.5]);
+    assert_eq!(pixels[24], [0.; 4]);
+}
+
+fn point_trails_op() -> EffectRenderOp {
+    use crate::tracking::{
+        trajectories::{PointSample, PointSeeds, PointTracks, TrackRequest},
+        PointMatch, PointTrackingSettings,
+    };
+    let time = TimelineTime::new(0, 1).unwrap();
+    let sample = PointSample {
+        time,
+        observations: Box::new([PointMatch::Tracked {
+            position: [8.5 / 32., 12.5 / 32.],
+            confidence: 1.,
+            round_trip_error_px: 0.,
+        }]),
+    };
+    let request = TrackRequest {
+        reference: 0,
+        seeds: PointSeeds::Automatic(1),
+        matching: PointTrackingSettings::default(),
+    };
+    let tracks: PointTracks = serde_json::from_value(serde_json::json!({
+        "request": request, "raster": [32, 32], "samples": [sample],
+    }))
+    .unwrap();
+    EffectRenderOp::PointTrails {
+        grade: Arc::new(PointTrailsGrade::new(&tracks, time, 0).unwrap().unwrap()),
+    }
+}
+
+#[test]
+fn point_trails_charge_tile_scratch_once_on_the_grown_raster() {
+    let extent = EffectFrameExtent::new(32, 32);
+    let graph = linear(vec![
+        EffectRenderOp::GrowBounds { grade: GrowBoundsGrade::new(2.).unwrap() },
+        point_trails_op(),
+    ]);
+    let budget = estimate_compiled_float_raster_working_bytes(&graph, extent, &[]).unwrap();
+    // One input raster, one grown raster, one marker and 3x3 tile words.
+    assert_eq!(budget, (32 * 32 + 36 * 36) * 16 + 48 + 9 * 4);
+    let data = vec![[0.; 4]; 32 * 32];
+    let input = EffectFloatFrameView::new(
+        extent,
+        format(ColorFrameAlpha::StraightCoverage),
+        ImageSampling::UNIT_SQUARE,
+        &data,
+    );
+    let run = |bytes| {
+        session(bytes).apply_compiled_rgba_f32(
+            input,
+            &graph,
+            0,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+    };
+    assert!(
+        matches!(run(budget-1),Err(EffectFloatExecutionError::AuxiliaryInput(
+        EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded {required_bytes,..}
+    )) if required_bytes==budget)
+    );
+    let result = run(budget).unwrap();
+    assert_eq!(result.extent(), EffectFrameExtent::new(36, 36));
+    assert_eq!(result.pixels()[14 * 36 + 10], [0., 0.85, 1., 1.]);
+}
+
+#[test]
+fn point_trails_complete_image_respects_signed_placement_and_live_scratch() {
+    let nominal = EffectFrameExtent::new(32, 32);
+    let extent = EffectFrameExtent::new(20, 20);
+    let graph = linear(vec![point_trails_op()]);
+    let input = image(
+        [-3, 4],
+        extent,
+        vec![[0.; 4]; 400],
+        ColorFrameAlpha::StraightCoverage,
+    );
+    // The caller retains the complete image while a private copy is drawn.
+    let bytes = 2 * input.retained_bytes() + 48 + 4 * 4;
+    let run = |limit| {
+        execute(
+            &mut session(limit),
+            Some(&input),
+            &graph,
+            nominal,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+    };
+    assert!(
+        matches!(run(bytes-1),Err(EffectFloatExecutionError::WorkingSetBudgetExceeded{required_bytes,budget_bytes})
+        if required_bytes==budget_bytes+1)
+    );
+    let result = run(bytes).unwrap();
+    assert_eq!(result.layout().raster(), Some((extent, [-3, 4])));
+    assert_eq!(
+        result.image().unwrap().0.pixels()[8 * 20 + 11],
+        [0., 0.85, 1., 1.]
+    );
+    assert_eq!(input.image().unwrap().0.pixels()[8 * 20 + 11], [0.; 4]);
+}
+
+#[test]
+fn point_trails_recover_the_full_origin_after_two_odd_resizes() {
+    let extent = EffectFrameExtent::new(32, 32);
+    let enlarge = || EffectRenderOp::DetailPreservingUpscale {
+        grade: DetailPreservingUpscaleGrade::new(103., 0., 0., UpscaleAlpha::Bilinear).unwrap(),
+    };
+    let graph = linear(vec![enlarge(), enlarge(), point_trails_op()]);
+    let data = vec![[0.; 4]; 32 * 32];
+    let input = EffectFloatFrameView::new(
+        extent,
+        format(ColorFrameAlpha::StraightCoverage),
+        ImageSampling::UNIT_SQUARE,
+        &data,
+    );
+    let result = apply_compiled_effect_graph_rgba_f32(input, &graph, 0).unwrap();
+    assert_eq!(result.extent(), EffectFrameExtent::new(34, 34));
+    assert_eq!(result.pixels()[13 * 34 + 9], [0., 0.85, 1., 1.]);
+    assert_ne!(result.pixels()[14 * 34 + 10], [0., 0.85, 1., 1.]);
 }

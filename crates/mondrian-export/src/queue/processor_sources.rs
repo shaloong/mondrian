@@ -15,7 +15,7 @@ pub(super) struct ExportTimelineProcessorSources<'job, 'facts> {
     pub(super) sources: &'job mut ExportProcessorSources<'facts>,
     pub(super) decode: &'job mut PreviewDecodeSessionContext,
     pub(super) titles: &'job mut BasicTitleRasterizer,
-    pub(super) node: &'job PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    pub(super) node: &'job PreparedVisualFrameNode<PreparedExportNode>,
     pub(super) cpu: mondrian_renderer::TimelineCpuVisualExecutionLease,
     pub(super) visual: &'job PreparedTimelineVisualSnapshot,
 }
@@ -1340,6 +1340,7 @@ fn prepare_request<'a>(
     counts: Option<&mut InputColorResolutionSourceCounts>,
 ) -> Result<(ExportDecodeCacheKey, ExportVideoLayerDecodeRequest<'a>), String> {
     let TimelineTemporalSource::Media {
+        ref analysis,
         asset_id,
         source_sample,
         color_space_override,
@@ -1353,6 +1354,7 @@ fn prepare_request<'a>(
     let identity = identity_compiled_effect_graph()
         .ok_or_else(|| "renderer could not prepare the identity Effect graph".to_owned())?;
     let media = TimelineMediaPlan {
+        analysis: analysis.clone(),
         placement: demand.placement,
         asset_id,
         source_sample,

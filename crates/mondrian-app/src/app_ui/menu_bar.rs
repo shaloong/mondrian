@@ -27,10 +27,11 @@ use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
 pub const MENU_BAR_HEIGHT: f32 = 24.0;
 
 const MENU_BAR_TRIGGER_GAP: f32 = 2.0;
-const MENU_BAR_LABEL_IDS: [&str; 5] = [
+const MENU_BAR_LABEL_IDS: [&str; 6] = [
     "menu-file",
     "menu-edit",
     "menu-view",
+    "menu-graphics",
     "menu-window",
     "menu-help",
 ];
@@ -109,7 +110,28 @@ fn menu_structure(state: Option<&AppState>) -> Vec<(&'static str, Vec<MenuItem>)
             ],
         ),
         // ── View ────────────────────────────────────────────────────────
-        ("视图", vec![command_menu_item("view.toggle_fullscreen")]),
+        ("视图", {
+            let capture = command_menu_item("viewer.capture_gallery_still");
+            let mut rows = Vec::new();
+            if state.is_none_or(|state| {
+                capture.action().is_some_and(|action| app_state_action_enabled(action, state))
+            }) {
+                rows.extend([capture, MenuItem::separator()]);
+            }
+            rows.push(command_menu_item("view.toggle_fullscreen"));
+            rows
+        }),
+        // ── Graphics ────────────────────────────────────────────────────
+        (
+            "图形",
+            vec![
+                command_menu_item("timeline.create_basic_title"),
+                command_menu_item("timeline.create_timecode_title"),
+                command_menu_item("timeline.create_numbers_title"),
+                command_menu_item("timeline.create_clip_info_title"),
+                command_menu_item("timeline.create_metadata_burn_in"),
+            ],
+        ),
         // ── Window ──────────────────────────────────────────────────────
         (
             "窗口",
@@ -711,7 +733,7 @@ mod tests {
         menu.set_locale(AppUiLocale::EnUs);
         assert_eq!(
             menu.menus.iter().map(Dropdown::label).collect::<Vec<_>>(),
-            ["File", "Edit", "View", "Window", "Help"]
+            ["File", "Edit", "View", "Graphics", "Window", "Help"]
         );
         assert_eq!(menu.menus[0].items()[0].label, "New Project...");
         let file = menu.menus[0].items();
@@ -725,7 +747,7 @@ mod tests {
             panic!("expected sequence submenu");
         };
         assert!(children[0].label.starts_with("Sequence Settings"));
-        assert_eq!(menu.menus[3].items()[0].label, "Assets");
+        assert_eq!(menu.menus[4].items()[0].label, "Assets");
         assert_eq!(
             menu.menus.iter().map(Widget::id).collect::<Vec<_>>(),
             identities
@@ -950,10 +972,14 @@ mod tests {
         let menu = MenuBar::default();
         let menu_items = default_menu_items();
 
-        assert_eq!(menu.child_count(), 5);
+        assert_eq!(menu.child_count(), 6);
         assert_eq!(
             menu_items.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-            vec!["文件", "编辑", "视图", "窗口", "帮助"]
+            vec!["文件", "编辑", "视图", "图形", "窗口", "帮助"]
+        );
+        assert_eq!(
+            menu_item(&menu_items, "图形", "基础标题").action(),
+            Some(&crate::app::ui_actions::timeline_create_basic_title_action())
         );
         let items = default_menu_items_for_app_state(&AppState::new());
         assert!(!items
@@ -1145,6 +1171,19 @@ mod tests {
                 "{menu_label}/{item_label} should stay text-only"
             );
         }
+    }
+
+    #[test]
+    fn project_view_menu_keeps_gallery_capture_available() {
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(mondrian_timeline::Sequence::new("Edit")));
+        let menus = default_menu_items_for_app_state(&state);
+        let capture = menu_item(&menus, "视图", "捕获 Gallery Still");
+        assert!(capture.enabled);
+        assert_eq!(
+            capture.action(),
+            Some(&crate::app::ui_actions::app_shell_gallery_capture_current_action())
+        );
     }
 
     #[test]

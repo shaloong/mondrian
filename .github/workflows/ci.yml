@@ -456,6 +456,9 @@ jobs:
           $runtime.BinDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           'WGPU_DX12_COMPILER=dxc' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           'WGPU_BACKEND=dx12' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # LLVM's native driver threads inherit the executable's stack
+          # reserve, not RUST_MIN_STACK. Apply before building test binaries.
+          "RUSTFLAGS=-Clink-arg=/STACK:16777216 $env:RUSTFLAGS" >> $env:GITHUB_ENV
 
       # Keep strict GPU failures visible even if a later native driver fault
       # terminates libtest before its captured panic output can be printed.
@@ -468,6 +471,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failed = $true }
           cargo test --locked -p mondrian-renderer --lib program_scopes_gpu::tests -- --nocapture
           if ($LASTEXITCODE -ne 0) { $failed = $true }
+          cargo test --locked -p mondrian-renderer --lib real_adapter_selection_uses_dx12_when_native_video_formats_are_available -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
           if ($failed) { exit 1 }
 
       - name: 编译
@@ -479,7 +484,45 @@ jobs:
       - name: 测试
         run: python -B scripts/test_scratch.py
 
+      - name: Test workspace libraries and integration targets (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # WARP can spend minutes compiling a single spatial shader. Keep
+        # DX12 preflight and product tests on DX12. Scope Lavapipe to this
+        # step and preserve the device deadlines and readback assertions.
+        run: |
+          # Elevated Windows processes ignore VK_DRIVER_FILES. Register
+          # only our own verified manifest under a protected, fresh path
+          # on this disposable runner. Never replace an existing driver.
+          if ('${{ runner.environment }}' -ne 'github-hosted') {
+            throw 'This test driver is only for disposable GitHub runners'
+          }
+          $root = Join-Path $env:ProgramFiles ("Mondrian-Lavapipe-" + [guid]::NewGuid().ToString('N'))
+          $bin = ./scripts/install-windows-lavapipe.ps1 -DestinationPath $root
+          $env:PATH = "$bin;$env:PATH"
+          $manifest = Join-Path $bin 'lvp_icd.x86_64.json'
+          $env:WGPU_BACKEND = 'vulkan'
+          $env:MONDRIAN_EFFECT_TEST_ADAPTER = 'llvmpipe'
+          $env:GALLIVM_PERF = 'nopt'
+          $drivers = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Khronos\Vulkan\Drivers')
+          try {
+            $drivers.SetValue($manifest, 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+            cargo test --locked -p mondrian-renderer --lib spatial_chain_motion_warp_auto_reframe_matches_crop_and_fractional_edge -- --nocapture
+            if ($LASTEXITCODE -ne 0) { throw 'Lavapipe preflight failed' }
+            python scripts/cargo_test.py --workspace --exclude mondrian-app
+            if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed' }
+          } finally {
+            $drivers.DeleteValue($manifest, $false)
+            $drivers.Dispose()
+          }
+
       - name: Test workspace libraries and integration targets
+        if: runner.os != 'Windows'
+        env:
+          MONDRIAN_EFFECT_TEST_ADAPTER: ${{ runner.os == 'Linux' && 'llvmpipe' || 'hardware' }}
+          # Match the Windows software driver. Keep first-use compilation
+          # inside the unmodified readback deadline even on a cold cache.
+          GALLIVM_PERF: ${{ runner.os == 'Linux' && 'nopt' || '' }}
         run: python scripts/cargo_test.py --workspace --exclude mondrian-app
 
       - name: Build official OpenFX references

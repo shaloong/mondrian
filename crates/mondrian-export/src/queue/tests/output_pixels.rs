@@ -8,6 +8,7 @@ fn render_timeline_frame_into_clears_canvas_when_no_layers() {
     seq.in_point = Some(tt(0, tb));
     seq.out_point = Some(tt(10, tb));
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -71,6 +72,7 @@ fn render_timeline_frame_into_preserves_or_flattens_alpha_explicitly() {
     seq.in_point = Some(tt(0, tb));
     seq.out_point = Some(tt(1, tb));
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -135,6 +137,7 @@ fn render_timeline_frame_into_uses_rgba64le_canvas_for_ten_bit_no_layers() {
     seq.in_point = Some(tt(0, tb));
     seq.out_point = Some(tt(10, tb));
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -180,6 +183,7 @@ fn export_color_stage_diagnostics_for_frame_tracks_output_boundary() {
         )
         .expect("add solid clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -252,6 +256,7 @@ fn render_timeline_frame_respects_reject_missing_media_color_metadata() {
         ),
     );
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media,
@@ -380,6 +385,7 @@ fn filename_log_suggestion_cannot_change_export_pixels_but_override_does() {
         );
         dependency.source_resolution = Some(Resolution { width: 64, height: 64 });
         TimelineExportSnapshot {
+            sound_timecodes: Default::default(),
             sequence,
             sequences: Vec::new(),
             media: HashMap::from([(asset_id, dependency)]),
@@ -562,6 +568,7 @@ fn ten_bit_cpu_float_fallback_does_not_record_precision_failure() {
         )
         .expect("add solid clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -615,6 +622,7 @@ fn ten_bit_cpu_fallback_produces_correct_rgba64le_canvas() {
         )
         .expect("add solid clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),

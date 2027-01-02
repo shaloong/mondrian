@@ -8,6 +8,7 @@
 //! temporal nested demands. It deliberately owns no media pixels, decode
 //! scheduling, Preview pending state, export encoding, or presentation.
 
+use crate::prepared_visual_program::PreparedClipEffectInputSample;
 use crate::{
     PreparedVisualMaterializationContract, PreparedVisualProgram, PreparedVisualProgramBinding,
     TimelineRenderPlan, TimelineRenderPlanElement, TimelineTemporalDemandBatch,
@@ -15,19 +16,32 @@ use crate::{
 };
 use mondrian_core::timeline_data::{NestedColorProcessing, TimelineClipExecutionRef};
 use mondrian_core::{
-    FramePosition, Rational, Resolution, SequenceId, SequenceRevision, SourceSampleTarget,
-    TimelineTime, WorkingColorSpace,
+    FramePosition, FrameRounding, Rational, Resolution, SequenceId, SequenceRevision,
+    SourceSampleTarget, TimelineTime, TimelineTimeRange, VisualSourceReference, VisualSourceRetime,
+    VisualSourceTimeSample, WorkingColorSpace,
 };
 use mondrian_effects::{
-    EffectSequentialRenderPreflight, EffectSequentialRenderScope, EffectTemporalFrameRequest,
+    CompiledEffectGraph, EffectSequentialRenderPreflight, EffectSequentialRenderScope,
+    EffectTemporalFrameRequest,
 };
 use mondrian_timeline::sequence::{
     ProgramColorContext, Sequence, MAX_NESTED_SEQUENCE_RENDER_DEPTH,
+};
+use mondrian_timeline::visual_schedule::{
+    AuxiliaryClipAdmissionError, PreparedAuxiliaryClipSample,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+
+const MAX_CLIP_EFFECT_INPUT_SAMPLES: usize = 512;
+
+mod simulation;
+pub use simulation::{
+    asset_simulation_revision, PreparedSimulationPicture, SimulationConsumer,
+    SimulationPictureHost, SimulationVisualInput,
+};
 
 /// Stable index of one exact Sequence instance in a prepared frame closure.
 ///
@@ -71,6 +85,168 @@ pub struct PreparedVisualNestedInstanceStep {
     pub sample: PreparedVisualNestedSample,
 }
 
+/// Immutable address used to fill one graph slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PreparedVisualAuxiliaryAddress {
+    /// A source selected by the author, with the consumer's effective retime.
+    Authored(VisualSourceReference),
+    /// The owning Effect stage's entering value at an exact time offset.
+    InputHistory(TimelineTime),
+    /// The owning Clip's input history reduced into one working raster.
+    CleanPlate,
+    /// A deferred, sparse gather from this exact Clip stage's entering graph.
+    TimeDisplacement,
+    /// The owning Clip's original media sample used to measure grain.
+    GrainSample(mondrian_effects::grain_calibration::GrainSamplePicture),
+    /// A numeric channel in the consumer's original media.
+    DataPlane(mondrian_effects::data_plane::PlaneKind),
+}
+
+/// Exact consumer of an auxiliary source within one frame node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PreparedVisualAuxiliaryKey {
+    /// Ordinary or Transition placement. None identifies the Timeline Grade.
+    pub placement: Option<TimelineClipExecutionRef>,
+    /// Definition stage in the consumer's compiled graph.
+    pub stage_index: usize,
+    /// Source slot in that graph.
+    pub slot: u32,
+    /// Frozen source address, including exact retiming.
+    pub address: PreparedVisualAuxiliaryAddress,
+}
+
+impl PreparedVisualAuxiliaryKey {
+    /// Locate one exact stage-owned source binding for a compiled slot.
+    pub fn for_slot(
+        graph: &CompiledEffectGraph,
+        placement: Option<TimelineClipExecutionRef>,
+        slot: u32,
+    ) -> Option<Self> {
+        if let Some((stage, plane)) = graph.data_plane_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::DataPlane(plane),
+            });
+        }
+        if let Some((stage_index, picture)) = graph.grain_sample_picture(slot) {
+            return Some(Self {
+                placement,
+                stage_index,
+                slot,
+                address: PreparedVisualAuxiliaryAddress::GrainSample(picture),
+            });
+        }
+        if let Some((stage, binding)) = graph.input_history_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::InputHistory(binding.offset()),
+            });
+        }
+        if let Some((stage, _, _)) = graph.time_displacement_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::TimeDisplacement,
+            });
+        }
+        if let Some((stage, _)) = graph.clean_plate_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::CleanPlate,
+            });
+        }
+        graph.stage_bindings().iter().find_map(|stage| {
+            let source = stage.auxiliary_sources().iter().find(|source| source.slot() == slot)?;
+            Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::Authored(source.reference()),
+            })
+        })
+    }
+}
+
+/// One authored edge in a visual execution instance path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PreparedVisualInstanceStep {
+    /// Ordinary or temporal nested placement.
+    Nested(PreparedVisualNestedInstanceStep),
+    /// Clip or Sequence sampled through a compiled auxiliary slot.
+    Auxiliary(PreparedVisualAuxiliaryKey),
+}
+
+impl PreparedVisualInstanceStep {
+    /// Placement that produced this edge, if the edge belongs to a placement.
+    pub fn placement(&self) -> Option<TimelineClipExecutionRef> {
+        match self {
+            Self::Nested(step) => Some(step.placement),
+            Self::Auxiliary(key) => key.placement,
+        }
+    }
+
+    /// Current/temporal role of a nested edge; auxiliary edges are separate.
+    pub fn nested_sample(&self) -> Option<PreparedVisualNestedSample> {
+        match self {
+            Self::Nested(step) => Some(step.sample),
+            Self::Auxiliary(_) => None,
+        }
+    }
+}
+
+/// An unavailable visual source reported against its exact consumer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedAuxiliaryVisualUnavailable {
+    /// The authored identity has no snapshot in the Project.
+    Missing,
+    /// The source Sequence has no sampleable duration.
+    Empty,
+    /// Traversing the source would re-enter the active dependency path.
+    Cycle(Vec<SequenceId>),
+    /// The Clip is missing, disabled, hidden, or muted.
+    ClipUnavailable,
+    /// The Clip is not strictly earlier than this consumer.
+    ClipNotEarlier,
+    /// The Clip does not produce an independent picture.
+    ClipNotIndependent,
+}
+
+/// Source evidence before pixel materialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedAuxiliaryVisualSource {
+    /// Exact child instance and retime evidence.
+    Child {
+        /// The independently prepared child program.
+        child: PreparedVisualFrameNodeId,
+        /// Boundary decision on the selected source's authored interval.
+        time: VisualSourceTimeSample,
+    },
+    /// The boundary policy supplies transparent coverage without a child.
+    Transparent {
+        /// Exact boundary decision.
+        time: VisualSourceTimeSample,
+        /// Proven source revision even though no child pixels are needed.
+        revision: SequenceRevision,
+        /// Independent source execution grid.
+        resolution: Resolution,
+        /// Sampling of the independent source grid.
+        sampling: mondrian_core::ImageSampling,
+    },
+    /// A host reduction whose references are executed one at a time.
+    CleanPlate(Arc<crate::clean_plate::PreparedCleanPlateDemand>),
+    /// The map is a separate authored slot. No candidate times are expanded here.
+    TimeDisplacement(Arc<crate::time_displacement_host::PreparedDisplacementDemand>),
+    /// Interactive evidence for this specific consumer.
+    Unavailable(PreparedAuxiliaryVisualUnavailable),
+}
+
 /// Consumer-owned execution preparation attached to one canonical frame node.
 ///
 /// The renderer fixes the plan and temporal demand set before the node enters
@@ -82,13 +258,22 @@ pub struct PreparedVisualNestedInstanceStep {
 pub struct PreparedVisualFrameEvaluation<T> {
     frame: crate::PreparedTimelineFrameExecution,
     payload: T,
+    auxiliary_preview_program: Option<Arc<PreparedVisualProgram>>,
 }
 
 impl<T> PreparedVisualFrameEvaluation<T> {
     /// Bind one evaluated per-Sequence plan to its temporal demands and
     /// consumer-owned execution evidence.
     pub fn new(frame: crate::PreparedTimelineFrameExecution, payload: T) -> Self {
-        Self { frame, payload }
+        Self { frame, payload, auxiliary_preview_program: None }
+    }
+
+    /// Keep the exact source-fact view that prepared this frame. The closure
+    /// verifies its original frozen author/schedule authority before installing
+    /// it on the node for later temporal and processor-input execution.
+    pub fn with_auxiliary_preview_program(mut self, program: Arc<PreparedVisualProgram>) -> Self {
+        self.auxiliary_preview_program = Some(program);
+        self
     }
 
     /// Evaluated per-Sequence Render Plan.
@@ -99,6 +284,31 @@ impl<T> PreparedVisualFrameEvaluation<T> {
     /// Temporal source batches removed from the ordinary compositing plan.
     pub fn temporal_batches(&self) -> &[TimelineTemporalDemandBatch] {
         self.frame.batches()
+    }
+
+    /// Visit exact auxiliary bindings before or after Media image-domain binding.
+    pub fn visit_temporal_auxiliary_demands<E>(
+        &self,
+        mut visit: impl FnMut(
+            PreparedVisualAuxiliaryKey,
+            &Arc<CompiledEffectGraph>,
+            mondrian_effects::EffectTemporalAuxiliaryDemand,
+        ) -> Result<(), E>,
+        missing: impl Fn(mondrian_effects::EffectTemporalAuxiliaryDemand) -> E,
+    ) -> Result<(), E> {
+        for batch in self.temporal_batches() {
+            batch.visit_auxiliary_demands(&mut visit, &missing)?;
+        }
+        for input in self.frame.temporal_media_inputs() {
+            if !self
+                .temporal_batches()
+                .iter()
+                .any(|batch| batch.placement() == input.media().placement)
+            {
+                input.visit_auxiliary_demands(&mut visit, &missing)?;
+            }
+        }
+        Ok(())
     }
 
     /// File inputs retained until their producer supplies an actual image domain.
@@ -131,7 +341,11 @@ impl<T> PreparedVisualFrameEvaluation<T> {
     }
 
     fn with_payload<U>(self, payload: U) -> PreparedVisualFrameEvaluation<U> {
-        PreparedVisualFrameEvaluation { frame: self.frame, payload }
+        PreparedVisualFrameEvaluation {
+            frame: self.frame,
+            payload,
+            auxiliary_preview_program: self.auxiliary_preview_program,
+        }
     }
 }
 
@@ -294,10 +508,12 @@ pub struct PreparedVisualFrameNode<T> {
     materialization: PreparedVisualMaterializationContract,
     execution_resolution: Resolution,
     color_context: ProgramColorContext,
-    instance_path: Arc<[PreparedVisualNestedInstanceStep]>,
+    instance_path: Arc<[PreparedVisualInstanceStep]>,
     evaluation: PreparedVisualFrameEvaluation<T>,
     bindings: Vec<PreparedVisualNestedBinding>,
     binding_index: HashMap<PreparedVisualNestedBindingKey, PreparedVisualFrameNodeId>,
+    auxiliary_visual_sources: Vec<(PreparedVisualAuxiliaryKey, PreparedAuxiliaryVisualSource)>,
+    clip_effect_input: Option<PreparedClipEffectInputSample>,
 }
 
 impl<T> PreparedVisualFrameNode<T> {
@@ -362,7 +578,7 @@ impl<T> PreparedVisualFrameNode<T> {
     }
 
     /// Exact placement/sample path. Root has an empty path.
-    pub fn instance_path(&self) -> &[PreparedVisualNestedInstanceStep] {
+    pub fn instance_path(&self) -> &[PreparedVisualInstanceStep] {
         &self.instance_path
     }
 
@@ -371,7 +587,10 @@ impl<T> PreparedVisualFrameNode<T> {
     pub fn sequential_render_scope(&self) -> Option<EffectSequentialRenderScope> {
         self.is_current_sample().then(|| {
             EffectSequentialRenderScope::from_nested_placements(
-                self.instance_path.iter().map(|step| step.placement),
+                self.instance_path.iter().filter_map(|step| match step {
+                    PreparedVisualInstanceStep::Nested(step) => Some(step.placement),
+                    PreparedVisualInstanceStep::Auxiliary(_) => None,
+                }),
             )
         })
     }
@@ -400,9 +619,14 @@ impl<T> PreparedVisualFrameNode<T> {
     /// Whether this node contributes to the current sample through current
     /// placements all the way from the root.
     pub fn is_current_sample(&self) -> bool {
-        self.instance_path
-            .iter()
-            .all(|step| step.sample == PreparedVisualNestedSample::Current)
+        self.instance_path.iter().all(|step| match step {
+            PreparedVisualInstanceStep::Nested(step) => {
+                step.sample == PreparedVisualNestedSample::Current
+            }
+            PreparedVisualInstanceStep::Auxiliary(key) => {
+                !matches!(key.address, PreparedVisualAuxiliaryAddress::InputHistory(_))
+            }
+        })
     }
 
     /// Per-Sequence plan, temporal demands, and consumer evidence.
@@ -413,6 +637,18 @@ impl<T> PreparedVisualFrameNode<T> {
     /// Deterministically ordered child bindings emitted by this node.
     pub fn bindings(&self) -> &[PreparedVisualNestedBinding] {
         &self.bindings
+    }
+
+    /// Deterministically ordered auxiliary Sequence dependencies of this node.
+    pub fn auxiliary_visual_sources(
+        &self,
+    ) -> &[(PreparedVisualAuxiliaryKey, PreparedAuxiliaryVisualSource)] {
+        &self.auxiliary_visual_sources
+    }
+
+    /// Native source raster of a historical Clip Effect input, if this node owns one.
+    pub const fn clip_effect_input(&self) -> Option<&PreparedClipEffectInputSample> {
+        self.clip_effect_input.as_ref()
     }
 
     /// Resolve an exact current or temporal nested child.
@@ -441,6 +677,8 @@ impl<T> PreparedVisualFrameNode<T> {
             evaluation: self.evaluation.with_payload(payload),
             bindings: self.bindings,
             binding_index: self.binding_index,
+            auxiliary_visual_sources: self.auxiliary_visual_sources,
+            clip_effect_input: self.clip_effect_input,
         }
     }
 }
@@ -458,7 +696,7 @@ pub struct PreparedVisualFrameSourceContext {
     materialization: PreparedVisualMaterializationContract,
     execution_resolution: Resolution,
     color_context: ProgramColorContext,
-    instance_path: Arc<[PreparedVisualNestedInstanceStep]>,
+    instance_path: Arc<[PreparedVisualInstanceStep]>,
 }
 
 impl<T> PreparedVisualFrameNode<T> {
@@ -512,8 +750,8 @@ impl PreparedVisualFrameSourceContext {
         &self.color_context
     }
 
-    /// Canonical nesting edges; never a replacement scheduling identity.
-    pub fn instance_path(&self) -> &[PreparedVisualNestedInstanceStep] {
+    /// Canonical instance edges; never a replacement scheduling identity.
+    pub fn instance_path(&self) -> &[PreparedVisualInstanceStep] {
         &self.instance_path
     }
 
@@ -530,16 +768,22 @@ impl PreparedVisualFrameSourceContext {
             return Err("child source path belongs to another original instance".into());
         }
         let suffix = &child.instance_path()[self.instance_path().len()..];
-        if !suffix
-            .first()
-            .is_some_and(|step| step.sample == PreparedVisualNestedSample::ProcessorInput)
-        {
+        if !suffix.first().is_some_and(|step| {
+            matches!(
+                step,
+                PreparedVisualInstanceStep::Nested(step)
+                    if step.sample == PreparedVisualNestedSample::ProcessorInput
+            )
+        }) {
             return Err("child source has no original runtime-input edge".into());
         }
         let mut program = Arc::clone(&self.program);
         let mut color = self.color_context.clone();
         let mut resolution = self.execution_resolution;
         for step in suffix {
+            let PreparedVisualInstanceStep::Nested(step) = step else {
+                return Err("child source path changed its original runtime-input edge".into());
+            };
             let mondrian_timeline::clip::ClipContent::NestedSequence {
                 sequence_id,
                 color_processing,
@@ -861,13 +1105,98 @@ pub fn prepare_visual_frame_closure<T>(
 /// and Sequence revision checks.
 pub fn prepare_bound_visual_frame_closure<T>(
     request: PreparedVisualFrameClosureRequest<'_>,
-    mut resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
-    evaluate: impl FnMut(
+    resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    mut evaluate: impl FnMut(
         &Arc<PreparedVisualProgram>,
         FramePosition,
         Resolution,
         &ProgramColorContext,
         f32,
+    ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+    prepare_bound_visual_frame_closure_for_targets(
+        request,
+        resolve_program,
+        |program, invocation| {
+            if !matches!(invocation.target, PreparedVisualFrameTarget::Sequence) {
+                return Err("this visual Adapter does not prepare standalone Clip sources".into());
+            }
+            evaluate(
+                program,
+                invocation.position,
+                invocation.resolution,
+                invocation.color_context,
+                invocation.preview_resolution_scale,
+            )
+        },
+    )
+}
+
+/// Visual value to prepare within one certified Sequence program.
+#[derive(Debug, Clone, Copy)]
+pub enum PreparedVisualFrameTarget<'a> {
+    /// Composite the ordinary Sequence at the supplied position.
+    Sequence,
+    /// Render one standalone, independently sampled Clip on the Sequence canvas.
+    AuxiliaryClip(&'a PreparedAuxiliaryClipSample),
+    /// Render only one historical, source-local Effect prefix.
+    ClipEffectInput(&'a PreparedClipEffectInputSample),
+}
+
+/// Exact invocation supplied to the visual frame preparation Adapter.
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedVisualFrameInvocation<'a> {
+    /// Scheduler position on the Sequence grid. A Clip sample also carries its
+    /// exact author time independently of this position.
+    pub position: FramePosition,
+    /// Execution canvas for this invocation.
+    pub resolution: Resolution,
+    /// Input and working-space contract of this invocation.
+    pub color_context: &'a ProgramColorContext,
+    /// Authored Preview scale retained for preparation metadata.
+    pub preview_resolution_scale: f32,
+    /// Parent placements and auxiliary slots that own this invocation.
+    pub instance_path: &'a [PreparedVisualInstanceStep],
+    /// The exact value the Adapter must prepare.
+    pub target: PreparedVisualFrameTarget<'a>,
+}
+
+/// Prepare all bound frame and standalone Clip targets in one shared closure.
+pub fn prepare_bound_visual_frame_closure_for_targets<T>(
+    request: PreparedVisualFrameClosureRequest<'_>,
+    resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    evaluate: impl FnMut(
+        &Arc<PreparedVisualProgram>,
+        PreparedVisualFrameInvocation<'_>,
+    ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+    prepare_bound_visual_frame_closure_with_root(request, None, resolve_program, evaluate)
+}
+
+/// Prepare one source-local Effect prefix as the root of a visual closure.
+/// The requested root grid determines the scheduler position; the prepared
+/// input retains its exact off-grid author time and source-sampling boundary.
+/// A consumer can execute and release this closure before resolving another
+/// reference in its window.
+pub fn prepare_bound_clip_effect_input_closure<T>(
+    request: PreparedVisualFrameClosureRequest<'_>,
+    input: &PreparedClipEffectInputSample,
+    resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    evaluate: impl FnMut(
+        &Arc<PreparedVisualProgram>,
+        PreparedVisualFrameInvocation<'_>,
+    ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+    prepare_bound_visual_frame_closure_with_root(request, Some(input), resolve_program, evaluate)
+}
+
+fn prepare_bound_visual_frame_closure_with_root<T>(
+    request: PreparedVisualFrameClosureRequest<'_>,
+    clip_input: Option<&PreparedClipEffectInputSample>,
+    mut resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    evaluate: impl FnMut(
+        &Arc<PreparedVisualProgram>,
+        PreparedVisualFrameInvocation<'_>,
     ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
 ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
     if request.root_position.frame < 0 {
@@ -902,6 +1231,7 @@ pub fn prepare_bound_visual_frame_closure<T>(
         request.root_resolution,
         request.root_color_context,
         request.child_canvas_policy,
+        clip_input,
         |id| {
             let Some(sequence) = sequence_index.get(&id).copied() else {
                 return Ok(None);
@@ -930,6 +1260,7 @@ pub(crate) fn prepare_visual_frame_closure_from_programs<T>(
     resolution: Resolution,
     color: ProgramColorContext,
     child_canvas_policy: PreparedVisualChildCanvasPolicy,
+    clip_input: Option<&PreparedClipEffectInputSample>,
     mut resolve_program: impl FnMut(
         SequenceId,
     ) -> Result<
@@ -938,10 +1269,7 @@ pub(crate) fn prepare_visual_frame_closure_from_programs<T>(
     >,
     mut evaluate: impl FnMut(
         &Arc<PreparedVisualProgram>,
-        FramePosition,
-        Resolution,
-        &ProgramColorContext,
-        f32,
+        PreparedVisualFrameInvocation<'_>,
     ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
 ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
     if position.frame < 0 {
@@ -954,14 +1282,57 @@ pub(crate) fn prepare_visual_frame_closure_from_programs<T>(
         programs: HashMap::new(),
         nodes: Vec::new(),
         active_path: Vec::new(),
+        clip_effect_input_samples: 0,
+    };
+    let mut root_position = position;
+    let root_input = if let Some(input) = clip_input {
+        let program = builder.program(root_sequence_id)?.ok_or_else(|| {
+            PreparedVisualFrameClosureError::ProgramResolution {
+                sequence_id: root_sequence_id,
+                reason: "root Program unavailable".into(),
+            }
+        })?;
+        let placement = input.sample().placement();
+        let grid = root_position.time_base;
+        let invalid = |reason| PreparedVisualFrameClosureError::FrameTimeProjection {
+            sequence_id: root_sequence_id,
+            frame: position.frame,
+            reason,
+        };
+        let input_grid = input.execution_grid();
+        if (input_grid.num, input_grid.den) != (grid.num, grid.den) {
+            return Err(invalid(
+                "historical Clip input was prepared on a different execution grid".into(),
+            ));
+        }
+        let time = program
+            .schedule()
+            .clip_to_sequence_time(placement, placement.clip_time)
+            .map_err(|error| invalid(error.to_string()))?;
+        root_position = time
+            .to_frame_position(Rational::new(grid.den, grid.num), FrameRounding::Floor)
+            .map_err(|error| invalid(error.to_string()))?;
+        Some(input.with_program(&program).map_err(|error| {
+            PreparedVisualFrameClosureError::Evaluation {
+                sequence_id: root_sequence_id,
+                frame: root_position.frame,
+                reason: error.to_string(),
+            }
+        })?)
+    } else {
+        None
     };
     let root = builder.prepare_node(
         root_sequence_id,
-        position,
+        root_position,
         resolution,
         color,
         Arc::from([]),
         0,
+        root_input.as_ref().map_or(
+            PreparedVisualFrameTarget::Sequence,
+            PreparedVisualFrameTarget::ClipEffectInput,
+        ),
     )?;
     Ok(PreparedVisualFrameClosure { root, nodes: builder.nodes })
 }
@@ -1006,8 +1377,12 @@ pub fn prepare_nested_visual_frame_closure<T>(
             reason: "runtime child placement differs from its original parent Program".into(),
         });
     }
-    let mut ancestors: Vec<_> =
-        parent.instance_path().iter().map(|step| step.placement.sequence_id).collect();
+    let mut ancestors: Vec<_> = parent
+        .instance_path()
+        .iter()
+        .filter_map(|step| step.placement())
+        .map(|p| p.sequence_id)
+        .collect();
     ancestors.push(parent_id);
     if let Some(start) = ancestors.iter().position(|id| *id == sequence_id) {
         let mut path = ancestors[start..].to_vec();
@@ -1061,19 +1436,32 @@ pub fn prepare_nested_visual_frame_closure<T>(
             reason: error.to_string(),
         })?;
     let mut path = parent.instance_path().to_vec();
-    path.push(PreparedVisualNestedInstanceStep { placement, sample });
+    path.push(PreparedVisualInstanceStep::Nested(
+        PreparedVisualNestedInstanceStep { placement, sample },
+    ));
     let mut frozen_resolver = |id| {
         resolve_program(id).map_err(
             |reason| PreparedVisualFrameClosureError::ProgramResolution { sequence_id: id, reason },
         )
     };
+    let mut invocation_evaluate =
+        |program: &Arc<PreparedVisualProgram>, invocation: PreparedVisualFrameInvocation<'_>| {
+            evaluate(
+                program,
+                invocation.position,
+                invocation.resolution,
+                invocation.color_context,
+                invocation.preview_resolution_scale,
+            )
+        };
     let mut builder = PreparedVisualFrameClosureBuilder {
         child_canvas_policy,
         resolve_program: &mut frozen_resolver,
-        evaluate: &mut evaluate,
+        evaluate: &mut invocation_evaluate,
         programs: HashMap::from([(child.sequence_id(), Arc::clone(&child))]),
         nodes: Vec::new(),
         active_path: ancestors,
+        clip_effect_input_samples: 0,
     };
     let root = builder.prepare_node(
         child.sequence_id(),
@@ -1082,6 +1470,7 @@ pub fn prepare_nested_visual_frame_closure<T>(
         color,
         Arc::from(path),
         parent.instance_path().len().saturating_add(1),
+        PreparedVisualFrameTarget::Sequence,
     )?;
     Ok(PreparedVisualFrameClosure { root, nodes: builder.nodes })
 }
@@ -1098,16 +1487,14 @@ struct PreparedVisualFrameClosureBuilder<'a, T, Evaluate> {
     programs: HashMap<SequenceId, Arc<PreparedVisualProgram>>,
     nodes: Vec<PreparedVisualFrameNode<T>>,
     active_path: Vec<SequenceId>,
+    clip_effect_input_samples: usize,
 }
 
 impl<'a, T, Evaluate> PreparedVisualFrameClosureBuilder<'a, T, Evaluate>
 where
     Evaluate: FnMut(
         &Arc<PreparedVisualProgram>,
-        FramePosition,
-        Resolution,
-        &ProgramColorContext,
-        f32,
+        PreparedVisualFrameInvocation<'_>,
     ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
 {
     #[allow(clippy::too_many_arguments)]
@@ -1117,8 +1504,9 @@ where
         position: FramePosition,
         execution_resolution: Resolution,
         color_context: ProgramColorContext,
-        instance_path: Arc<[PreparedVisualNestedInstanceStep]>,
+        instance_path: Arc<[PreparedVisualInstanceStep]>,
         depth: usize,
+        target: PreparedVisualFrameTarget<'_>,
     ) -> Result<PreparedVisualFrameNodeId, PreparedVisualFrameClosureError> {
         if depth > MAX_NESTED_SEQUENCE_RENDER_DEPTH {
             return Err(PreparedVisualFrameClosureError::DepthExceeded {
@@ -1126,8 +1514,10 @@ where
                 maximum: MAX_NESTED_SEQUENCE_RENDER_DEPTH,
             });
         }
-        if let Some(cycle_start) =
-            self.active_path.iter().position(|candidate| *candidate == sequence_id)
+        let whole_sequence = matches!(target, PreparedVisualFrameTarget::Sequence);
+        if whole_sequence
+            && let Some(cycle_start) =
+                self.active_path.iter().position(|candidate| *candidate == sequence_id)
         {
             let mut path = self.active_path[cycle_start..].to_vec();
             path.push(sequence_id);
@@ -1148,7 +1538,9 @@ where
             }
         })?;
 
-        self.active_path.push(sequence_id);
+        if whole_sequence {
+            self.active_path.push(sequence_id);
+        }
         let result = (|| {
             let program = self.program(sequence_id)?.ok_or_else(|| {
                 PreparedVisualFrameClosureError::ProgramResolution {
@@ -1162,10 +1554,14 @@ where
             );
             let mut evaluation = (self.evaluate)(
                 &program,
-                position,
-                execution_resolution,
-                &color_context,
-                preview_resolution_scale,
+                PreparedVisualFrameInvocation {
+                    position,
+                    resolution: execution_resolution,
+                    color_context: &color_context,
+                    preview_resolution_scale,
+                    instance_path: &instance_path,
+                    target,
+                },
             )
             .map_err(|reason| PreparedVisualFrameClosureError::Evaluation {
                 sequence_id,
@@ -1173,6 +1569,44 @@ where
                 reason,
             })?;
             validate_evaluation(sequence_id, position, evaluation.plan())?;
+            let expected_clip = match target {
+                PreparedVisualFrameTarget::Sequence => None,
+                PreparedVisualFrameTarget::AuxiliaryClip(sample) => Some(sample.placement()),
+                PreparedVisualFrameTarget::ClipEffectInput(input) => {
+                    Some(input.sample().placement())
+                }
+            };
+            if evaluation.execution_request().auxiliary_clip() != expected_clip {
+                return Err(PreparedVisualFrameClosureError::Evaluation {
+                    sequence_id,
+                    frame: position.frame,
+                    reason: "Adapter prepared a different visual target".into(),
+                });
+            }
+            let program = if let Some(view) = &evaluation.auxiliary_preview_program {
+                if !view.is_auxiliary_preview_view_of(&program) {
+                    return Err(PreparedVisualFrameClosureError::Evaluation {
+                        sequence_id,
+                        frame: position.frame,
+                        reason: "auxiliary Preview view does not share the original frozen program authority".to_owned(),
+                    });
+                }
+                if matches!(
+                    evaluation.plan().intent,
+                    crate::TimelineRenderIntent::Export
+                        | crate::TimelineRenderIntent::ReferenceOutput
+                ) {
+                    return Err(PreparedVisualFrameClosureError::Evaluation {
+                        sequence_id,
+                        frame: position.frame,
+                        reason: "Export cannot install an auxiliary Preview program view"
+                            .to_owned(),
+                    });
+                }
+                Arc::clone(view)
+            } else {
+                program
+            };
             if evaluation.frame.has_unbound_temporal_nested() {
                 let mut child_failure = None;
                 let bound = evaluation.frame.bind_temporal_nested_image_domains(|nested| {
@@ -1209,6 +1643,48 @@ where
             // must never choose a different child grid.
             let field_sample = position.time_base != program.evaluation_time_base();
             let demands = collect_nested_demands(evaluation.plan(), evaluation.temporal_batches());
+            let mut auxiliary_keys = collect_auxiliary_visual_keys(evaluation.plan());
+            let intent = evaluation.plan().intent;
+            let temporal_missing = |demand: mondrian_effects::EffectTemporalAuxiliaryDemand| {
+                PreparedVisualFrameClosureError::Evaluation {
+                    sequence_id,
+                    frame: position.frame,
+                    reason: format!(
+                        "temporal auxiliary slot {} at {:?} has no frozen binding",
+                        demand.slot(),
+                        demand.context_time()
+                    ),
+                }
+            };
+            let mut temporal_times = HashMap::new();
+            evaluation.visit_temporal_auxiliary_demands(
+                |key, graph, demand| {
+                    let consumer = key.placement.ok_or_else(|| temporal_missing(demand))?;
+                    let sample_time = program
+                        .schedule()
+                        .clip_to_sequence_time(consumer, consumer.clip_time)
+                        .map_err(
+                            |error| PreparedVisualFrameClosureError::FrameTimeProjection {
+                                sequence_id,
+                                frame: position.frame,
+                                reason: error.to_string(),
+                            },
+                        )?;
+                    if !matches!(
+                        key.address,
+                        PreparedVisualAuxiliaryAddress::Authored(
+                            VisualSourceReference::Asset { .. }
+                        ) | PreparedVisualAuxiliaryAddress::GrainSample(_)
+                            | PreparedVisualAuxiliaryAddress::DataPlane(_)
+                    ) && temporal_times.insert(key, sample_time).is_none()
+                        && !auxiliary_keys.iter().any(|(candidate, _)| *candidate == key)
+                    {
+                        auxiliary_keys.push((key, Arc::clone(graph)));
+                    }
+                    Ok(())
+                },
+                temporal_missing,
+            )?;
             let node_index = u32::try_from(self.nodes.len())
                 .map_err(|_| PreparedVisualFrameClosureError::NodeCapacityExceeded)?;
             let id = PreparedVisualFrameNodeId(node_index);
@@ -1226,6 +1702,11 @@ where
                 evaluation,
                 bindings: Vec::new(),
                 binding_index: HashMap::new(),
+                auxiliary_visual_sources: Vec::new(),
+                clip_effect_input: match target {
+                    PreparedVisualFrameTarget::ClipEffectInput(input) => Some(input.clone()),
+                    _ => None,
+                },
             });
 
             for demand in demands {
@@ -1290,10 +1771,12 @@ where
                     })?;
                 let mut child_path = Vec::with_capacity(instance_path.len().saturating_add(1));
                 child_path.extend_from_slice(&instance_path);
-                child_path.push(PreparedVisualNestedInstanceStep {
-                    placement: demand.placement,
-                    sample: demand.sample,
-                });
+                child_path.push(PreparedVisualInstanceStep::Nested(
+                    PreparedVisualNestedInstanceStep {
+                        placement: demand.placement,
+                        sample: demand.sample,
+                    },
+                ));
                 let child_id = self.prepare_node(
                     child_id,
                     child_position,
@@ -1301,6 +1784,7 @@ where
                     child_context.clone(),
                     Arc::from(child_path),
                     depth.saturating_add(1),
+                    PreparedVisualFrameTarget::Sequence,
                 )?;
                 let binding = PreparedVisualNestedBinding {
                     parent: id,
@@ -1328,11 +1812,323 @@ where
                 }
                 node.bindings.push(binding);
             }
+            for (key, graph) in auxiliary_keys {
+                use PreparedVisualAuxiliaryAddress::{
+                    Authored, CleanPlate, DataPlane, GrainSample, InputHistory,
+                };
+                let source = match key.address {
+                    Authored(VisualSourceReference::Sequence { .. }) => self
+                        .prepare_auxiliary_sequence(
+                            key,
+                            temporal_times.get(&key).copied().unwrap_or(time),
+                            &color_context,
+                            &instance_path,
+                            depth,
+                            intent,
+                        )?,
+                    Authored(VisualSourceReference::Clip { .. }) => {
+                        self.prepare_auxiliary_clip(id, key, depth)?
+                    }
+                    InputHistory(offset) => {
+                        self.prepare_clip_effect_input(id, key, &graph, offset, depth)?
+                    }
+                    PreparedVisualAuxiliaryAddress::TimeDisplacement => {
+                        let node = &self.nodes[id.index()];
+                        let demand =
+                            crate::time_displacement_host::PreparedDisplacementDemand::new(
+                                node.program(),
+                                &graph,
+                                key,
+                                node.position().time_base,
+                            )
+                            .map_err(|reason| {
+                                PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+                                    key: Box::new(key),
+                                    reason,
+                                }
+                            })?;
+                        PreparedAuxiliaryVisualSource::TimeDisplacement(Arc::new(demand))
+                    }
+                    CleanPlate => {
+                        let invalid = |reason| {
+                            PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+                                key: Box::new(key),
+                                reason,
+                            }
+                        };
+                        let placement = key.placement.ok_or_else(|| {
+                            invalid("Clean Plate requires an independent Clip input".into())
+                        })?;
+                        let node = &self.nodes[id.index()];
+                        let demand = crate::clean_plate::PreparedCleanPlateDemand::new(
+                            node.program(),
+                            &graph,
+                            placement,
+                            node.position().time_base,
+                            key.slot,
+                        )
+                        .map_err(|error| invalid(error.to_string()))?;
+                        PreparedAuxiliaryVisualSource::CleanPlate(Arc::new(demand))
+                    }
+                    GrainSample(_)
+                    | DataPlane(_)
+                    | Authored(
+                        VisualSourceReference::Unbound | VisualSourceReference::Asset { .. },
+                    ) => {
+                        unreachable!("only visual sources enter recursive preparation")
+                    }
+                };
+                self.nodes[id.index()].auxiliary_visual_sources.push((key, source));
+            }
             Ok(id)
         })();
-        let popped = self.active_path.pop();
-        debug_assert_eq!(popped, Some(sequence_id));
+        if whole_sequence {
+            let popped = self.active_path.pop();
+            debug_assert_eq!(popped, Some(sequence_id));
+        }
         result
+    }
+
+    fn prepare_auxiliary_sequence(
+        &mut self,
+        key: PreparedVisualAuxiliaryKey,
+        consumer_time: TimelineTime,
+        parent_color: &ProgramColorContext,
+        instance_path: &[PreparedVisualInstanceStep],
+        depth: usize,
+        intent: crate::TimelineRenderIntent,
+    ) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
+        let PreparedVisualAuxiliaryAddress::Authored(VisualSourceReference::Sequence {
+            sequence_id,
+            retime,
+        }) = key.address
+        else {
+            unreachable!("only Sequence keys enter recursive preparation");
+        };
+        let unavailable = |reason| unavailable_auxiliary_visual_source(key, intent, reason);
+        let invalid = |reason| PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+            key: Box::new(key),
+            reason,
+        };
+        let Some(child_program) = self.program(sequence_id)? else {
+            return unavailable(PreparedAuxiliaryVisualUnavailable::Missing);
+        };
+        let duration = child_program.total_duration();
+        if duration == TimelineTime::ZERO {
+            return unavailable(PreparedAuxiliaryVisualUnavailable::Empty);
+        }
+        let available = TimelineTimeRange::new(TimelineTime::ZERO, duration)
+            .map_err(|error| invalid(error.to_string()))?;
+        let time = retime
+            .sample(consumer_time, available)
+            .map_err(|error| invalid(error.to_string()))?;
+        let child_materialization = child_program.materialization_contract();
+        let child_resolution =
+            self.child_canvas_policy.child_resolution(sequence_id, child_materialization)?;
+        let Some(sample) = time.source_sample else {
+            return Ok(PreparedAuxiliaryVisualSource::Transparent {
+                time,
+                revision: child_program.sequence_revision(),
+                resolution: child_resolution,
+                sampling: child_materialization
+                    .image_sampling(child_resolution)
+                    .map_err(|error| invalid(error.to_string()))?,
+            });
+        };
+        let time_base = child_program.evaluation_time_base();
+        let frame_rate = Rational::new(time_base.den, time_base.num);
+        let child_position =
+            auxiliary_sequence_position_for_rate(sample, frame_rate).map_err(invalid)?;
+        let child_context = child_program
+            .nested_render_color_context(
+                parent_color,
+                NestedColorProcessing::PreserveChildWorkingSpace,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+        let mut child_path = instance_path.to_vec();
+        child_path.push(PreparedVisualInstanceStep::Auxiliary(key));
+        let checkpoint = self.nodes.len();
+        match self.prepare_node(
+            sequence_id,
+            child_position,
+            child_resolution,
+            child_context,
+            child_path.into(),
+            depth.saturating_add(1),
+            PreparedVisualFrameTarget::Sequence,
+        ) {
+            Ok(child) => Ok(PreparedAuxiliaryVisualSource::Child { child, time }),
+            Err(PreparedVisualFrameClosureError::Cycle { path }) => {
+                self.nodes.truncate(checkpoint);
+                unavailable(PreparedAuxiliaryVisualUnavailable::Cycle(path))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn prepare_auxiliary_clip(
+        &mut self,
+        owner: PreparedVisualFrameNodeId,
+        key: PreparedVisualAuxiliaryKey,
+        depth: usize,
+    ) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
+        let node = &self.nodes[owner.index()];
+        let at = key.placement.map_or(node.time(), |p| p.clip_time);
+        let intent = node.evaluation().plan().intent;
+        self.prepare_auxiliary_clip_at(&node.source_context(), key, at, depth, intent)
+    }
+
+    fn prepare_auxiliary_clip_at(
+        &mut self,
+        node: &PreparedVisualFrameSourceContext,
+        key: PreparedVisualAuxiliaryKey,
+        at: TimelineTime,
+        depth: usize,
+        intent: crate::TimelineRenderIntent,
+    ) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
+        let PreparedVisualAuxiliaryAddress::Authored(VisualSourceReference::Clip {
+            clip_id,
+            retime,
+        }) = key.address
+        else {
+            unreachable!("only Clip keys enter standalone Clip preparation");
+        };
+        let schedule = node.program().schedule();
+        let invalid = |reason| PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+            key: Box::new(key),
+            reason,
+        };
+        let sample = match key.placement {
+            Some(consumer) => schedule.evaluate_auxiliary_clip_at(consumer, clip_id, retime, at),
+            None => schedule.evaluate_auxiliary_clip_for_grade(at, clip_id, retime),
+        };
+        let sample = match sample {
+            Ok(sample) => sample,
+            Err(error) => {
+                let reason = match error {
+                    AuxiliaryClipAdmissionError::Unavailable { .. } => {
+                        PreparedAuxiliaryVisualUnavailable::ClipUnavailable
+                    }
+                    AuxiliaryClipAdmissionError::NotEarlier { .. } => {
+                        PreparedAuxiliaryVisualUnavailable::ClipNotEarlier
+                    }
+                    AuxiliaryClipAdmissionError::NotIndependent { .. } => {
+                        PreparedAuxiliaryVisualUnavailable::ClipNotIndependent
+                    }
+                    other => return Err(invalid(other.to_string())),
+                };
+                return unavailable_auxiliary_visual_source(key, intent, reason);
+            }
+        };
+        let time = sample.time();
+        let resolution = node.execution_resolution();
+        if sample.source().is_none() {
+            return Ok(PreparedAuxiliaryVisualSource::Transparent {
+                time,
+                revision: node.program().sequence_revision(),
+                resolution,
+                sampling: node
+                    .materialization_contract()
+                    .image_sampling(resolution)
+                    .map_err(|error| invalid(error.to_string()))?,
+            });
+        }
+        let placement = sample.placement();
+        let source_time = schedule
+            .clip_to_sequence_time(placement, placement.clip_time)
+            .map_err(|error| invalid(error.to_string()))?;
+        let time_base = node.program().evaluation_time_base();
+        let frame_rate = Rational::new(time_base.den, time_base.num);
+        let position = source_time
+            .to_frame_position(frame_rate, FrameRounding::Floor)
+            .map_err(|error| invalid(error.to_string()))?;
+        let mut path = node.instance_path().to_vec();
+        path.push(PreparedVisualInstanceStep::Auxiliary(key));
+        let child = self.prepare_node(
+            node.program().sequence_id(),
+            position,
+            resolution,
+            node.color_context().clone(),
+            path.into(),
+            depth.saturating_add(1),
+            PreparedVisualFrameTarget::AuxiliaryClip(&sample),
+        )?;
+        Ok(PreparedAuxiliaryVisualSource::Child { child, time })
+    }
+
+    fn prepare_clip_effect_input(
+        &mut self,
+        owner: PreparedVisualFrameNodeId,
+        key: PreparedVisualAuxiliaryKey,
+        graph: &CompiledEffectGraph,
+        offset: TimelineTime,
+        depth: usize,
+    ) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
+        let invalid = |reason| PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+            key: Box::new(key),
+            reason,
+        };
+        let node = &self.nodes[owner.index()];
+        let placement = key.placement.ok_or_else(|| {
+            invalid("a Timeline Grade has no standalone Clip input history".into())
+        })?;
+        let stage = graph
+            .stage_bindings()
+            .get(key.stage_index)
+            .ok_or_else(|| invalid("historical source has no owner stage".into()))?;
+        let input = node
+            .program()
+            .prepare_clip_effect_input_sample(
+                placement,
+                stage,
+                VisualSourceRetime { time_offset: offset, ..Default::default() },
+                node.position().time_base,
+            )
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| invalid("clamped historical Clip input has no picture".into()))?;
+        let time = input.sample().time();
+        let placement = input.sample().placement();
+        // An in-edge clamp can make many tiles select the same prefix raster.
+        // Share it within this owner without merging unrelated instance paths.
+        if let Some(child) = node.auxiliary_visual_sources().iter().find_map(|(_, source)| {
+            let PreparedAuxiliaryVisualSource::Child { child, .. } = source else {
+                return None;
+            };
+            let previous = self.nodes.get(child.index())?.clip_effect_input()?;
+            (previous.sample().placement() == placement && previous.origin() == input.origin())
+                .then_some(*child)
+        }) {
+            return Ok(PreparedAuxiliaryVisualSource::Child { child, time });
+        }
+        let selected = node
+            .program()
+            .schedule()
+            .clip_to_sequence_time(placement, placement.clip_time)
+            .map_err(|error| invalid(error.to_string()))?;
+        let position = selected
+            .to_frame_position(
+                Rational::new(node.position().time_base.den, node.position().time_base.num),
+                FrameRounding::Floor,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+        if self.clip_effect_input_samples >= MAX_CLIP_EFFECT_INPUT_SAMPLES {
+            return Err(invalid(format!(
+                "historical Clip input closure exceeds {MAX_CLIP_EFFECT_INPUT_SAMPLES} unique samples"
+            )));
+        }
+        self.clip_effect_input_samples += 1;
+        let mut path = node.instance_path().to_vec();
+        path.push(PreparedVisualInstanceStep::Auxiliary(key));
+        let child = self.prepare_node(
+            node.sequence_id(),
+            position,
+            node.execution_resolution(),
+            node.color_context().clone(),
+            path.into(),
+            depth.saturating_add(1),
+            PreparedVisualFrameTarget::ClipEffectInput(&input),
+        )?;
+        Ok(PreparedAuxiliaryVisualSource::Child { child, time })
     }
 
     fn program(
@@ -1353,6 +2149,26 @@ where
         }
         self.programs.insert(sequence_id, Arc::clone(&program));
         Ok(Some(program))
+    }
+}
+
+fn unavailable_auxiliary_visual_source(
+    key: PreparedVisualAuxiliaryKey,
+    intent: crate::TimelineRenderIntent,
+    reason: PreparedAuxiliaryVisualUnavailable,
+) -> Result<PreparedAuxiliaryVisualSource, PreparedVisualFrameClosureError> {
+    if matches!(
+        intent,
+        crate::TimelineRenderIntent::Export | crate::TimelineRenderIntent::ReferenceOutput
+    ) {
+        Err(
+            PreparedVisualFrameClosureError::UnavailableAuxiliaryVisualSource {
+                key: Box::new(key),
+                reason,
+            },
+        )
+    } else {
+        Ok(PreparedAuxiliaryVisualSource::Unavailable(reason))
     }
 }
 
@@ -1398,6 +2214,97 @@ pub(crate) fn nested_visual_position(
     // evaluation is a concrete grid coordinate, so its own downstream sources
     // start from that coordinate rather than consuming this boundary again.
     target.to_frame_position(rate).map_err(|error| error.to_string())
+}
+
+fn exact_nested_visual_position_for_rate(
+    target: SourceSampleTarget,
+    frame_rate: Rational,
+) -> Result<FramePosition, String> {
+    let frame_position = target.to_frame_position(frame_rate).map_err(|error| error.to_string())?;
+    if target.boundary() == mondrian_core::SourceSamplingBoundary::Covering
+        && TimelineTime::from_frame_position(frame_position).map_err(|error| error.to_string())?
+            == target.time()
+    {
+        return Ok(frame_position);
+    }
+    let field_rate = Rational::new(
+        frame_rate
+            .num
+            .checked_mul(2)
+            .ok_or_else(|| "nested field-rate grid overflowed".to_owned())?,
+        frame_rate.den,
+    );
+    let field_position = target.to_frame_position(field_rate).map_err(|error| error.to_string())?;
+    let selected_time =
+        TimelineTime::from_frame_position(field_position).map_err(|error| error.to_string())?;
+    let exact = match target.boundary() {
+        mondrian_core::SourceSamplingBoundary::Covering => selected_time == target.time(),
+        mondrian_core::SourceSamplingBoundary::StrictPredecessor => selected_time < target.time(),
+    };
+    if !exact {
+        return Err(format!(
+            "nested source time {} is not representable on the child frame or field grid",
+            target.time()
+        ));
+    }
+    Ok(field_position)
+}
+
+pub(crate) fn exact_nested_visual_position(
+    target: SourceSampleTarget,
+    sequence: &Sequence,
+) -> Result<FramePosition, String> {
+    exact_nested_visual_position_for_rate(target, sequence.settings.frame_rate)
+}
+
+fn auxiliary_sequence_position_for_rate(
+    target: SourceSampleTarget,
+    frame_rate: Rational,
+) -> Result<FramePosition, String> {
+    match exact_nested_visual_position_for_rate(target, frame_rate) {
+        Ok(position) => Ok(position),
+        Err(_) => target.to_frame_position(frame_rate).map_err(|error| error.to_string()),
+    }
+}
+
+/// A VisualSource selects the presentation interval of the referenced Sequence.
+/// Preserve an exact frame/field match first and otherwise select its covering interval.
+pub(crate) fn auxiliary_sequence_position(
+    target: SourceSampleTarget,
+    sequence: &Sequence,
+) -> Result<FramePosition, String> {
+    match exact_nested_visual_position(target, sequence) {
+        Ok(position) => Ok(position),
+        Err(_) => target
+            .to_frame_position(sequence.settings.frame_rate)
+            .map_err(|error| error.to_string()),
+    }
+}
+
+fn collect_auxiliary_visual_keys(
+    plan: &TimelineRenderPlan,
+) -> Vec<(PreparedVisualAuxiliaryKey, Arc<CompiledEffectGraph>)> {
+    let mut keys = Vec::new();
+    for element in &plan.elements {
+        let _: Result<(), std::convert::Infallible> =
+            element.visit_effect_graphs(|placement, graph| {
+                keys.extend(graph.auxiliary_inputs().iter().filter_map(|spec| {
+                    let key = PreparedVisualAuxiliaryKey::for_slot(graph, placement, spec.slot())?;
+                    matches!(
+                        key.address,
+                        PreparedVisualAuxiliaryAddress::Authored(
+                            VisualSourceReference::Sequence { .. }
+                                | VisualSourceReference::Clip { .. }
+                        ) | PreparedVisualAuxiliaryAddress::InputHistory(_)
+                            | PreparedVisualAuxiliaryAddress::TimeDisplacement
+                            | PreparedVisualAuxiliaryAddress::CleanPlate
+                    )
+                    .then(|| (key, Arc::clone(graph)))
+                }));
+                Ok(())
+            });
+    }
+    keys
 }
 
 fn collect_nested_demands(
@@ -1566,6 +2473,20 @@ pub enum PreparedVisualFrameClosureError {
     Cycle {
         /// Closed cycle path, including the repeated final identity.
         path: Vec<SequenceId>,
+    },
+    /// A strict visual execution requires every referenced Sequence source.
+    UnavailableAuxiliaryVisualSource {
+        /// Exact consumer and address.
+        key: Box<PreparedVisualAuxiliaryKey>,
+        /// Proven unavailability.
+        reason: PreparedAuxiliaryVisualUnavailable,
+    },
+    /// A present visual source had an invalid time, image or color contract.
+    AuxiliaryVisualSourcePreparation {
+        /// Exact consumer and address.
+        key: Box<PreparedVisualAuxiliaryKey>,
+        /// Specific preparation failure.
+        reason: String,
     },
     /// A nested plan referred to a Sequence absent from the immutable closure.
     MissingNestedSequence {
@@ -1736,6 +2657,12 @@ impl fmt::Display for PreparedVisualFrameClosureError {
                     .collect::<Vec<_>>()
                     .join(" -> ")
             ),
+            Self::UnavailableAuxiliaryVisualSource { key, reason } => {
+                write!(formatter, "auxiliary visual source {key:?} is unavailable: {reason:?}")
+            }
+            Self::AuxiliaryVisualSourcePreparation { key, reason } => {
+                write!(formatter, "auxiliary visual source {key:?} failed preparation: {reason}")
+            }
             Self::MissingNestedSequence {
                 parent_sequence_id,
                 nested_sequence_id,
@@ -1864,6 +2791,133 @@ mod tests {
             .expect("valid test color context")
     }
 
+    fn closure_with_auxiliary_program_view(
+        sequence: &Sequence,
+        base: Arc<PreparedVisualProgram>,
+        view: Arc<PreparedVisualProgram>,
+        intent: crate::TimelineRenderIntent,
+    ) -> Result<PreparedVisualFrameClosure<()>, PreparedVisualFrameClosureError> {
+        prepare_bound_visual_frame_closure(
+            PreparedVisualFrameClosureRequest {
+                root_sequence: sequence,
+                sequences: &[],
+                root_position: FramePosition::new(0, sequence.time_base()),
+                root_resolution: Resolution { width: 1, height: 1 },
+                root_color_context: root_color_context(sequence),
+                child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
+            },
+            |sequence| {
+                PreparedVisualProgramBinding::checked(sequence, Arc::clone(&base))
+                    .map_err(|error| error.to_string())
+            },
+            |_, position, resolution, _, _| {
+                let mut plan = evaluate_prepared_visual_program(
+                    &view,
+                    crate::TimelineEvaluationRequest::preview(position, 1.0),
+                )
+                .map_err(|error| error.to_string())?;
+                // Deliberately permit a forged Export frame in the negative
+                // test, bypassing the ordinary public evaluation guard.
+                plan.intent = intent;
+                let extent =
+                    mondrian_effects::EffectFrameExtent::new(resolution.width, resolution.height);
+                let frame = crate::timeline_temporal::prepare_timeline_temporal_execution(
+                    &view,
+                    &plan,
+                    7,
+                    mondrian_effects::EffectExecutionContinuity::Discontinuous,
+                    extent,
+                    extent.full_frame_roi(),
+                    mondrian_core::ExecutionCancellationToken::new(),
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(PreparedVisualFrameEvaluation::new(frame, ())
+                    .with_auxiliary_preview_program(Arc::clone(&view)))
+            },
+        )
+    }
+
+    fn source_view(program: &PreparedVisualProgram) -> Arc<PreparedVisualProgram> {
+        Arc::new(
+            program
+                .with_auxiliary_preview_unavailable_sources(&[
+                    mondrian_core::VisualSourceReference::Asset {
+                        asset_id: mondrian_core::AssetId::new(),
+                        retime: mondrian_core::VisualSourceRetime::default(),
+                    },
+                ])
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn auxiliary_preview_closure_keeps_the_exact_view_for_later_execution() {
+        let sequence = Sequence::new("selected source view");
+        let base =
+            Arc::new(PreparedVisualProgram::prepare_for_auxiliary_preview(&sequence).unwrap());
+        let view = source_view(&base);
+        let closure = closure_with_auxiliary_program_view(
+            &sequence,
+            Arc::clone(&base),
+            Arc::clone(&view),
+            crate::TimelineRenderIntent::Preview,
+        )
+        .unwrap();
+        let node = closure.node(closure.root()).unwrap();
+        assert!(Arc::ptr_eq(node.program(), &view));
+        assert!(!Arc::ptr_eq(node.program(), &base));
+        let mapped = closure.try_map_payload(|_, _| Ok::<_, String>(9_u8)).unwrap();
+        assert!(Arc::ptr_eq(
+            mapped.node(mapped.root()).unwrap().program(),
+            &view
+        ));
+        assert_eq!(
+            *mapped.node(mapped.root()).unwrap().evaluation().payload(),
+            9
+        );
+    }
+
+    #[test]
+    fn auxiliary_preview_closure_refuses_an_independently_prepared_program_view() {
+        let sequence = Sequence::new("foreign source view");
+        let base =
+            Arc::new(PreparedVisualProgram::prepare_for_auxiliary_preview(&sequence).unwrap());
+        let foreign = PreparedVisualProgram::prepare_for_auxiliary_preview(&sequence).unwrap();
+        let error = closure_with_auxiliary_program_view(
+            &sequence,
+            base,
+            source_view(&foreign),
+            crate::TimelineRenderIntent::Preview,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            PreparedVisualFrameClosureError::Evaluation { .. }
+        ));
+        assert!(error.to_string().contains("original frozen program authority"));
+    }
+
+    #[test]
+    fn auxiliary_preview_closure_refuses_program_views_in_forged_export_frames() {
+        let sequence = Sequence::new("source view export guard");
+        let base =
+            Arc::new(PreparedVisualProgram::prepare_for_auxiliary_preview(&sequence).unwrap());
+        let view = source_view(&base);
+        for intent in [
+            crate::TimelineRenderIntent::Export,
+            crate::TimelineRenderIntent::ReferenceOutput,
+        ] {
+            let error = closure_with_auxiliary_program_view(
+                &sequence,
+                Arc::clone(&base),
+                Arc::clone(&view),
+                intent,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("cannot install an auxiliary Preview program view"));
+        }
+    }
+
     fn prepare_direct_closure(
         root: &Sequence,
         sequences: &[Sequence],
@@ -1878,6 +2932,7 @@ mod tests {
             root_resolution,
             child_canvas_policy,
             &ProjectColorEnvironment::default(),
+            crate::TimelineRenderIntent::Export,
         )
     }
 
@@ -1888,6 +2943,7 @@ mod tests {
         root_resolution: Resolution,
         child_canvas_policy: PreparedVisualChildCanvasPolicy,
         color_environment: &ProjectColorEnvironment,
+        intent: crate::TimelineRenderIntent,
     ) -> Result<PreparedVisualFrameClosure<()>, PreparedVisualFrameClosureError> {
         let root_color_context = root
             .settings
@@ -1908,11 +2964,13 @@ mod tests {
                     .map_err(|error| error.to_string())
             },
             |program, position, resolution, _, _| {
-                let plan = evaluate_prepared_visual_program(
-                    program,
-                    crate::TimelineEvaluationRequest::export(position),
-                )
-                .map_err(|error| error.to_string())?;
+                let request = if intent == crate::TimelineRenderIntent::Preview {
+                    crate::TimelineEvaluationRequest::preview(position, 1.0)
+                } else {
+                    crate::TimelineEvaluationRequest::export(position)
+                };
+                let plan = evaluate_prepared_visual_program(program, request)
+                    .map_err(|error| error.to_string())?;
                 let extent =
                     mondrian_effects::EffectFrameExtent::new(resolution.width, resolution.height);
                 let prepared = crate::timeline_temporal::prepare_timeline_temporal_execution(
@@ -1928,6 +2986,283 @@ mod tests {
                 Ok(PreparedVisualFrameEvaluation::new(prepared, ()))
             },
         )
+    }
+
+    #[derive(Default)]
+    struct AuxiliaryRecordingAdapter(Vec<PreparedVisualFrameNodeId>);
+
+    impl PreparedVisualExecutionAdapter<()> for AuxiliaryRecordingAdapter {
+        type Output = PreparedVisualFrameNodeId;
+        type Error = std::convert::Infallible;
+
+        fn materialize_node(
+            &mut self,
+            inputs: PreparedVisualExecutionNodeInputs<'_, (), Self::Output>,
+        ) -> Result<Self::Output, Self::Error> {
+            let node = inputs.node();
+            if let Some((parent, key)) = inputs.inbound_auxiliary() {
+                assert!(inputs.inbound_binding().is_none());
+                assert_eq!(
+                    node.instance_path().last(),
+                    Some(&PreparedVisualInstanceStep::Auxiliary(*key))
+                );
+                assert!(inputs
+                    .closure()
+                    .node(parent)
+                    .unwrap()
+                    .auxiliary_visual_sources()
+                    .iter()
+                    .any(|(candidate, _)| candidate == key));
+            }
+            for (key, source) in node.auxiliary_visual_sources() {
+                if let PreparedAuxiliaryVisualSource::Child { child, .. } = source {
+                    assert_eq!(inputs.auxiliary_output(*key), Some(child));
+                    assert!(inputs.child_output(*child).is_none());
+                }
+            }
+            self.0.push(node.id());
+            Ok(node.id())
+        }
+    }
+
+    #[test]
+    fn auxiliary_sequence_uses_the_covering_child_frame_for_off_grid_times() {
+        let mut child = Sequence::new("fractional auxiliary time");
+        child.settings.frame_rate = Rational::new(30_000, 1_001);
+        let target = SourceSampleTarget::covering(TimelineTime::new(1, 4).unwrap());
+        assert!(exact_nested_visual_position(target, &child).is_err());
+        let selected = auxiliary_sequence_position(target, &child).unwrap();
+        assert_eq!(
+            selected,
+            FramePosition::new(7, Rational::new(1_001, 30_000))
+        );
+        let next = TimelineTime::new(8_008, 30_000).unwrap();
+        let previous =
+            auxiliary_sequence_position(SourceSampleTarget::strict_predecessor(next), &child)
+                .unwrap();
+        assert_eq!(
+            TimelineTime::from_frame_position(previous).unwrap(),
+            TimelineTime::new(15_015, 60_000).unwrap()
+        );
+    }
+
+    #[test]
+    fn auxiliary_sequence_binds_its_own_exact_child_even_with_an_ordinary_nested_placement() {
+        use crate::prepared_visual_program::tests::auxiliary_preview_matte;
+        use mondrian_core::{AssetId, Color, VisualSourceRetime};
+
+        let mut child = Sequence::new("sampled child");
+        child.settings.frame_rate = Rational::new(50, 1);
+        child.settings.resolution = Resolution { width: 16, height: 16 };
+        child.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(
+                    AssetId::new(),
+                    Color::from_hex(0x22_44_66),
+                    TimelineTime::ZERO,
+                    TimelineTime::ONE,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut root = Sequence::new("two occurrences of one child");
+        root.settings.frame_rate = Rational::new(25, 1);
+        let offset = TimelineTime::new(1, 25).unwrap();
+        let reference = VisualSourceReference::Sequence {
+            sequence_id: child.id,
+            retime: VisualSourceRetime { time_offset: offset, ..Default::default() },
+        };
+        let mut clip =
+            Clip::new_nested_sequence(child.id, TimelineTime::ZERO, TimelineTime::ONE, None)
+                .unwrap();
+        clip.add_effect_node(auxiliary_preview_matte(reference));
+        root.video_tracks[0].add_clip(clip).unwrap();
+
+        let closure = prepare_direct_closure(
+            &root,
+            std::slice::from_ref(&child),
+            2,
+            Resolution { width: 16, height: 16 },
+            PreparedVisualChildCanvasPolicy::Authored,
+        )
+        .unwrap();
+        let root = closure.node(closure.root()).unwrap();
+        let [(key, PreparedAuxiliaryVisualSource::Child { child: auxiliary_id, time })] =
+            root.auxiliary_visual_sources()
+        else {
+            panic!("expected exactly one auxiliary child binding");
+        };
+        assert_eq!(
+            key.address,
+            PreparedVisualAuxiliaryAddress::Authored(reference)
+        );
+        assert_eq!(key.stage_index, 0);
+        assert_eq!(key.slot, 0);
+        let expected_auxiliary_time = root.time().checked_add(offset).unwrap();
+        assert_eq!(
+            time.source_sample,
+            Some(SourceSampleTarget::covering(expected_auxiliary_time))
+        );
+        let normal_id = root.bindings()[0].child();
+        assert_ne!(normal_id, *auxiliary_id);
+        let normal = closure.node(normal_id).unwrap();
+        let auxiliary = closure.node(*auxiliary_id).unwrap();
+        assert_eq!(auxiliary.sequence_id(), child.id);
+        assert_eq!(normal.time(), root.time());
+        assert_eq!(normal.frame(), 4);
+        assert_eq!(auxiliary.time(), expected_auxiliary_time);
+        assert_eq!(auxiliary.frame(), 6);
+        assert_eq!(
+            auxiliary.instance_path(),
+            &[PreparedVisualInstanceStep::Auxiliary(*key)]
+        );
+        assert_ne!(auxiliary.instance_path(), normal.instance_path());
+        let mut adapter = AuxiliaryRecordingAdapter::default();
+        let result = execute_prepared_visual_closure(&closure, &mut adapter).unwrap();
+        assert_eq!(result, closure.root());
+        assert_eq!(adapter.0, vec![normal_id, *auxiliary_id, closure.root()]);
+    }
+
+    #[test]
+    fn auxiliary_sequence_detects_cycles_that_include_an_ordinary_nested_edge() {
+        use crate::prepared_visual_program::tests::auxiliary_preview_matte;
+        use mondrian_core::{AssetId, Color, VisualSourceRetime};
+
+        let mut root = Sequence::new("root auxiliary consumer");
+        let mut child = Sequence::new("nested route back to root");
+        child.video_tracks[0]
+            .add_clip(
+                Clip::new_nested_sequence(root.id, TimelineTime::ZERO, TimelineTime::ONE, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let reference = VisualSourceReference::Sequence {
+            sequence_id: child.id,
+            retime: VisualSourceRetime::default(),
+        };
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            Color::from_hex(0x22_44_66),
+            TimelineTime::ZERO,
+            TimelineTime::ONE,
+        )
+        .unwrap();
+        clip.add_effect_node(auxiliary_preview_matte(reference));
+        root.video_tracks[0].add_clip(clip).unwrap();
+        let expected = vec![root.id, child.id, root.id];
+        let error = prepare_direct_closure(
+            &root,
+            &[child],
+            0,
+            Resolution { width: 16, height: 16 },
+            PreparedVisualChildCanvasPolicy::Authored,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, PreparedVisualFrameClosureError::UnavailableAuxiliaryVisualSource {
+            key, reason: PreparedAuxiliaryVisualUnavailable::Cycle(path),
+        } if key.address == PreparedVisualAuxiliaryAddress::Authored(reference) && path == expected)
+        );
+    }
+
+    #[test]
+    fn auxiliary_sequence_cycle_is_scoped_to_one_preview_occurrence() {
+        use crate::prepared_visual_program::tests::auxiliary_preview_matte;
+        use mondrian_core::{AssetId, Color, VisualSourceRetime};
+
+        let mut root = Sequence::new("root");
+        let mut x = Sequence::new("sampled X");
+        let mut y = Sequence::new("consumer Y");
+        for sequence in [&mut root, &mut x, &mut y] {
+            sequence.settings.frame_rate = Rational::new(25, 1);
+            sequence.settings.resolution = Resolution { width: 16, height: 16 };
+        }
+        let nested = |id, duration| {
+            Clip::new_nested_sequence(id, TimelineTime::ZERO, duration, None).unwrap()
+        };
+        let solid = || {
+            Clip::new_solid_color(
+                AssetId::new(),
+                Color::from_hex(0x22_44_66),
+                TimelineTime::ZERO,
+                TimelineTime::ONE,
+            )
+            .unwrap()
+        };
+        x.video_tracks[0].add_clip(solid()).unwrap();
+        x.video_tracks[1]
+            .add_clip(nested(y.id, TimelineTime::new(1, 5).unwrap()))
+            .unwrap();
+        let reference = VisualSourceReference::Sequence {
+            sequence_id: x.id,
+            retime: VisualSourceRetime::default(),
+        };
+        let mut consumer = solid();
+        consumer.add_effect_node(auxiliary_preview_matte(reference));
+        y.video_tracks[0].add_clip(consumer).unwrap();
+        root.video_tracks[0].add_clip(nested(x.id, TimelineTime::ONE)).unwrap();
+        let late_sample = TimelineTime::new(1, 2).unwrap();
+        let mut late_y = nested(y.id, late_sample);
+        late_y.set_source_origin(late_sample).unwrap();
+        root.video_tracks[1].add_clip(late_y).unwrap();
+
+        let (x_id, y_id) = (x.id, y.id);
+        let closure = prepare_direct_closure_with_color_environment(
+            &root,
+            &[x, y],
+            FramePosition::new(0, root.time_base()),
+            root.settings.resolution,
+            PreparedVisualChildCanvasPolicy::Authored,
+            &ProjectColorEnvironment::default(),
+            crate::TimelineRenderIntent::Preview,
+        )
+        .unwrap();
+        let root = closure.node(closure.root()).unwrap();
+        let early_x = closure.node(root.bindings()[0].child()).unwrap();
+        let early_y = closure.node(early_x.bindings()[0].child()).unwrap();
+        let late_y = closure.node(root.bindings()[1].child()).unwrap();
+        let [(
+            early_key,
+            PreparedAuxiliaryVisualSource::Unavailable(PreparedAuxiliaryVisualUnavailable::Cycle(
+                cycle,
+            )),
+        )] = early_y.auxiliary_visual_sources()
+        else {
+            panic!("early Y must retain its own cycle evidence");
+        };
+        let [(late_key, PreparedAuxiliaryVisualSource::Child { child, time, .. })] =
+            late_y.auxiliary_visual_sources()
+        else {
+            panic!("later Y must retain the available X source");
+        };
+        assert_eq!(early_key.address, late_key.address);
+        assert_eq!(cycle, &[x_id, y_id, x_id]);
+        let late_x = closure.node(*child).unwrap();
+        // The incoming target is 12.5 frames. Y samples the covering
+        // 25 fps cell, and its auxiliary must follow Y's selected instant.
+        assert_eq!(
+            root.bindings()[1].source_sample(),
+            SourceSampleTarget::covering(late_sample),
+        );
+        let selected = TimelineTime::new(12, 25).unwrap();
+        assert_eq!(late_y.frame(), 12);
+        assert_eq!(late_y.time(), selected);
+        assert_eq!(time.requested_time, selected);
+        assert_eq!(
+            time.source_sample,
+            Some(SourceSampleTarget::covering(selected))
+        );
+        assert_eq!(late_x.time(), selected);
+        assert!(late_x.bindings().is_empty());
+        assert_eq!(closure.nodes().len(), 5);
+        let mut adapter = AuxiliaryRecordingAdapter::default();
+        assert!(matches!(
+            execute_prepared_visual_closure(&closure, &mut adapter),
+            Err(crate::PreparedVisualExecutionError::Structure(
+                crate::PreparedVisualExecutionStructureError::UnresolvedAuxiliaryVisualSource { node, slot },
+            )) if node == early_y.id() && slot == early_key.slot
+        ));
+        assert!(adapter.0.is_empty());
     }
 
     #[test]
@@ -2485,6 +3820,7 @@ mod tests {
             &ProjectColorEnvironment::new(mondrian_core::ColorEngine::Aces {
                 preset: mondrian_core::AcesConfigPreset::StudioV4Aces2Ocio25,
             }),
+            crate::TimelineRenderIntent::Export,
         )
         .expect("prepared closure");
         let binding = &closure.node(closure.root()).expect("root").bindings()[0];
@@ -2656,6 +3992,7 @@ mod tests {
                 child.settings.resolution,
                 PreparedVisualChildCanvasPolicy::Authored,
                 &ProjectColorEnvironment::default(),
+                crate::TimelineRenderIntent::Export,
             )
             .expect("explicit field-grid covering cell");
             let binding = &closure.node(closure.root()).expect("root").bindings()[0];
@@ -2725,10 +4062,12 @@ mod tests {
         assert!(bindings.iter().all(|binding| {
             closure.node(binding.child()).is_some_and(|node| {
                 node.instance_path()
-                    == [PreparedVisualNestedInstanceStep {
-                        placement: binding.placement(),
-                        sample: PreparedVisualNestedSample::Current,
-                    }]
+                    == [PreparedVisualInstanceStep::Nested(
+                        PreparedVisualNestedInstanceStep {
+                            placement: binding.placement(),
+                            sample: PreparedVisualNestedSample::Current,
+                        },
+                    )]
             })
         }));
     }

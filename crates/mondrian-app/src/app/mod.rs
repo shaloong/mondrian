@@ -115,6 +115,7 @@ mod audio_authoring;
 mod audio_curve_clipboard;
 mod audio_idle_warmup;
 mod audio_monitoring;
+pub(crate) mod channel_mixer_matrix;
 mod clip_authoring;
 #[cfg(test)]
 mod contextual_effect_authoring_tests;
@@ -232,6 +233,7 @@ pub(crate) mod owned_worker_lifecycle;
 mod playback_acceptance;
 pub(crate) mod playback_preview;
 pub(crate) mod preview_access_mode;
+pub(crate) mod preview_auxiliary;
 pub(crate) mod preview_cache_policy;
 pub(crate) mod preview_cpu_execution;
 pub(crate) mod preview_cpu_fallback_task;
@@ -279,8 +281,13 @@ pub use project_packaging::{
     verify_portable_project_package, PortableDependencyFile, PortableDependencyInventory,
     PortableDependencyIssue, PortablePackageFile, PortablePackageManifest,
 };
+pub(crate) mod clip_analysis;
+mod clip_stabilization;
+pub(crate) mod paint_authoring;
 pub(crate) use project_persistence::ProjectPersistenceFailureCategory;
 pub(crate) mod parameter_gesture;
+mod planar_transfer;
+mod point_track_transfer;
 mod project_persistence;
 mod project_recovery;
 pub(crate) mod project_runtime;
@@ -511,6 +518,7 @@ pub struct AppState {
     /// navigation, author generations, and project-wide Undo/Redo.
     pub(crate) authoring: Option<AuthoringSession>,
     pub(crate) active_parameter_gesture: Option<parameter_gesture::ActiveParameterGesture>,
+    repair_editor: Option<paint_authoring::repair::RepairSession>,
     native_audio_editor: Option<native_audio_editor::NativeAudioEditorProductContext>,
     // App lifetime, not surface lifetime: replaced/closed contexts cannot reuse A.
     native_parameter_query_serial: u64,
@@ -660,6 +668,7 @@ pub struct AppState {
     media_asset_mutations: media_asset_mutation::MediaAssetMutationExecution,
     /// Instance-owned, bounded Mask tracking execution and result cache.
     visual_tracking: visual_tracking::VisualTrackingService,
+    clip_analysis: clip_analysis::ClipAnalysisService,
 }
 
 #[cfg(test)]
@@ -803,6 +812,7 @@ impl AppState {
             event_bus: EventBus::new(),
             authoring: None,
             active_parameter_gesture: None,
+            repair_editor: None,
             native_audio_editor: None,
             native_parameter_query_serial: 0,
             native_audio_author_work: None,
@@ -878,6 +888,7 @@ impl AppState {
             pending_timeline_file_drops: HashMap::new(),
             media_asset_mutations: media_asset_mutation::MediaAssetMutationExecution::new(),
             visual_tracking: visual_tracking::VisualTrackingService::new(),
+            clip_analysis: clip_analysis::ClipAnalysisService::default(),
         }
     }
 
@@ -1219,6 +1230,7 @@ impl AppState {
     pub(crate) fn test_set_sequence(&mut self, sequence: Option<Sequence>) {
         let Some(sequence) = sequence else {
             self.visual_tracking.cancel_all();
+            self.clip_analysis.cancel_all();
             self.media_import.bind_project(None);
             self.media_import_batches.clear();
             self.pending_timeline_file_drops.clear();
@@ -1332,6 +1344,7 @@ impl AppState {
     pub(crate) fn test_set_asset_library(&mut self, library: Option<Arc<AssetLibrary>>) {
         let Some(library) = library else {
             self.visual_tracking.cancel_all();
+            self.clip_analysis.cancel_all();
             self.media_import.bind_project(None);
             self.media_import_batches.clear();
             self.pending_timeline_file_drops.clear();
@@ -1358,6 +1371,7 @@ impl AppState {
                 .expect("replace test asset library"),
         );
         self.visual_tracking.cancel_all();
+        self.clip_analysis.cancel_all();
         self.manual_project_file_destination = None;
         self.manual_project_file_applied_request = None;
         self.synchronize_audio_idle_warmup_binding();

@@ -144,6 +144,7 @@ pub(super) fn prepare(
         Some(context),
         EffectPreparationContext::new(&LutPreparationCache::uncached())
             .with_image_inputs(&[layout]),
+        false,
     )
     .unwrap()
 }

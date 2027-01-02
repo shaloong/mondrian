@@ -7,7 +7,24 @@ pub(in crate::app_ui::panels) fn inspector_property_row(
     target: Option<InspectorPropertyTarget>,
     current_key: Option<bool>,
 ) -> PropertyRow {
-    let value = inspector_property_value_widget(localizer, property, can_edit, target.clone());
+    inspector_property_row_with_masks(localizer, property, can_edit, target, current_key, &[])
+}
+
+pub(in crate::app_ui::panels) fn inspector_property_row_with_masks(
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    target: Option<InspectorPropertyTarget>,
+    current_key: Option<bool>,
+    masks: &[InspectorMaskModel],
+) -> PropertyRow {
+    let value = inspector_property_value_widget_with_masks(
+        localizer,
+        property,
+        can_edit,
+        target.clone(),
+        masks,
+    );
     let value: Box<dyn Widget> = if let Some((current, toggle)) =
         current_key.zip(target.as_ref().and_then(inspector_toggle_key_action))
     {
@@ -93,6 +110,9 @@ pub(in crate::app_ui::panels) fn effect_property_row_height(value: &PropertyValu
         PropertyValue::QualifierSamples(samples) => {
             return Some((samples.samples().len() as f32 + 1.0) * 34.0);
         }
+        PropertyValue::MaskCorrespondencePoints(points) => {
+            return Some((3.0 * points.points().len() as f32 + 1.0) * 34.0);
+        }
         PropertyValue::Vec2(_) | PropertyValue::DoubleVec2(_) | PropertyValue::IntVec2(_) => 2,
         PropertyValue::Vec3(_)
         | PropertyValue::DoubleVec3(_)
@@ -134,6 +154,16 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget(
     property: &InspectorEffectPropertyModel,
     can_edit: bool,
     target: Option<InspectorPropertyTarget>,
+) -> Box<dyn Widget> {
+    inspector_property_value_widget_with_masks(localizer, property, can_edit, target, &[])
+}
+
+pub(in crate::app_ui::panels) fn inspector_property_value_widget_with_masks(
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    target: Option<InspectorPropertyTarget>,
+    masks: &[InspectorMaskModel],
 ) -> Box<dyn Widget> {
     let can_edit = can_edit && target.is_some();
     match &property.value {
@@ -199,7 +229,13 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget(
             )
         }
         PropertyValue::Color(value) => {
-            let trigger = color_picker_trigger(*value).enabled(can_edit);
+            let mut trigger = color_picker_trigger(*value).enabled(can_edit);
+            if mondrian_effects::integrated_color::is_hdr_wheel_color(&property.schema.parameter_id)
+            {
+                trigger
+                    .picker_mut()
+                    .set_area_mode(mondrian_ui_widgets::ColorPickerAreaMode::Wheel);
+            }
             Box::new(trigger.on_change(move |color| {
                 inspector_property_action(target.clone(), PropertyValue::Color(color))
             }))
@@ -208,6 +244,16 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget(
             Box::new(Label::new(format!("{} B", bytes.as_slice().len())))
         }
         PropertyValue::Text(value) => {
+            if !property.enum_labels.is_empty() {
+                let (label, items) = inspector_choice_menu(property, value, target.as_ref());
+                return Box::new(
+                    Dropdown::new(label, items)
+                        .with_control_inspection_key(
+                            target.as_ref().and_then(inspector_choice_control_key),
+                        )
+                        .enabled(can_edit && property.enum_labels.len() > 1),
+                );
+            }
             let text = value.clone();
             if matches!(&target, Some(InspectorPropertyTarget::Clip { .. }))
                 && property.schema.parameter_id
@@ -400,7 +446,222 @@ pub(in crate::app_ui::panels) fn inspector_property_value_widget(
             can_edit,
             target,
         ),
+        PropertyValue::VisualSource(reference) => {
+            let label = match reference {
+                mondrian_core::VisualSourceReference::Unbound
+                    if mondrian_effects::video_collage_source_position(
+                        &property.schema.parameter_id,
+                    )
+                    .is_some() =>
+                {
+                    localizer.text("video-collage-source-current-layer")
+                }
+                mondrian_core::VisualSourceReference::Unbound
+                    if property.schema.parameter_id.as_str()
+                        == "mondrian.effect.builtin.glass.bump_map" =>
+                {
+                    localizer.text("glass-bump-source-current-layer")
+                }
+                mondrian_core::VisualSourceReference::Unbound => localizer.text("resource-unbound"),
+                mondrian_core::VisualSourceReference::Asset { .. } => {
+                    localizer.text("visual-source-selected-asset")
+                }
+                mondrian_core::VisualSourceReference::Clip { .. } => {
+                    localizer.text("visual-source-selected-clip")
+                }
+                mondrian_core::VisualSourceReference::Sequence { .. } => {
+                    localizer.text("visual-source-selected-sequence")
+                }
+            };
+            let action = matches!(
+                target,
+                Some(
+                    InspectorPropertyTarget::Clip { .. }
+                        | InspectorPropertyTarget::Effect { .. }
+                        | InspectorPropertyTarget::Mask { .. }
+                )
+            )
+            .then(|| {
+                crate::app_ui::resource_dialog::ResourceEditorAction::Open {
+                    target: target.clone().expect("matched clip-scoped target"),
+                }
+                .action()
+            });
+            Box::new(Button::new(label).enabled(can_edit && action.is_some()).on_click(action))
+        }
+        PropertyValue::MaskReference(reference) => {
+            let mut occurrences = std::collections::HashMap::with_capacity(masks.len());
+            for mask in masks {
+                *occurrences.entry(mask.mask_id).or_insert(0) += 1;
+            }
+            let unbound = localizer.text(
+                if property.schema.parameter_id.as_str()
+                    == "mondrian.effect.builtin.object_removal.target_mask"
+                {
+                    "object-removal-all-enabled-masks"
+                } else {
+                    "mask-reference-unbound"
+                },
+            );
+            let action =
+                |id| inspector_property_action(target.clone(), PropertyValue::MaskReference(id));
+            let mut items =
+                vec![MenuItem::new(unbound.clone(), action(None)).checked(reference.is_none())];
+            let mut selected_label = None;
+            for mask in masks {
+                if !mask.enabled || occurrences[&mask.mask_id] != 1 {
+                    continue;
+                }
+                let id = Some(mask.mask_id);
+                if id == *reference {
+                    selected_label = Some(mask.label.clone());
+                }
+                items.push(MenuItem::new(mask.label.clone(), action(id)).checked(id == *reference));
+            }
+            let label = selected_label.unwrap_or_else(|| {
+                if reference.is_some() {
+                    localizer.text("mask-reference-unavailable")
+                } else {
+                    unbound
+                }
+            });
+            Box::new(Dropdown::new(label, items).enabled(can_edit))
+        }
+        PropertyValue::MaskCorrespondencePoints(points) => {
+            mask_correspondence_editor(localizer, points, can_edit, target)
+        }
     }
+}
+
+fn mask_correspondence_editor(
+    localizer: &Localizer,
+    points: &mondrian_core::MaskCorrespondencePoints,
+    can_edit: bool,
+    target: Option<InspectorPropertyTarget>,
+) -> Box<dyn Widget> {
+    use mondrian_core::{MaskCorrespondenceInterpolation, MaskCorrespondencePoint};
+
+    let action = |points| mask_correspondence_action(target.clone(), points);
+    let add = points.with_inserted_midpoint().and_then(|updated| {
+        inspector_property_action(
+            target.clone(),
+            PropertyValue::MaskCorrespondencePoints(updated),
+        )
+    });
+    let points = points.points();
+    let mut rows = Vec::with_capacity(3 * points.len() + 1);
+    let mut order = (0..points.len()).collect::<Vec<_>>();
+    order.sort_unstable_by(|&a, &b| points[a].source.total_cmp(&points[b].source));
+    for &index in &order {
+        let pair = points[index];
+        for (label, source) in [
+            ("inspector-reshape-source-position", true),
+            ("inspector-reshape-destination-position", false),
+        ] {
+            let coordinate = |pair: &MaskCorrespondencePoint| {
+                if source {
+                    pair.source
+                } else {
+                    pair.destination
+                }
+            };
+            let current = coordinate(&pair);
+            let (min, max) = points.iter().filter(|other| other.id != pair.id).fold(
+                (0.0_f32, 1.0_f32.next_down()),
+                |(min, max), other| {
+                    let neighbor = coordinate(other);
+                    if neighbor < current {
+                        (min.max(neighbor.next_up()), max)
+                    } else {
+                        (min, max.min(neighbor.next_down()))
+                    }
+                },
+            );
+            let base = points.to_vec();
+            let target = target.clone();
+            let label = localizer.text(label);
+            let mut input = NumberInput::new(current, min, max)
+                .with_width(54.0)
+                .with_decimals(3)
+                .with_step(0.01)
+                .enabled(can_edit)
+                .on_change(move |value| {
+                    let mut changed = base.clone();
+                    if source {
+                        changed[index].source = value;
+                    } else {
+                        changed[index].destination = value;
+                    }
+                    mask_correspondence_action(target.clone(), changed)
+                });
+            input.set_accessible_name(Some(label.clone()));
+            rows.push(FlexChild::fixed(Box::new(
+                FlexContainer::row(vec![
+                    FlexChild::flex(Box::new(Label::new(label).muted()), 1.0),
+                    FlexChild::flex(Box::new(input), 1.0),
+                ])
+                .with_gap(4.0),
+            )));
+        }
+
+        let modes = [
+            (
+                MaskCorrespondenceInterpolation::Linear,
+                "inspector-reshape-linear",
+            ),
+            (
+                MaskCorrespondenceInterpolation::Smooth,
+                "inspector-reshape-smooth",
+            ),
+        ];
+        let selected = localizer.text(
+            if pair.interpolation == MaskCorrespondenceInterpolation::Linear {
+                modes[0].1
+            } else {
+                modes[1].1
+            },
+        );
+        let items = modes
+            .into_iter()
+            .map(|(mode, label)| {
+                let mut changed = points.to_vec();
+                changed[index].interpolation = mode;
+                MenuItem::new(localizer.text(label), action(changed))
+                    .checked(mode == pair.interpolation)
+            })
+            .collect();
+        let mut changed = points.to_vec();
+        changed.remove(index);
+        rows.push(FlexChild::fixed(Box::new(
+            FlexContainer::row(vec![
+                FlexChild::flex(
+                    Box::new(Dropdown::new(selected, items).enabled(can_edit)),
+                    1.0,
+                ),
+                FlexChild::fixed(Box::new(
+                    Button::new(localizer.text("inspector-reshape-remove-pair"))
+                        .enabled(can_edit)
+                        .on_click(action(changed)),
+                )),
+            ])
+            .with_gap(4.0),
+        )));
+    }
+
+    rows.push(FlexChild::fixed(Box::new(
+        Button::new(localizer.text("inspector-reshape-add-pair"))
+            .enabled(can_edit && add.is_some())
+            .on_click(add),
+    )));
+    Box::new(FlexContainer::column(rows).with_gap(4.0))
+}
+
+fn mask_correspondence_action(
+    target: Option<InspectorPropertyTarget>,
+    points: Vec<mondrian_core::MaskCorrespondencePoint>,
+) -> Option<Action> {
+    let points = mondrian_core::MaskCorrespondencePoints::new(points).ok()?;
+    inspector_property_action(target, PropertyValue::MaskCorrespondencePoints(points))
 }
 
 fn qualifier_sample_editor(
@@ -531,7 +792,14 @@ fn inspector_choice_menu(
     value: &str,
     target: Option<&InspectorPropertyTarget>,
 ) -> (String, Vec<MenuItem>) {
-    let mut choices: Vec<_> = if let Some(rows) = &property.presented_choices {
+    let text_choice = matches!(property.value, PropertyValue::Text(_));
+    let mut choices: Vec<_> = if text_choice {
+        property
+            .enum_labels
+            .iter()
+            .map(|(key, label)| (key.as_str(), label.as_str(), None))
+            .collect()
+    } else if let Some(rows) = &property.presented_choices {
         rows.iter()
             .map(|option| {
                 (
@@ -563,7 +831,9 @@ fn inspector_choice_menu(
     let items = choices
         .into_iter()
         .map(|(key, caption, _)| {
-            let action = if property.schema.enum_domain
+            let action = if text_choice {
+                inspector_property_action(target.cloned(), PropertyValue::Text(key.to_owned()))
+            } else if property.schema.enum_domain
                 != mondrian_core::automation::ParameterEnumDomain::Declared
                 && let Some(target @ InspectorPropertyTarget::Effect { .. }) = target
             {
@@ -588,7 +858,7 @@ pub(crate) fn update_inspector_choice_widget(
     property: &InspectorEffectPropertyModel,
     target: InspectorPropertyTarget,
 ) {
-    let (Some(key), PropertyValue::Enum(value)) =
+    let (Some(key), PropertyValue::Enum(value) | PropertyValue::Text(value)) =
         (inspector_choice_control_key(&target), &property.value)
     else {
         return;

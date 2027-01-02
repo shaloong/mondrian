@@ -20,6 +20,43 @@ use mondrian_renderer::{
 mod named;
 
 #[test]
+fn source_transport_retries_the_same_request_until_disconnect() {
+    let fixture = source_scope_fixture();
+    let work = PreviewProcessorSourceWork::from_bindings(
+        fixture.policy,
+        [(fixture.original, fixture.key.clone())],
+    );
+    let scope = PreviewProcessorFeedbackScope {
+        key: None,
+        generation: 1,
+        epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
+    };
+    let mut addresses = Vec::new();
+    let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
+        assert!(request.is_active());
+        addresses.push(std::ptr::from_ref(request.as_ref()));
+        if addresses.len() < 3 {
+            Err(mpsc::TrySendError::Full(request))
+        } else {
+            Err(mpsc::TrySendError::Disconnected(request))
+        }
+    };
+    let result = PreviewProcessorSourceClient::new(scope, &work, &mut publish).fetch(
+        vec![fixture.key],
+        None,
+        &mut EffectProcessorControl::uncancelled(),
+    );
+    assert!(matches!(
+        result,
+        Err(EffectTemporalExecutionError::CustomProcessor(
+            mondrian_effects::EffectExecutionError::InputUnavailable { ref reason }
+        )) if reason.contains("transport disconnected")
+    ));
+    assert_eq!(addresses.len(), 3);
+    assert!(addresses.iter().all(|&address| address == addresses[0]));
+}
+
+#[test]
 fn expired_media_and_title_waits_refuse_before_transport_publication() {
     let fixture = source_scope_fixture();
     let work = PreviewProcessorSourceWork::from_bindings(
@@ -27,11 +64,7 @@ fn expired_media_and_title_waits_refuse_before_transport_publication() {
         [(fixture.original.clone(), fixture.key.clone())],
     );
     let published = std::cell::Cell::new(0);
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original bounded transport returns its owned request"
-    )]
-    let mut publish = |request: PreviewProcessorSourceRequest| {
+    let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
         published.set(published.get() + 1);
         Err(mpsc::TrySendError::Disconnected(request))
     };
@@ -153,11 +186,7 @@ fn source_wait_publishes_the_earliest_owner_deadline() {
             policy,
             [(fixture.original.clone(), fixture.key.clone())],
         );
-        #[expect(
-            clippy::result_large_err,
-            reason = "The original bounded transport returns its owned request"
-        )]
-        let mut publish = |request: PreviewProcessorSourceRequest| {
+        let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
             observed.push(request.policy.deadline);
             Err(mpsc::TrySendError::Disconnected(request))
         };
@@ -192,11 +221,7 @@ fn retired_source_wait_does_not_consume_queued_producer_reply() {
         [(fixture.original, fixture.key.clone())],
     );
     let pending = std::cell::RefCell::new(None);
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original bounded transport returns its owned request"
-    )]
-    let mut publish = |request: PreviewProcessorSourceRequest| {
+    let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
         assert!(pending.replace(Some(request)).is_none());
         Ok(())
     };
@@ -541,11 +566,7 @@ fn node_scoped_source_consumer_keeps_duplicate_instances_and_refuses_foreign_nod
         "an unscoped caller must still refuse conflicting original facts"
     );
     let mut published = Vec::new();
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original bounded transport returns its owned request on backpressure"
-    )]
-    let mut publish = |mut request: PreviewProcessorSourceRequest| {
+    let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
         let PreviewProcessorSourceDemand::Media { keys: requested_keys, .. } = &request.demand
         else {
             panic!("original media control requires media demand")
@@ -564,23 +585,26 @@ fn node_scoped_source_consumer_keeps_duplicate_instances_and_refuses_foreign_nod
         };
         let resolution = node.execution_resolution();
         assert!(request.poll(
-            |_, _| PreviewTimelineMediaFrame::Ready(MediaPreviewFrame::from_working(
-                CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
-                    width: resolution.width,
-                    height: resolution.height,
-                    sampling: ImageSampling::UNIT_SQUARE,
-                    data: vec![pixel; (resolution.width * resolution.height) as usize],
-                    alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                    color_space: node.color_context().working_color_space()
-                }),
-                resolution,
-                crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
-                    b"node-source-control"
+            |_, _| PreviewTimelineMediaFrame::Ready(
+                MediaPreviewFrame::from_working(
+                    CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                        width: resolution.width,
+                        height: resolution.height,
+                        sampling: ImageSampling::UNIT_SQUARE,
+                        data: vec![pixel; (resolution.width * resolution.height) as usize],
+                        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                        color_space: node.color_context().working_color_space()
+                    }),
+                    resolution,
+                    crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                        b"node-source-control"
+                    )
+                    .finish_identity(),
+                    mondrian_playback::FramePresentationQuality::Ready,
+                    crate::app::preview_execution::PreviewDecodeExecutionSummary::default()
                 )
-                .finish_identity(),
-                mondrian_playback::FramePresentationQuality::Ready,
-                crate::app::preview_execution::PreviewDecodeExecutionSummary::default()
-            )),
+                .with_source_key(keys[index].clone())
+            ),
             |_| panic!("media control must not dispatch a title"),
             |_| panic!("pixel fixture must not request title geometry"),
         ));
@@ -990,11 +1014,7 @@ fn processor_source_reuses_frozen_decode_origin_for_exact_historical_clip_scope(
             epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
         };
         let mut published = Vec::new();
-        #[expect(
-            clippy::result_large_err,
-            reason = "Matches production backpressure: the original owned request returns without allocating a rejection carrier"
-        )]
-        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+        let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
             let PreviewProcessorSourceDemand::Media { keys: requested_keys, .. } = &request.demand
             else {
                 panic!("original media control requires media demand")
@@ -1010,25 +1030,28 @@ fn processor_source_reuses_frozen_decode_origin_for_exact_historical_clip_scope(
             );
             published.push(requested_keys[0].clone());
             assert!(request.poll(
-                |_, _| PreviewTimelineMediaFrame::Ready(MediaPreviewFrame::from_working(
-                    CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
-                        width: resolution.width,
-                        height: resolution.height,
-                        sampling: ImageSampling::UNIT_SQUARE,
-                        data: vec![pixel],
-                        alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                        color_space: WorkingColorSpace::LinearRec709,
-                    }),
-                    resolution,
-                    crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
-                        b"exact-source-origin"
+                |_, _| PreviewTimelineMediaFrame::Ready(
+                    MediaPreviewFrame::from_working(
+                        CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                            width: resolution.width,
+                            height: resolution.height,
+                            sampling: ImageSampling::UNIT_SQUARE,
+                            data: vec![pixel],
+                            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            color_space: WorkingColorSpace::LinearRec709,
+                        }),
+                        resolution,
+                        crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                            b"exact-source-origin"
+                        )
+                        .finish_identity(),
+                        mondrian_playback::FramePresentationQuality::Ready,
+                        crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
+                            mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu
+                        ),
                     )
-                    .finish_identity(),
-                    mondrian_playback::FramePresentationQuality::Ready,
-                    crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
-                        mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu
-                    ),
-                )),
+                    .with_source_key(expected_key.clone())
+                ),
                 |_| panic!("media control must not dispatch a title"),
                 |_| panic!("pixel fixture must not request title geometry"),
             ));
@@ -1212,10 +1235,6 @@ fn processor_source_origin_refuses_foreign_jobs_and_conflicting_decode_recipes()
                 generation: owner.generation(),
                 epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
             };
-            #[expect(
-                clippy::result_large_err,
-                reason = "Matches production backpressure: the original owned request returns without allocating a rejection carrier"
-            )]
             let mut publish = |_| panic!("ambiguous source cannot publish decoder work");
             let mut client = PreviewProcessorSourceClient::new(scope, &conflicting, &mut publish);
             let error = client
@@ -1377,4 +1396,141 @@ fn processor_source_partial_ready_retains_one_store_lease_and_releases_on_cancel
     drop(request);
     assert!(receiver.try_recv().is_err());
     assert_eq!(store.diagnostics().media_aggregate_reserved_bytes, 0);
+}
+
+#[test]
+fn processor_source_frozen_waves_retire_before_the_next_reference() {
+    use crate::app::preview_access_mode::MediaPreviewRequestIntent;
+    use crate::app::preview_frame_store::PreviewFrameStoreAdapterConfig;
+
+    fn test_frame() -> MediaPreviewFrame {
+        MediaPreviewFrame::from_working(
+            CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                width: 1,
+                height: 1,
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                data: vec![[0.25, 0.5, 2.0, 1.0]],
+                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                color_space: mondrian_core::WorkingColorSpace::LinearRec709,
+            }),
+            mondrian_core::Resolution { width: 1, height: 1 },
+            crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                b"source-frozen-waves",
+            )
+            .finish_identity(),
+            mondrian_playback::FramePresentationQuality::Ready,
+            crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
+                mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu,
+            ),
+        )
+    }
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"source identity").unwrap();
+    let path = file.path().canonicalize().unwrap();
+    let key = MediaPreviewKey::test_cpu(
+        path.clone(),
+        mondrian_media::MediaFileFingerprint::capture(&path),
+        mondrian_core::TimelineTime::ZERO,
+        mondrian_core::Resolution { width: 1, height: 1 },
+        mondrian_media::PreviewSourceColorContract::automatic(
+            mondrian_core::ColorSpace::Rec709,
+            mondrian_media::DecodedVideoRange::Full,
+        ),
+    );
+    let mut next = key.clone();
+    next.decode = key
+        .decode
+        .at_source_sample(mondrian_core::SourceSampleTarget::covering(
+            mondrian_core::TimelineTime::new(1, 1).unwrap(),
+        ))
+        .unwrap();
+    let keys = [key, next];
+    let bytes = test_frame().reserved_cpu_bytes();
+    let store = std::cell::RefCell::new(PreviewFrameStoreAdapter::new(
+        PreviewFrameStoreAdapterConfig {
+            current_media_working_set_entry_limit: 1,
+            ..Default::default()
+        },
+    ));
+    let epoch = mondrian_playback::PlaybackEngine::default().snapshot().epoch;
+    let demand = mondrian_playback::MediaWorkDemandId::for_preview_generation(epoch, 1, 0);
+    let policy = PreviewMediaWorkPolicy {
+        intent: MediaPreviewRequestIntent::Current(demand),
+        access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+        deadline: None,
+        demand_identity: None,
+        direction: mondrian_media::PreviewPlaybackDirection::Forward,
+    };
+    let work = PreviewProcessorSourceWork::from_bindings(
+        policy,
+        [] as [(Arc<PreparedTimelineClipInputPlan>, MediaPreviewKey); 0],
+    );
+    let mut publish = |mut request: Box<PreviewProcessorSourceRequest>| {
+        let mut store = store.borrow_mut();
+        let key = {
+            let PreviewProcessorSourceDemand::Media { keys, .. } = &request.demand else {
+                panic!("frozen wave must publish a media demand");
+            };
+            assert_eq!(keys.len(), 1);
+            keys[0].clone()
+        };
+        assert_eq!(
+            request.policy.intent,
+            MediaPreviewRequestIntent::CurrentReference(demand)
+        );
+        let MediaWorkReservationAdmission::Reserved(lease) = store
+            .reserve_media_work(&key, request.policy.intent.media_work_intent(), bytes, 0)
+            .unwrap()
+        else {
+            panic!("reference reserves one exact frame")
+        };
+        assert!(store.insert_media_frame(key.clone(), test_frame(), lease).is_admitted());
+        assert!(request.poll(
+            |requested, _| {
+                PreviewTimelineMediaFrame::Ready(
+                    store.protected_media_frame(requested, demand).unwrap().unwrap(),
+                )
+            },
+            |_| panic!("frozen reference must not request a title"),
+            |_| panic!("frozen reference must not request title geometry"),
+        ));
+        Ok(())
+    };
+    let scope = PreviewProcessorFeedbackScope { key: None, generation: 1, epoch };
+    let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish);
+    let mut control = EffectProcessorControl::uncancelled();
+    for key in &keys {
+        let frames = client
+            .fetch_reference_frames(std::slice::from_ref(key), None, &mut control)
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].source_key(), Some(key));
+        drop(frames);
+    }
+    assert_eq!(
+        store.borrow().diagnostics().media_aggregate_reserved_bytes,
+        2 * bytes
+    );
+    assert_eq!(
+        store.borrow().diagnostics().media_current_working_set_entry_high_water,
+        1
+    );
+    assert!(store.borrow_mut().media_frame(&keys[0]).is_some());
+    let mut publish_wrong_sample = |mut request: Box<PreviewProcessorSourceRequest>| {
+        assert!(request.poll(
+            |_, _| {
+                PreviewTimelineMediaFrame::Ready(test_frame().with_source_key(keys[0].clone()))
+            },
+            |_| panic!("frozen reference must not request a title"),
+            |_| panic!("frozen reference must not request title geometry"),
+        ));
+        Ok(())
+    };
+    let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish_wrong_sample);
+    let rejected = client.fetch_reference_frames(&keys[1..], None, &mut control);
+    assert!(
+        rejected.is_err(),
+        "another sample must not enter the reference wave"
+    );
 }

@@ -70,6 +70,27 @@ Gallery must pass identity, count, raster size/format and statistics validation.
 See [Project Model](../architecture/project-model.md) and the authoritative
 [Gallery types](../../crates/mondrian-core/src/gallery.rs).
 
+## Document version history
+
+The current writer emits document 43. This makes the union of named image
+connections and native title authoring explicit to older readers. Opening
+retains the original document version and leaves the source archive untouched.
+
+| Input version | Authoring facts preserved on open |
+| --- | --- |
+| 31–34 | Apply the ordered audio migrations through version 35. |
+| 35 | Reject prepopulated image edges and title decorations. Assign fresh decoration tracks per legacy text title. |
+| 36 | Accept named image inputs and preserve decorated titles, including integrated builds with native title kinds. Only an entirely undecorated text layout receives defaults. Reject partial or inconsistent layouts and the legacy timecode flag. |
+| 37 | Translate the legacy Boolean timecode flag to the native title kind. Reject a supplied native kind. |
+| 38–39 | Clip Info starts at 39. Metadata Burn-in starts at 40. |
+| 40–42 | Preserve title parameters and track IDs. The shared title reader handles the historical metadata field menus. |
+| 43 | Validate current author state directly. Missing required tracks are errors. |
+
+Two independent histories used version 36. Versions 37–42 belong to the
+title history alone and cannot contain named image inputs. The migration
+visits clip content in each stored sequence, including nested sequences.
+It never rewrites similar-looking objects in processor payloads.
+
 ## Required Evolution Rules
 
 - During alpha, incompatible format changes may intentionally reject older files.

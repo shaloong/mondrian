@@ -72,9 +72,13 @@ impl JsonMigrationRegistry {
     }
 
     fn validate_registry(&self) -> anyhow::Result<()> {
+        // Every historical source needs exactly one route. Two histories may
+        // converge on the same schema without passing through each other.
+        // Contiguous sources and strictly increasing, bounded destinations
+        // guarantee that every route terminates at the current version.
         let mut expected = self.steps.first().map(|step| step.from).unwrap_or(self.current_version);
         for step in self.steps {
-            if step.from != expected || step.to != step.from.saturating_add(1) {
+            if step.from != expected || step.to <= step.from || step.to > self.current_version {
                 anyhow::bail!(
                     "{} migration registry is not contiguous at {} -> {}",
                     self.domain,
@@ -82,7 +86,7 @@ impl JsonMigrationRegistry {
                     step.to
                 );
             }
-            expected = step.to;
+            expected = step.from + 1;
         }
         if !self.steps.is_empty() && expected != self.current_version {
             anyhow::bail!(
@@ -135,6 +139,40 @@ mod tests {
             registry.migrate(migrated.clone()).expect("idempotent"),
             migrated
         );
+    }
+
+    #[test]
+    fn converging_histories_require_complete_acyclic_routes_and_exact_destinations() {
+        fn one_to_three(mut value: Value) -> anyhow::Result<Value> {
+            value["version"] = json!(3);
+            value["trace"] = json!(["1-3"]);
+            Ok(value)
+        }
+        const SECOND: JsonMigrationStep =
+            JsonMigrationStep { from: 2, to: 3, migrate: two_to_three };
+        const FIRST: JsonMigrationStep =
+            JsonMigrationStep { from: 1, to: 3, migrate: one_to_three };
+        let registry = JsonMigrationRegistry::new("fixture", "version", 3, &[FIRST, SECOND]);
+        assert_eq!(
+            registry.migrate(json!({"version": 1})).unwrap()["trace"],
+            json!(["1-3"])
+        );
+        assert_eq!(
+            registry.migrate(json!({"version": 2, "trace": []})).unwrap()["trace"],
+            json!(["2-3"])
+        );
+        const BAD: &[&[JsonMigrationStep]] = &[
+            &[FIRST, FIRST],
+            &[JsonMigrationStep { to: 1, ..FIRST }, SECOND],
+            &[FIRST, JsonMigrationStep { to: 1, ..SECOND }],
+            &[JsonMigrationStep { to: 4, ..FIRST }, SECOND],
+            &[JsonMigrationStep { migrate: one_to_two, ..FIRST }, SECOND],
+        ];
+        for &bad in BAD {
+            assert!(JsonMigrationRegistry::new("fixture", "version", 3, bad)
+                .migrate(json!({"version": 1}))
+                .is_err());
+        }
     }
 
     #[test]

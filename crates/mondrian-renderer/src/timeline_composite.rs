@@ -30,6 +30,10 @@ use std::{
     sync::Arc,
 };
 
+mod auxiliary;
+#[cfg(test)]
+#[path = "timeline_composite_auxiliary_tests.rs"]
+mod auxiliary_tests;
 mod float_execution;
 mod float_image;
 pub(crate) use float_image::resample_supported_region;
@@ -38,8 +42,15 @@ mod input_work;
 mod registered_transition;
 mod transition;
 mod transition_sources;
+pub use auxiliary::{
+    register_timeline_auxiliary_raster, timeline_auxiliary_frame_view,
+    timeline_auxiliary_registration_geometry,
+};
 pub use float_execution::{
-    composite_timeline_input_f32_over_with_resources, composite_timeline_input_f32_with_resources,
+    composite_timeline_input_f32_over_with_resources,
+    composite_timeline_input_f32_over_with_resources_and_auxiliary,
+    composite_timeline_input_f32_with_resources,
+    composite_timeline_input_f32_with_resources_and_auxiliary,
 };
 use float_execution::{
     fill_float_buffer, float_bytes, float_pixel_bytes, reserve_float_buffer, FloatGraphExecution,
@@ -126,7 +137,51 @@ impl TimelineCompositeOptions {
     }
 }
 
-/// Renderer-owned runtime for resolving effect RGB domains through stock OCIO.
+/// Borrowed auxiliary rasters for one graph in the current CPU invocation.
+#[derive(Debug, Clone, Copy)]
+pub struct TimelineAuxiliaryInputs<'a> {
+    graph: &'a CompiledEffectGraph,
+    primary_extent: mondrian_effects::EffectFrameExtent,
+    rasters: &'a [mondrian_effects::AuxiliaryFloatInput<'a>],
+    occurrence: Option<(usize, TimelineAuxiliarySide)>,
+}
+
+/// The graph's position within an element of the ordered CPU composite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineAuxiliarySide {
+    /// An ordinary layer or Timeline Grade.
+    Element,
+    /// The earlier Cross Dissolve input.
+    TransitionLeft,
+    /// The later Cross Dissolve input.
+    TransitionRight,
+}
+
+impl<'a> TimelineAuxiliaryInputs<'a> {
+    /// Bind already resolved scene-linear rasters to one exact compiled graph
+    /// and decode extent. Pointer matching here is an invocation association,
+    /// never a semantic cache identity: equal pixel graphs can select different Assets.
+    pub const fn new(
+        graph: &'a CompiledEffectGraph,
+        primary_extent: mondrian_effects::EffectFrameExtent,
+        rasters: &'a [mondrian_effects::AuxiliaryFloatInput<'a>],
+    ) -> Self {
+        Self { graph, primary_extent, rasters, occurrence: None }
+    }
+
+    /// Scope the inputs to an element and endpoint in this invocation, even
+    /// when several consumers share the same compiled graph and primary grid.
+    pub const fn for_occurrence(
+        mut self,
+        element_index: usize,
+        side: TimelineAuxiliarySide,
+    ) -> Self {
+        self.occurrence = Some((element_index, side));
+        self
+    }
+}
+
+/// Renderer-owned color and auxiliary resources for one CPU composite invocation.
 #[derive(Debug, Clone, Copy)]
 pub struct TimelineEffectColorRuntime<'a> {
     /// Explicit sampling of this invocation's target canvas.
@@ -135,6 +190,8 @@ pub struct TimelineEffectColorRuntime<'a> {
     pub engine: &'a ColorEngine,
     /// Sequence working space represented by `SceneLinearRgb`.
     pub working_color_space: WorkingColorSpace,
+    auxiliary_inputs: &'a [TimelineAuxiliaryInputs<'a>],
+    occurrence: Option<(usize, TimelineAuxiliarySide)>,
 }
 
 impl<'a> TimelineEffectColorRuntime<'a> {
@@ -144,7 +201,38 @@ impl<'a> TimelineEffectColorRuntime<'a> {
         working_color_space: WorkingColorSpace,
         sampling: mondrian_core::ImageSampling,
     ) -> Self {
-        Self { engine, working_color_space, sampling }
+        Self {
+            engine,
+            working_color_space,
+            sampling,
+            auxiliary_inputs: &[],
+            occurrence: None,
+        }
+    }
+
+    /// Supply resolved inputs without adding raster fields to every layer type.
+    /// Keep these sets local to the invocation and retain their source owners.
+    pub fn with_auxiliary_inputs(mut self, inputs: &'a [TimelineAuxiliaryInputs<'a>]) -> Self {
+        self.auxiliary_inputs = inputs;
+        self
+    }
+
+    fn at_occurrence(mut self, element_index: usize, side: TimelineAuxiliarySide) -> Self {
+        self.occurrence = Some((element_index, side));
+        self
+    }
+
+    fn auxiliary_for(
+        self,
+        graph: &CompiledEffectGraph,
+        primary_extent: mondrian_effects::EffectFrameExtent,
+    ) -> Result<&'a [mondrian_effects::AuxiliaryFloatInput<'a>], EffectFloatExecutionError> {
+        select_timeline_auxiliary_inputs(
+            self.auxiliary_inputs,
+            self.occurrence,
+            graph,
+            primary_extent,
+        )
     }
 
     fn cache_key(self) -> EffectDomainProcessorCacheKey {
@@ -181,6 +269,58 @@ impl<'a> TimelineEffectColorRuntime<'a> {
                 Err(format!("{domain:?} is not a color-managed RGB domain"))
             }
         }
+    }
+}
+
+fn select_timeline_auxiliary_inputs<'a>(
+    inputs: &'a [TimelineAuxiliaryInputs<'a>],
+    occurrence: Option<(usize, TimelineAuxiliarySide)>,
+    graph: &CompiledEffectGraph,
+    primary_extent: mondrian_effects::EffectFrameExtent,
+) -> Result<&'a [mondrian_effects::AuxiliaryFloatInput<'a>], EffectFloatExecutionError> {
+    let mut matching = inputs.iter().filter(|set| {
+        std::ptr::eq(set.graph, graph)
+            && set.primary_extent == primary_extent
+            && set.occurrence.is_none_or(|candidate| occurrence == Some(candidate))
+    });
+    let Some(first) = matching.next() else {
+        return Ok(&[]);
+    };
+    if matching.next().is_some() {
+        return Err(EffectFloatExecutionError::AuxiliaryInput(
+            EffectExecutionError::InvalidAuxiliaryFrame {
+                slot: graph.auxiliary_inputs().first().map_or(0, |spec| spec.slot()),
+                reason: "ambiguous_auxiliary_bindings",
+            },
+        ));
+    }
+    Ok(first.rasters)
+}
+
+/// Borrowed-invocation auxiliary selection. It owns no rasters: the caller's
+/// exact `TimelineAuxiliaryInputs` slice remains the lifetime authority.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TimelineAuxiliaryInvocation<'a> {
+    inputs: &'a [TimelineAuxiliaryInputs<'a>],
+    occurrence: Option<(usize, TimelineAuxiliarySide)>,
+}
+
+impl<'a> TimelineAuxiliaryInvocation<'a> {
+    pub(crate) const fn new(inputs: &'a [TimelineAuxiliaryInputs<'a>]) -> Self {
+        Self { inputs, occurrence: None }
+    }
+
+    pub(crate) fn at_occurrence(mut self, index: usize, side: TimelineAuxiliarySide) -> Self {
+        self.occurrence = Some((index, side));
+        self
+    }
+
+    fn auxiliary_for(
+        self,
+        graph: &CompiledEffectGraph,
+        primary_extent: mondrian_effects::EffectFrameExtent,
+    ) -> Result<&'a [mondrian_effects::AuxiliaryFloatInput<'a>], EffectFloatExecutionError> {
+        select_timeline_auxiliary_inputs(self.inputs, self.occurrence, graph, primary_extent)
     }
 }
 
@@ -231,7 +371,36 @@ pub struct TimelineCompositeScratch {
     effect_execution: EffectExecutionSession,
     color_execution: crate::RenderCpuColorExecutionSession,
     cpu_working_set_grant: TimelineCpuWorkingSetGrant,
+    effect_gpu_routes: std::collections::HashMap<usize, EffectGpuRouteEntry>,
+    spatial_chain_preference: Option<crate::SpatialChainPreference>,
+    spatial_chain_choices: crate::SpatialChainChoiceDiagnostics,
 }
+
+/// Cached GPU execution route for one compiled effect graph.
+///
+/// The fused point plan is preferred; a spatial chain is admitted only when the
+/// point path refused the graph and the driver accepted the lowered chain.
+#[derive(Clone)]
+pub enum GpuRoute {
+    /// The graph lowers to the existing fused point plan.
+    Point(Arc<CompiledEffectGpuPlan>),
+    /// The graph needs the per-layer spatial chain driver.
+    Spatial(Arc<mondrian_effects::CompiledEffectGpuPipeline>),
+}
+
+struct EffectGpuRouteEntry {
+    /// Kept alive as a `Weak` so the allocation cannot be reused by a different
+    /// graph while this entry is cached: the pointer key stays unique even if
+    /// the caller drops its graph and compiles another one.
+    graph: std::sync::Weak<CompiledEffectGraph>,
+    route: GpuRoute,
+}
+
+/// Upper bound on cached per-graph GPU routes.
+///
+/// The cache exists to keep per-frame admission flat; it is cleared wholesale
+/// once a project touches more distinct graphs than this.
+const EFFECT_GPU_ROUTE_CACHE_LIMIT: usize = 32;
 
 impl Default for TimelineCompositeScratch {
     fn default() -> Self {
@@ -248,6 +417,9 @@ impl Default for TimelineCompositeScratch {
             effect_execution: EffectExecutionSession::default(),
             color_execution,
             cpu_working_set_grant: TimelineCpuWorkingSetGrant::default(),
+            effect_gpu_routes: std::collections::HashMap::new(),
+            spatial_chain_preference: None,
+            spatial_chain_choices: crate::SpatialChainChoiceDiagnostics::default(),
         }
     }
 }
@@ -325,11 +497,31 @@ impl TimelineCompositeScratch {
         program: &crate::PreparedVisualProgram,
         request: crate::TimelineFrameExecutionRequest,
     ) -> Result<crate::PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
+        self.prepare_timeline_frame_execution_with_media_binding(
+            program,
+            request,
+            |_, _, graph, _| Ok(graph),
+        )
+    }
+
+    /// Resolve source-owned Effect values before expanding any time addresses.
+    pub fn prepare_timeline_frame_execution_with_media_binding(
+        &mut self,
+        program: &crate::PreparedVisualProgram,
+        request: crate::TimelineFrameExecutionRequest,
+        mut bind: impl FnMut(
+            &crate::TimelineMediaPlan,
+            mondrian_core::TimelineTime,
+            Arc<CompiledEffectGraph>,
+            &mut crate::RenderCpuColorExecutionSession,
+        ) -> Result<Arc<CompiledEffectGraph>, String>,
+    ) -> Result<crate::PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
         self.effect_execution.bind_generation(request.generation());
-        let plan = crate::evaluate_prepared_visual_program_with_session(
+        let plan = crate::timeline_render_plan::evaluate_prepared_visual_program_with_title_assets(
             program,
             *request.evaluation(),
             &mut self.effect_execution,
+            request.title_assets(),
         )
         .map_err(crate::TimelineFramePreparationError::Evaluation)?;
         crate::timeline_temporal::prepare_timeline_temporal_execution_with_session(
@@ -337,8 +529,214 @@ impl TimelineCompositeScratch {
             &plan,
             request,
             &mut self.effect_execution,
+            &mut |media, time, graph| bind(media, time, graph, &mut self.color_execution),
         )
         .map_err(crate::TimelineFramePreparationError::Temporal)
+    }
+
+    /// Prepare only an admitted Clip source with the same temporal and Effect
+    /// session as ordinary Sequence execution. Its frozen placement supplies
+    /// the exact author instant even when the enclosing grid is coarser.
+    pub fn prepare_auxiliary_clip_frame_execution(
+        &mut self,
+        program: &crate::PreparedVisualProgram,
+        request: crate::TimelineFrameExecutionRequest,
+        sample: &mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample,
+    ) -> Result<crate::PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
+        self.prepare_auxiliary_clip_frame_execution_with_media_binding(
+            program,
+            request,
+            sample,
+            |_, _, graph, _| Ok(graph),
+        )
+    }
+
+    /// Resolve source-owned Effect values of the admitted auxiliary Clip.
+    pub fn prepare_auxiliary_clip_frame_execution_with_media_binding(
+        &mut self,
+        program: &crate::PreparedVisualProgram,
+        request: crate::TimelineFrameExecutionRequest,
+        sample: &mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample,
+        mut bind: impl FnMut(
+            &crate::TimelineMediaPlan,
+            mondrian_core::TimelineTime,
+            Arc<CompiledEffectGraph>,
+            &mut crate::RenderCpuColorExecutionSession,
+        ) -> Result<Arc<CompiledEffectGraph>, String>,
+    ) -> Result<crate::PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
+        self.effect_execution.bind_generation(request.generation());
+        let element = crate::timeline_render_plan::compile_auxiliary_clip_sample(
+            program,
+            sample,
+            &mut self.effect_execution,
+            request.title_assets(),
+        )
+        .map_err(crate::TimelineFramePreparationError::Evaluation)?;
+        let evaluation = request.evaluation();
+        let plan = crate::TimelineRenderPlan {
+            position: evaluation.position,
+            intent: evaluation.intent,
+            settings: evaluation.settings,
+            elements: element.into_iter().collect(),
+            diagnostics: Default::default(),
+        };
+        crate::timeline_temporal::prepare_timeline_temporal_execution_with_session(
+            program,
+            &plan,
+            request.with_auxiliary_clip(sample.placement()),
+            &mut self.effect_execution,
+            &mut |media, time, graph| bind(media, time, graph, &mut self.color_execution),
+        )
+        .map_err(crate::TimelineFramePreparationError::Temporal)
+    }
+
+    /// Prepare the dependencies of a historical entering value without
+    /// evaluating the current consumer or blending the source into a canvas.
+    pub fn prepare_clip_effect_input_frame_execution(
+        &mut self,
+        program: &crate::PreparedVisualProgram,
+        request: crate::TimelineFrameExecutionRequest,
+        input: &crate::PreparedClipEffectInputSample,
+    ) -> Result<crate::PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
+        self.prepare_clip_effect_input_frame_execution_with_media_binding(
+            program,
+            request,
+            input,
+            |_, _, graph, _| Ok(graph),
+        )
+    }
+
+    /// Bind fixed media on the selected prefix, including its historical sample times.
+    pub fn prepare_clip_effect_input_frame_execution_with_media_binding(
+        &mut self,
+        program: &crate::PreparedVisualProgram,
+        request: crate::TimelineFrameExecutionRequest,
+        input: &crate::PreparedClipEffectInputSample,
+        mut bind: impl FnMut(
+            &crate::TimelineMediaPlan,
+            mondrian_core::TimelineTime,
+            Arc<CompiledEffectGraph>,
+            &mut crate::RenderCpuColorExecutionSession,
+        ) -> Result<Arc<CompiledEffectGraph>, String>,
+    ) -> Result<crate::PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
+        self.effect_execution.bind_generation(request.generation());
+        let plan = Self::plan_clip_effect_input_sources(program, &request, input)?;
+        crate::timeline_temporal::prepare_clip_effect_input_execution(
+            program,
+            plan,
+            request.with_auxiliary_clip(input.sample().placement()),
+            input,
+            &mut |media, time, graph| bind(media, time, graph, &mut self.color_execution),
+        )
+        .map_err(crate::TimelineFramePreparationError::Temporal)
+    }
+
+    /// Recover the original source references of a Clip prefix for source projection.
+    pub fn plan_clip_effect_input_sources(
+        program: &crate::PreparedVisualProgram,
+        request: &crate::TimelineFrameExecutionRequest,
+        input: &crate::PreparedClipEffectInputSample,
+    ) -> Result<crate::TimelineRenderPlan, crate::TimelineFramePreparationError> {
+        let element = crate::timeline_render_plan::compile_clip_effect_input_sample(
+            program,
+            input,
+            request.title_assets(),
+        )
+        .map_err(crate::TimelineFramePreparationError::Evaluation)?;
+        let evaluation = request.evaluation();
+        Ok(crate::TimelineRenderPlan {
+            position: evaluation.position,
+            intent: evaluation.intent,
+            settings: evaluation.settings,
+            elements: vec![element],
+            diagnostics: Default::default(),
+        })
+    }
+
+    /// Execute a source-local historical prefix on the source's own Float32 grid.
+    pub fn execute_clip_effect_input(
+        &mut self,
+        source: &CpuColorFrame,
+        graph: &Arc<CompiledEffectGraph>,
+        frame_seed: i64,
+        transform: [f32; 6],
+        runtime: TimelineEffectColorRuntime<'_>,
+        control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    ) -> Result<CpuColorFrame, TimelineCompositeError> {
+        timeline_processor_checkpoint(control)?;
+        if graph.graph().is_identity() {
+            return Ok(source.clone());
+        }
+        let source_view = working_float_view(source.rgba_f32());
+        let extent = source_view.extent();
+        let auxiliary = runtime.auxiliary_for(graph, extent)?;
+        let auxiliary_extents = auxiliary
+            .iter()
+            .map(|input| (input.slot, input.raster.frame.extent()))
+            .collect::<Vec<_>>();
+        let bytes = mondrian_effects::estimate_compiled_float_raster_working_bytes(
+            graph,
+            extent,
+            &auxiliary_extents,
+        )?;
+        let bytes =
+            u64::try_from(bytes).map_err(|_| TimelineCpuWorkingSetError::ArithmeticOverflow)?;
+        self.admit_cpu_active_working_set(bytes, TimelineCpuCompositePrecision::Float32)?;
+        let output = apply_effect_graph_f32(
+            &mut self.effect_execution,
+            &mut self.color_execution,
+            source_view,
+            graph,
+            frame_seed,
+            transform,
+            runtime,
+            control,
+        )?;
+        let (extent, format, sampling, data) = output.into_parts();
+        Ok(CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: extent.width(),
+            height: extent.height(),
+            color_space: source.rgba_f32().color_space,
+            alpha: format.alpha(),
+            sampling,
+            data,
+        }))
+    }
+
+    /// Materialize a procedural input using the actual execution grid.
+    pub fn materialize_effect_input_solid(
+        &self,
+        resolution: mondrian_core::Resolution,
+        sampling: mondrian_core::ImageSampling,
+        color: Color,
+        working_color_space: WorkingColorSpace,
+        control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    ) -> Result<CpuColorFrame, TimelineCompositeError> {
+        let count = checked_frame_bytes(resolution.width, resolution.height, 16)?;
+        self.admit_cpu_active_working_set(count, TimelineCpuCompositePrecision::Float32)?;
+        let count = usize::try_from(count / 16)
+            .map_err(|_| TimelineCpuWorkingSetError::ArithmeticOverflow)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(count).map_err(|_| {
+            EffectFloatExecutionError::FrameContract(
+                mondrian_effects::EffectFloatFrameError::AllocationUnavailable {
+                    required_bytes: count.saturating_mul(16),
+                },
+            )
+        })?;
+        while data.len() < count {
+            timeline_processor_checkpoint(control)?;
+            let end = count.min(data.len().saturating_add(4096));
+            data.resize(end, [color.r, color.g, color.b, color.a]);
+        }
+        Ok(CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: resolution.width,
+            height: resolution.height,
+            color_space: working_color_space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            sampling,
+            data,
+        }))
     }
 
     /// Apply one product resource decision to this Preview/Export-owned Effect
@@ -471,6 +869,20 @@ impl TimelineCompositeScratch {
             prepared,
             control,
         )
+    }
+
+    /// Run a temporal batch on this compositor's session with its frozen auxiliary rasters.
+    pub fn execute_temporal_batch_with_auxiliary(
+        &mut self,
+        batch: &crate::TimelineTemporalDemandBatch,
+        source: &mut mondrian_effects::PreparedTemporalFrameSet,
+        auxiliary: &mut mondrian_effects::PreparedTemporalAuxiliarySet,
+        control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    ) -> Result<
+        mondrian_effects::EffectTemporalExecutionOutput,
+        mondrian_effects::EffectTemporalExecutionError,
+    > {
+        batch.execute_with_auxiliary(&mut self.effect_execution, source, auxiliary, control)
     }
 
     /// Close disappeared actual native GUIs on the existing execution owner.
@@ -677,6 +1089,73 @@ impl TimelineCompositeScratch {
         graph: &CompiledEffectGraph,
     ) -> Result<Arc<CompiledEffectGpuPlan>, EffectGpuPlanBlocker> {
         self.effect_execution.get_or_lower_gpu_plan(graph)
+    }
+
+    /// Two-level GPU admission for one compiled effect graph.
+    ///
+    /// Tries the fused point plan first, which is the existing fast path for
+    /// every graph the fused renderer supports. Only when that refuses the
+    /// graph does this lower a spatial chain and cache the route, so a graph
+    /// that needs per-layer spatial passes costs one lowering per graph rather
+    /// than one per frame. A graph that neither path supports keeps failing
+    /// closed with the point path's blocker.
+    ///
+    /// Routes are keyed by the graph's `Arc` pointer, and each entry holds a
+    /// `Weak` to the graph so a recycled allocation can never serve a stale
+    /// route.
+    pub fn get_or_lower_effect_gpu_route(
+        &mut self,
+        graph: &Arc<CompiledEffectGraph>,
+    ) -> Result<GpuRoute, EffectGpuPlanBlocker> {
+        let key = Arc::as_ptr(graph) as usize;
+        if let Some(entry) = self.effect_gpu_routes.get(&key) {
+            if std::ptr::eq(entry.graph.as_ptr(), Arc::as_ptr(graph)) {
+                return Ok(entry.route.clone());
+            }
+            self.effect_gpu_routes.remove(&key);
+        }
+        let route = match self.effect_execution.get_or_lower_gpu_plan(graph) {
+            Ok(plan) => GpuRoute::Point(plan),
+            Err(_) => {
+                let pipeline =
+                    Arc::new(mondrian_effects::lower_effect_graph_to_gpu_pipeline(graph)?);
+                GpuRoute::Spatial(pipeline)
+            }
+        };
+        if self.effect_gpu_routes.len() >= EFFECT_GPU_ROUTE_CACHE_LIMIT {
+            self.effect_gpu_routes.clear();
+        }
+        self.effect_gpu_routes.insert(
+            key,
+            EffectGpuRouteEntry { graph: Arc::downgrade(graph), route: route.clone() },
+        );
+        Ok(route)
+    }
+
+    /// The process-wide spatial-chain preference, read from the environment
+    /// once per owner.
+    pub fn spatial_chain_preference(&mut self) -> crate::SpatialChainPreference {
+        *self
+            .spatial_chain_preference
+            .get_or_insert_with(crate::SpatialChainPreference::from_env)
+    }
+
+    /// Override the process preference for this execution owner.
+    pub fn set_spatial_chain_preference(&mut self, preference: crate::SpatialChainPreference) {
+        self.spatial_chain_preference = Some(preference);
+    }
+
+    /// Record one admission decision for the spatial-chain diagnostics counters.
+    pub fn record_spatial_chain_choice(&mut self, choice: &crate::SpatialChainChoice) {
+        self.spatial_chain_choices.record(choice);
+    }
+
+    /// Cumulative GPU-versus-CPU admission evidence for this owner.
+    ///
+    /// The compositor only ever sees layers that reached it on the GPU, so the
+    /// decision counters live here, next to the scratch that made the choice.
+    pub fn spatial_chain_choice_diagnostics(&self) -> crate::SpatialChainChoiceDiagnostics {
+        self.spatial_chain_choices
     }
 
     fn retained_scratch_bytes(&self) -> u64 {
@@ -1119,6 +1598,9 @@ pub enum TimelineCpuWorkingSetError {
     /// Frame-size or aggregate byte arithmetic exceeded the representable range.
     #[error("CPU compositor working-set arithmetic overflowed")]
     ArithmeticOverflow,
+    /// A graph-local auxiliary raster schedule could not be sized.
+    #[error("CPU compositor could not estimate the graph-local auxiliary working set")]
+    EffectRasterEstimateFailed,
     /// Transient frame demand exceeds the owner's active-byte grant.
     #[error(
         "CPU compositor active working set requires {required_bytes} bytes but only {granted_bytes} bytes were granted for {precision:?}"
@@ -1192,20 +1674,42 @@ fn float_solid_transient_bytes(
         .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)
 }
 
-fn observe_float_input_working_set(
+fn observe_float_input_working_set<E: From<TimelineCpuWorkingSetError>>(
     input: &TimelineTransitionInput<'_>,
+    output_extent: mondrian_effects::EffectFrameExtent,
     output_float_bytes: u64,
     retained: &mut RetainedScratchRequirements,
-) -> Result<u64, TimelineCpuWorkingSetError> {
+    raster_peak: &mut impl FnMut(
+        &CompiledEffectGraph,
+        mondrian_effects::EffectFrameExtent,
+    ) -> Result<u64, E>,
+) -> Result<u64, E> {
     match input {
         TimelineTransitionInput::Transparent => Ok(0),
-        TimelineTransitionInput::Media(layer) => float_media_transient_bytes(layer),
+        TimelineTransitionInput::Media(layer) => {
+            let transient = float_media_transient_bytes(layer).map_err(E::from)?;
+            if layer.effect_graph.graph().is_identity() {
+                return Ok(transient);
+            }
+            let descriptor = layer.frame.descriptor();
+            let peak = raster_peak(
+                &layer.effect_graph,
+                mondrian_effects::EffectFrameExtent::new(descriptor.width, descriptor.height),
+            )?;
+            Ok(transient.max(peak))
+        }
         TimelineTransitionInput::SolidColor(layer) => {
             // Transition endpoint execution always fills this reusable source,
             // even when its Effect graph is identity. Effect results are owned
             // transient frames, never another retained scratch slot.
             retained.solid_fill_f32 = retained.solid_fill_f32.max(output_float_bytes);
-            float_solid_transient_bytes(layer, output_float_bytes)
+            let transient =
+                float_solid_transient_bytes(layer, output_float_bytes).map_err(E::from)?;
+            if layer.effect_graph.graph().is_identity() {
+                return Ok(transient);
+            }
+            let peak = raster_peak(&layer.effect_graph, output_extent)?;
+            Ok(transient.max(peak.saturating_sub(output_float_bytes)))
         }
     }
 }
@@ -1296,6 +1800,73 @@ pub fn estimate_timeline_cpu_working_set(
     elements: &[TimelineCompositeElement<'_>],
     precision: TimelineCpuCompositePrecision,
 ) -> Result<TimelineCpuWorkingSetEstimate, TimelineCpuWorkingSetError> {
+    estimate_timeline_cpu_working_set_inner(
+        width,
+        height,
+        elements,
+        precision,
+        |_, _, graph, extent| {
+            if graph.auxiliary_inputs().is_empty() && graph.has_auxiliary_effects() {
+                let peak = mondrian_effects::estimate_compiled_float_raster_working_bytes(
+                    graph,
+                    extent,
+                    &[],
+                )
+                .map_err(|_| TimelineCpuWorkingSetError::EffectRasterEstimateFailed)?;
+                return u64::try_from(peak)
+                    .map_err(|_| TimelineCpuWorkingSetError::ArithmeticOverflow);
+            }
+            checked_frame_bytes(extent.width(), extent.height(), 16)
+        },
+    )
+}
+
+/// Estimate the same compositor ownership with the actual auxiliary rasters.
+/// Host-owned borrowed raster residency is charged separately by Preview/Export.
+/// Native graph allocations and scratch use each value's own extent.
+pub fn estimate_timeline_cpu_working_set_with_auxiliary(
+    width: u32,
+    height: u32,
+    elements: &[TimelineCompositeElement<'_>],
+    precision: TimelineCpuCompositePrecision,
+    runtime: TimelineEffectColorRuntime<'_>,
+) -> Result<TimelineCpuWorkingSetEstimate, TimelineCompositeError> {
+    estimate_timeline_cpu_working_set_inner(
+        width,
+        height,
+        elements,
+        precision,
+        |index, side, graph, extent| {
+            if graph.auxiliary_inputs().is_empty() && !graph.has_auxiliary_effects() {
+                return checked_frame_bytes(extent.width(), extent.height(), 16)
+                    .map_err(Into::into);
+            }
+            let auxiliary = runtime.at_occurrence(index, side).auxiliary_for(graph, extent)?;
+            let extents = auxiliary
+                .iter()
+                .map(|input| (input.slot, input.raster.frame.extent()))
+                .collect::<Vec<_>>();
+            let peak = mondrian_effects::estimate_compiled_float_raster_working_bytes(
+                graph, extent, &extents,
+            )?;
+            u64::try_from(peak).map_err(|_| TimelineCpuWorkingSetError::ArithmeticOverflow.into())
+        },
+    )
+}
+
+fn estimate_timeline_cpu_working_set_inner<E: From<TimelineCpuWorkingSetError>>(
+    width: u32,
+    height: u32,
+    elements: &[TimelineCompositeElement<'_>],
+    precision: TimelineCpuCompositePrecision,
+    mut raster_peak: impl FnMut(
+        usize,
+        TimelineAuxiliarySide,
+        &CompiledEffectGraph,
+        mondrian_effects::EffectFrameExtent,
+    ) -> Result<u64, E>,
+) -> Result<TimelineCpuWorkingSetEstimate, E> {
+    let output_extent = mondrian_effects::EffectFrameExtent::new(width, height);
     let output_rgba8_bytes = checked_frame_bytes(width, height, 4)?;
     let output_float_bytes = checked_frame_bytes(width, height, 16)?;
     let mut retained = RetainedScratchRequirements::default();
@@ -1308,7 +1879,11 @@ pub fn estimate_timeline_cpu_working_set(
             // not a second value-format model. Unknown Effect outputs lose it;
             // successful spatial coverage materialization re-establishes it.
             let mut normalized_straight_canvas = true;
-            for element in elements {
+            for (index, element) in elements.iter().enumerate() {
+                let mut element_peak =
+                    |graph: &CompiledEffectGraph, extent: mondrian_effects::EffectFrameExtent| {
+                        raster_peak(index, TimelineAuxiliarySide::Element, graph, extent)
+                    };
                 match element {
                     TimelineCompositeElement::Media(layer) => {
                         peak = peak.max(
@@ -1316,6 +1891,21 @@ pub fn estimate_timeline_cpu_working_set(
                                 .checked_add(float_media_transient_bytes(layer)?)
                                 .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)?,
                         );
+                        if !layer.effect_graph.graph().is_identity() {
+                            let descriptor = layer.frame.descriptor();
+                            let effect_bytes = element_peak(
+                                &layer.effect_graph,
+                                mondrian_effects::EffectFrameExtent::new(
+                                    descriptor.width,
+                                    descriptor.height,
+                                ),
+                            )?;
+                            peak = peak.max(
+                                output_float_bytes
+                                    .checked_add(effect_bytes)
+                                    .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)?,
+                            );
+                        }
                         normalized_straight_canvas = normalized_after_float_media(
                             normalized_straight_canvas,
                             layer,
@@ -1331,7 +1921,7 @@ pub fn estimate_timeline_cpu_working_set(
                         {
                             peak = peak.max(
                                 output_float_bytes
-                                    .checked_mul(2)
+                                    .checked_add(element_peak(&layer.effect_graph, output_extent)?)
                                     .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)?,
                             );
                             if !layer.effect_graph.graph().is_identity() {
@@ -1356,6 +1946,24 @@ pub fn estimate_timeline_cpu_working_set(
                                 )?)
                                 .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)?,
                         );
+                        if !layer.effect_graph.graph().is_identity() {
+                            // Ordinary Float32 results are owned transients, already
+                            // counted above. Reserve the extra result slot only for
+                            // auxiliary graphs, including a graph-local matte. A
+                            // borrowed source plane stays charged to its host.
+                            if !layer.effect_graph.auxiliary_inputs().is_empty()
+                                || layer.effect_graph.has_auxiliary_effects()
+                            {
+                                retained.media_effect =
+                                    retained.media_effect.max(output_float_bytes);
+                            }
+                            let effect_bytes = element_peak(&layer.effect_graph, output_extent)?;
+                            peak = peak.max(
+                                output_float_bytes
+                                    .checked_add(effect_bytes.saturating_sub(output_float_bytes))
+                                    .ok_or(TimelineCpuWorkingSetError::ArithmeticOverflow)?,
+                            );
+                        }
                         normalized_straight_canvas =
                             normalized_after_float_solid(normalized_straight_canvas, layer);
                         has_composited_layer = true;
@@ -1377,13 +1985,31 @@ pub fn estimate_timeline_cpu_working_set(
                     TimelineCompositeElement::CrossDissolve(transition) => {
                         let endpoint_effect_bytes = observe_float_input_working_set(
                             &transition.left,
+                            output_extent,
                             output_float_bytes,
                             &mut retained,
+                            &mut |graph, extent| {
+                                raster_peak(
+                                    index,
+                                    TimelineAuxiliarySide::TransitionLeft,
+                                    graph,
+                                    extent,
+                                )
+                            },
                         )?
                         .max(observe_float_input_working_set(
                             &transition.right,
+                            output_extent,
                             output_float_bytes,
                             &mut retained,
+                            &mut |graph, extent| {
+                                raster_peak(
+                                    index,
+                                    TimelineAuxiliarySide::TransitionRight,
+                                    graph,
+                                    extent,
+                                )
+                            },
                         )?);
                         peak = peak.max(
                             output_float_bytes
@@ -1442,7 +2068,8 @@ pub fn estimate_timeline_cpu_working_set(
                     TimelineCompositeElement::RegisteredTransition(_) => {
                         return Err(TimelineCpuWorkingSetError::RegisteredTransitionPrecision {
                             precision,
-                        });
+                        }
+                        .into());
                     }
                     TimelineCompositeElement::CrossDissolve(transition) => {
                         observe_legacy_input_scratch(
@@ -1934,7 +2561,9 @@ fn composite_color_frame_inner(
         return Ok(TimelineCompositeFrame { frame: frame.clone(), diagnostics, execution });
     }
     let precision = TimelineCpuCompositePrecision::Float32;
-    let estimate = estimate_timeline_cpu_working_set(width, height, elements, precision)?;
+    let estimate = estimate_timeline_cpu_working_set_with_auxiliary(
+        width, height, elements, precision, runtime,
+    )?;
     scratch.prepare_cpu_working_set(estimate)?;
     let frame_result: Result<CpuColorFrame, TimelineCompositeError> =
         composite_supported_elements_to_working_frame_with_inputs(
@@ -2091,6 +2720,7 @@ fn exact_zero_copy_identity_passthrough<'frame>(
         && layer.blend_mode == BlendMode::Normal
         && is_identity_transform(layer.transform)
         && layer.effect_graph.graph().is_identity()
+        && layer.frame.allows_identity_passthrough()
         && descriptor.width == width
         && descriptor.height == height
         && layer.frame.rgba_f32().sampling == runtime.sampling
@@ -2180,13 +2810,13 @@ fn composite_supported_elements_to_working_frame_with_inputs(
     let cpu = scratch.cpu_visual_execution.lease_ref();
     control.with_processor_parallelism(cpu.processor_parallelism(), |control| {
         composite_float_elements(
-            width,
-            height,
+            FloatCanvas::Clear {
+                extent: mondrian_effects::EffectFrameExtent::new(width, height),
+                options,
+                sampling: runtime.sampling,
+            },
             elements,
-            options,
             working_color_space,
-            runtime.sampling,
-            None,
             &mut scratch.float_buffers,
             cpu,
             &mut FloatGraphExecution::Resident {
@@ -2219,18 +2849,24 @@ fn observe_composited_layer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// A backdrop already owns its grid. A fresh canvas instead takes its grid
+// and coverage from the delivery contract. There is no second grid to drift.
+enum FloatCanvas<'a> {
+    Clear {
+        extent: mondrian_effects::EffectFrameExtent,
+        sampling: mondrian_core::ImageSampling,
+        options: TimelineCompositeOptions,
+    },
+    Over(mondrian_effects::EffectFloatFrameView<'a>),
+}
+
 fn composite_float_elements(
-    width: u32,
-    height: u32,
+    start: FloatCanvas<'_>,
     elements: &[TimelineCompositeElement<'_>],
-    options: TimelineCompositeOptions,
     working_color_space: WorkingColorSpace,
-    sampling: mondrian_core::ImageSampling,
-    initial_canvas: Option<mondrian_effects::EffectFloatFrameView<'_>>,
     buffers: &mut FloatCompositeBuffers,
     cpu: &TimelineCpuVisualExecutionLease,
-    graphs: &mut FloatGraphExecution<'_, '_>,
+    graphs: &mut FloatGraphExecution<'_, '_, '_>,
     execution: &mut TimelineCompositeExecutionDiagnostics,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     mut inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
@@ -2250,7 +2886,16 @@ fn composite_float_elements(
         session.is_some() && control.allows_interactive_preview(),
     )
     .map_err(EffectFloatExecutionError::ExecutionContract)?;
-    let extent = mondrian_effects::EffectFrameExtent::new(width, height);
+    let (extent, sampling, options, backdrop) = match start {
+        FloatCanvas::Clear { extent, sampling, options } => (extent, sampling, options, None),
+        FloatCanvas::Over(base) => (
+            base.extent(),
+            base.sampling(),
+            TimelineCompositeOptions::default(),
+            Some(base),
+        ),
+    };
+    let (width, height) = (extent.width(), extent.height());
     let pixel_count = (width as usize).checked_mul(height as usize).ok_or(
         EffectFloatExecutionError::FrameContract(
             mondrian_effects::EffectFloatFrameError::ExtentOverflow,
@@ -2265,17 +2910,14 @@ fn composite_float_elements(
         TimelineCompositeBackground::OpaqueBlack => ([0.0, 0.0, 0.0, 1.0], ColorFrameAlpha::Opaque),
     };
     let format = scene_linear_float_format(initial_alpha);
-    let (mut canvas, mut has_composited_layer, consumed_elements) = if let Some(base) =
-        initial_canvas
-    {
+    let (mut canvas, mut has_composited_layer, consumed_elements) = if let Some(base) = backdrop {
         base.validate_controlled(&mut || timeline_processor_checkpoint(control))?;
-        if base.extent() != extent
-            || base.sampling() != sampling
-            || base.format() != scene_linear_float_format(base.format().alpha())
-        {
-            return Err(EffectFloatExecutionError::CustomProcessor(EffectExecutionError::InputUnavailable {
-                reason: "initial Timeline canvas differs from its working extent, sampling or format".into(),
-            }));
+        if base.format() != scene_linear_float_format(base.format().alpha()) {
+            return Err(EffectFloatExecutionError::CustomProcessor(
+                EffectExecutionError::InputUnavailable {
+                    reason: "initial Timeline canvas requires scene-linear Float32".into(),
+                },
+            ));
         }
         let mut data = Vec::with_capacity(pixel_count);
         graphs.admit(float_bytes([
@@ -2316,6 +2958,7 @@ fn composite_float_elements(
                 && layer.blend_mode == BlendMode::Normal
                 && layer.opacity > 0.0
                 && is_identity_transform(layer.transform)
+                && !layer.effect_graph.has_raster_growth()
                 && layer.frame.rgba_f32().width == width
                 && layer.frame.rgba_f32().height == height
                 && layer.frame.rgba_f32().sampling == sampling =>
@@ -2326,6 +2969,7 @@ fn composite_float_elements(
     }) {
         // Evaluate exactly once and reuse the completed graph allocation when
         // available. The first layer never allocates/fills an extra zero canvas.
+        graphs.at_occurrence(0, TimelineAuxiliarySide::Element);
         let feedback_start = control.feedback_count();
         let input = working_float_view(layer.frame.rgba_f32());
         let owned = if layer.effect_graph.graph().is_identity() {
@@ -2342,6 +2986,7 @@ fn composite_float_elements(
                         input,
                         &layer.effect_graph,
                         layer.frame_seed,
+                        layer.transform,
                         buffers.retained_bytes()?,
                         control,
                     )
@@ -2422,13 +3067,18 @@ fn composite_float_elements(
         buffers.retained_bytes()?,
         canvas.retained_bytes(),
     ])?)?;
-    for element in &elements[consumed_elements..] {
+    for (index, element) in elements.iter().enumerate().skip(consumed_elements) {
         timeline_processor_checkpoint(control)?;
+        graphs.at_occurrence(index, TimelineAuxiliarySide::Element);
         let feedback_start = control.feedback_count();
         match element {
             TimelineCompositeElement::Media(layer) => {
                 let frame = layer.frame.rgba_f32();
                 let input = working_float_view(frame);
+                let transform = layer
+                    .effect_graph
+                    .output_raster_bounds(input.extent())?
+                    .project_affine(layer.transform);
                 let source = if layer.effect_graph.graph().is_identity() {
                     FloatLayerInput::View(input)
                 } else {
@@ -2443,6 +3093,7 @@ fn composite_float_elements(
                                 input,
                                 &layer.effect_graph,
                                 layer.frame_seed,
+                                layer.transform,
                                 float_execution::identity_composite_coverage(
                                     &layer.effect_graph,
                                     extent,
@@ -2471,7 +3122,7 @@ fn composite_float_elements(
                     source,
                     layer.opacity,
                     layer.blend_mode,
-                    layer.transform,
+                    transform,
                     layer.frame_seed,
                     cpu,
                     graphs,
@@ -2544,6 +3195,10 @@ fn composite_float_elements(
                     sampling,
                     &buffers.solid_fill_f32,
                 );
+                let transform = layer
+                    .effect_graph
+                    .output_raster_bounds(input.extent())?
+                    .project_affine(layer.transform);
                 let source = if layer.effect_graph.graph().is_identity() {
                     FloatLayerInput::View(input)
                 } else {
@@ -2558,6 +3213,7 @@ fn composite_float_elements(
                                 input,
                                 &layer.effect_graph,
                                 layer.frame_seed,
+                                layer.transform,
                                 float_execution::identity_composite_coverage(
                                     &layer.effect_graph,
                                     extent,
@@ -2578,7 +3234,7 @@ fn composite_float_elements(
                     source,
                     layer.opacity,
                     layer.blend_mode,
-                    layer.transform,
+                    transform,
                     layer.frame_seed,
                     cpu,
                     graphs,
@@ -2693,6 +3349,8 @@ fn composite_float_elements(
                 left = composite_transition_input_f32(
                     left,
                     &transition.left,
+                    index,
+                    TimelineAuxiliarySide::TransitionLeft,
                     sampling,
                     working_color_space,
                     buffers,
@@ -2705,6 +3363,8 @@ fn composite_float_elements(
                 right = composite_transition_input_f32(
                     right,
                     &transition.right,
+                    index,
+                    TimelineAuxiliarySide::TransitionRight,
                     sampling,
                     working_color_space,
                     buffers,
@@ -2774,7 +3434,9 @@ fn scene_linear_float_format(alpha: ColorFrameAlpha) -> mondrian_effects::Effect
     )
 }
 
-fn working_float_view(frame: &WorkingRgbaF32Frame) -> mondrian_effects::EffectFloatFrameView<'_> {
+pub(crate) fn working_float_view(
+    frame: &WorkingRgbaF32Frame,
+) -> mondrian_effects::EffectFloatFrameView<'_> {
     mondrian_effects::EffectFloatFrameView::new(
         mondrian_effects::EffectFrameExtent::new(frame.width, frame.height),
         scene_linear_float_format(frame.alpha),
@@ -2792,7 +3454,7 @@ fn alpha_blend_typed_float_frame_layer(
     transform: [f32; 6],
     frame_seed: i64,
     cpu_execution: &TimelineCpuVisualExecutionLease,
-    execution: &mut FloatGraphExecution<'_, '_>,
+    execution: &mut FloatGraphExecution<'_, '_, '_>,
     live_bytes: usize,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<(mondrian_effects::EffectFloatFrame, CpuVisualKernelEvidence), EffectFloatExecutionError>
@@ -2956,26 +3618,81 @@ fn is_exact_full_frame_identity_normal_media(
         && frame.alpha == ColorFrameAlpha::StraightCoverage
 }
 
+/// Scene-linear processors can request an upstream graph in a different
+/// RGB domain. Both a layer and an adjustment must lend the same owner
+/// session and include its color identity when nested work may use it.
+fn needs_effect_domain_processor(graph: &CompiledEffectGraph) -> bool {
+    graph.domain_plan().requires_conversion()
+        || graph.graph().nodes.iter().any(|node| {
+            matches!(
+                &node.kind,
+                mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                    op: mondrian_effects::EffectRenderOp::Custom { .. },
+                    ..
+                } | mondrian_effects::EffectGraphNodeKind::DomainEffect {
+                    op: mondrian_effects::EffectRenderOp::Custom { .. },
+                    ..
+                } | mondrian_effects::EffectGraphNodeKind::CustomSource {
+                    op: mondrian_effects::EffectRenderOp::Custom { .. },
+                    ..
+                }
+            )
+        })
+}
+
+/// Resolve physical geometry only after selecting auxiliary rasters against
+/// the original graph address. The input transform is always relative to the
+/// unmodified layer. Each kernel accounts for its own stage origin once.
+fn project_effect_graph(
+    graph: &Arc<CompiledEffectGraph>,
+    transform: [f32; 6],
+    canvas_sampling: mondrian_core::ImageSampling,
+) -> Option<Arc<CompiledEffectGraph>> {
+    graph.requires_scene_lighting().then(|| {
+        graph.bind_scene_lighting(
+            None,
+            mondrian_effects::SceneProjection::from_layer(transform, canvas_sampling).ok(),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_effect_graph_f32(
     session: &mut EffectExecutionSession,
     color_session: &mut crate::RenderCpuColorExecutionSession,
     input: mondrian_effects::EffectFloatFrameView<'_>,
-    graph: &CompiledEffectGraph,
+    graph: &Arc<CompiledEffectGraph>,
     frame_seed: i64,
+    transform: [f32; 6],
     runtime: TimelineEffectColorRuntime<'_>,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
-    // The current graph may stay scene-linear while a processor's requested
-    // upstream graph crosses RGB domains. Loan this same owner's converter
-    // for every invocation; OCIO work still occurs only on actual transitions.
-    session.apply_compiled_rgba_f32_with_domain_processor(
-        input,
-        graph,
-        frame_seed,
-        runtime.cache_key(),
-        |pixels, transition| runtime.process_transition(pixels, transition, color_session),
-        control,
-    )
+    let auxiliary = runtime.auxiliary_for(graph, input.extent())?;
+    let projected = project_effect_graph(graph, transform, runtime.sampling);
+    let graph = projected.as_deref().unwrap_or(graph);
+    if !auxiliary.is_empty() || !graph.auxiliary_inputs().is_empty() {
+        return session.apply_compiled_rgba_f32_with_auxiliary_and_domain_processor(
+            input,
+            graph,
+            frame_seed,
+            auxiliary,
+            runtime.cache_key(),
+            |pixels, transition| runtime.process_transition(pixels, transition, color_session),
+            control,
+        );
+    }
+    if needs_effect_domain_processor(graph) {
+        session.apply_compiled_rgba_f32_with_domain_processor(
+            input,
+            graph,
+            frame_seed,
+            runtime.cache_key(),
+            |pixels, transition| runtime.process_transition(pixels, transition, color_session),
+            control,
+        )
+    } else {
+        session.apply_compiled_rgba_f32(input, graph, frame_seed, control)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2983,23 +3700,51 @@ fn apply_effect_graph_pass_f32(
     session: &mut EffectExecutionSession,
     color_session: &mut crate::RenderCpuColorExecutionSession,
     input: mondrian_effects::EffectFloatFrame,
-    graph: &CompiledEffectGraph,
+    graph: &Arc<CompiledEffectGraph>,
     opacity: f32,
     blend_policy: mondrian_core::EffectPassBlendPolicy,
     frame_seed: i64,
     runtime: TimelineEffectColorRuntime<'_>,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<mondrian_effects::EffectFloatFrame, EffectFloatExecutionError> {
-    session.apply_compiled_pass_rgba_f32_owned_with_domain_processor(
-        input,
-        graph,
-        opacity,
-        blend_policy,
-        frame_seed,
-        runtime.cache_key(),
-        |pixels, transition| runtime.process_transition(pixels, transition, color_session),
-        control,
-    )
+    let auxiliary = runtime.auxiliary_for(graph, input.extent())?;
+    let projected =
+        project_effect_graph(graph, mondrian_effects::IDENTITY_AFFINE, runtime.sampling);
+    let graph = projected.as_deref().unwrap_or(graph);
+    if !auxiliary.is_empty() || !graph.auxiliary_inputs().is_empty() {
+        return session.apply_compiled_pass_rgba_f32_owned_with_auxiliary_and_domain_processor(
+            input,
+            graph,
+            opacity,
+            blend_policy,
+            frame_seed,
+            auxiliary,
+            runtime.cache_key(),
+            |pixels, transition| runtime.process_transition(pixels, transition, color_session),
+            control,
+        );
+    }
+    if needs_effect_domain_processor(graph) {
+        session.apply_compiled_pass_rgba_f32_owned_with_domain_processor(
+            input,
+            graph,
+            opacity,
+            blend_policy,
+            frame_seed,
+            runtime.cache_key(),
+            |pixels, transition| runtime.process_transition(pixels, transition, color_session),
+            control,
+        )
+    } else {
+        session.apply_compiled_pass_rgba_f32_owned(
+            input,
+            graph,
+            opacity,
+            blend_policy,
+            frame_seed,
+            control,
+        )
+    }
 }
 
 /// Diagnose whether a set of timeline elements can stay on the float/linear
@@ -3111,10 +3856,21 @@ impl TimelineEffectGraphRef<'_> {
                 return session.admit_complete_image_graph(self.graph, scope);
             }
         }
-        self.graph.execution_envelope().admit_single_frame_backend(
-            EffectProcessingBackend::Cpu,
-            effect_working_precision(precision),
-        )
+        let working_precision = effect_working_precision(precision);
+        if precision == TimelineCpuCompositePrecision::Float32 {
+            // A resolved auxiliary snapshot (for example, a frozen Clean Plate
+            // input) discharges its declared temporal demand without a primary
+            // continuity session. The envelope-only check cannot see that
+            // evidence and would reject a valid single-frame CPU composite.
+            self.graph.admit_single_frame_backend_with_resolved_auxiliary(
+                EffectProcessingBackend::Cpu,
+                working_precision,
+            )
+        } else {
+            self.graph
+                .execution_envelope()
+                .admit_single_frame_backend(EffectProcessingBackend::Cpu, working_precision)
+        }
     }
 }
 
@@ -4035,6 +4791,49 @@ mod tests {
         ))
     }
 
+    #[test]
+    fn historical_clip_effect_input_grows_its_native_grid_and_admits_the_actual_peak() {
+        let mut effect = mondrian_effects::instantiate_effect_node(EffectType::GrowBounds).unwrap();
+        effect
+            .set_static_value_by_parameter(
+                &EffectType::GrowBounds.parameter_id("pixels").unwrap(),
+                mondrian_core::PropertyValue::Float(1.0),
+            )
+            .unwrap();
+        let working = WorkingColorSpace::LinearRec709;
+        let graph = PreparedEffectProgram::prepare(&[effect], &[], working)
+            .unwrap()
+            .evaluate(mondrian_core::TimelineTime::ZERO)
+            .unwrap();
+        let source = working_frame(&[64; 3 * 2 * 4], 3, 2);
+        let run = |scratch: &mut TimelineCompositeScratch| {
+            scratch.execute_clip_effect_input(
+                &source,
+                &graph,
+                0,
+                mondrian_effects::IDENTITY_AFFINE,
+                test_color_runtime(working),
+                &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+            )
+        };
+        let mut scratch = TimelineCompositeScratch::default();
+        let output = run(&mut scratch).unwrap();
+        let frame = output.rgba_f32();
+        assert_eq!((frame.width, frame.height), (5, 4));
+        assert_eq!(frame.data[0], [0.0; 4]);
+        assert_eq!(frame.data[6], source.rgba_f32().data[0]);
+        scratch.reconfigure_cpu_working_set(TimelineCpuWorkingSetGrant {
+            max_active_bytes: 3 * 2 * 16,
+            max_retained_scratch_bytes: 0,
+        });
+        assert!(matches!(
+            run(&mut scratch),
+            Err(TimelineCompositeError::CpuWorkingSet(
+                TimelineCpuWorkingSetError::ActiveGrantExceeded { .. }
+            ))
+        ));
+    }
+
     fn identity_media<'a>(frame: &'a CpuColorFrame) -> TimelineCompositeElement<'a> {
         TimelineCompositeElement::Media(TimelineMediaLayer {
             frame,
@@ -4413,6 +5212,95 @@ mod tests {
         assert_eq!(output.execution.zero_copy_identity_passthroughs, 1);
         assert_eq!(output.execution.direct_first_layer_initializations, 0);
         assert_eq!(output.execution.fused_first_two_full_frame_normal_blends, 0);
+    }
+
+    #[test]
+    fn temporal_identity_suffix_composites_hidden_rgb_without_mutating_the_graph_result() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{EffectFrameExtent, EffectFrameTileF32};
+
+        let extent = EffectFrameExtent::new(3, 1);
+        let working = WorkingColorSpace::LinearRec709;
+        let pixels = [
+            [0.8, -1.0, 3.0, 0.0],
+            [2.0, -0.25, 0.125, 0.5],
+            [4.0, -0.5, 0.25, 1.0 / 16_777_216.0],
+        ];
+        let tile = EffectFrameTileF32::new(
+            TimelineTime::ZERO,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            0,
+            pixels.to_vec(),
+        )
+        .unwrap();
+        let temporal = CpuColorFrame::from_temporal_tile(tile, working).unwrap();
+        let cloned = temporal.clone();
+        assert!(temporal.shares_storage_with(&cloned));
+        let composite = |frame: &CpuColorFrame, bytes| {
+            let mut scratch = TimelineCompositeScratch::default();
+            scratch.reconfigure_cpu_working_set(TimelineCpuWorkingSetGrant {
+                max_active_bytes: bytes,
+                max_retained_scratch_bytes: 0,
+            });
+            composite_timeline_elements_color_frame_with_diagnostics(
+                extent.width(),
+                extent.height(),
+                &[identity_media(frame)],
+                TimelineCompositeOptions::default(),
+                test_color_runtime(working),
+                &mut scratch,
+                &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+            )
+        };
+
+        // Bilinear projection alone does not make raw media an evaluated layer.
+        let raw = CpuColorFrame::working_with_bilinear_projection(temporal.rgba_f32().clone());
+        let passthrough = composite(&raw, 0).unwrap();
+        assert!(passthrough.frame.shares_storage_with(&raw));
+        assert_eq!(passthrough.frame.rgba_f32().data, pixels);
+        assert!(matches!(
+            composite(&cloned, 47),
+            Err(TimelineCompositeError::CpuWorkingSet(
+                TimelineCpuWorkingSetError::ActiveGrantExceeded { .. }
+            ))
+        ));
+        let output = composite(&cloned, 48).expect("only one output canvas is needed");
+        assert_eq!(output.execution.zero_copy_identity_passthroughs, 0);
+        assert_eq!(output.execution.direct_first_layer_initializations, 1);
+        assert!(!output.frame.shares_storage_with(&temporal));
+        assert_eq!(
+            output.frame.rgba_f32().data,
+            [[0.0; 4], pixels[1], pixels[2]]
+        );
+        assert_eq!(temporal.rgba_f32().data, pixels);
+    }
+
+    #[test]
+    fn evaluated_identity_suffix_preserves_associated_zero_alpha_emission() {
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::PremultipliedCoverage,
+            width: 1,
+            height: 1,
+            data: vec![[8.0, -1.0, 0.5, 0.0]],
+            color_space: WorkingColorSpace::LinearRec709,
+        })
+        .into_evaluated_layer();
+        let output = composite_timeline_elements_color_frame_with_diagnostics(
+            1,
+            1,
+            &[identity_media(&frame)],
+            TimelineCompositeOptions::default(),
+            test_color_runtime(WorkingColorSpace::LinearRec709),
+            &mut TimelineCompositeScratch::default(),
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        assert_eq!(output.execution.zero_copy_identity_passthroughs, 1);
+        assert!(output.frame.shares_storage_with(&frame));
+        assert_eq!(output.frame.rgba_f32().data, [[8.0, -1.0, 0.5, 0.0]]);
     }
 
     #[test]
@@ -4876,7 +5764,7 @@ mod tests {
         correction
             .set_static_value_by_parameter(
                 &EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("exposure parameter ID"),
                 mondrian_core::automation::PropertyValue::Float(0.5),
             )

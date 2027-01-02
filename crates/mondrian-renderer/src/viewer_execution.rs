@@ -28,10 +28,11 @@ use crate::{
     GpuNativeDecodedFrameImportError, GpuNativeDecodedFrameImportPlan,
     GpuNativeDecodedFrameImportSupport, GpuNativeDecodedFrameTextureFormat,
     GpuNativeDecodedFrameVideoSampling, GpuNativeYuvDecoder, GpuVideoChromaLocation, GpuVideoRange,
-    HeterogeneousGpuContinuationRequest, NativeVideoImportCandidateTimingReceipt,
-    NativeVideoImportCandidateToken, NativeVideoImportCpuTimings,
-    NativeVideoImportGpuTimingDiagnostics, NativeVideoImportGpuTimingPolicy,
-    NativeVideoImportGpuTimingSample, RenderInputTransform, TimelineSolidColorLayer,
+    GpuVisualSpatialPlan, HeterogeneousGpuContinuationRequest,
+    NativeVideoImportCandidateTimingReceipt, NativeVideoImportCandidateToken,
+    NativeVideoImportCpuTimings, NativeVideoImportGpuTimingDiagnostics,
+    NativeVideoImportGpuTimingPolicy, NativeVideoImportGpuTimingSample, RenderInputTransform,
+    TimelineSolidColorLayer,
 };
 
 /// One exact CPU-prefix completion consumed by a Viewer GPU continuation.
@@ -81,16 +82,41 @@ pub enum ViewerGpuSourceLayer {
         transform: [f32; 6],
         /// Working-space GPU effect plan.
         effect_plan: Arc<CompiledEffectGpuPlan>,
+        /// Admitted whole-graph spatial chain for this layer, when the caller
+        /// chose the GPU over the CPU fallback.
+        ///
+        /// Exclusive with a non-identity `effect_plan`: the driver records the
+        /// whole chain, including any point stages it lowered, so the compositor
+        /// rejects a layer that carries both.
+        spatial_plan: Option<GpuVisualSpatialPlan>,
         /// Timeline seed for temporal effects.
         frame_seed: i64,
     },
+    /// Frozen temporal effects recorded into the Viewer-owned command stream.
+    Temporal(Box<ViewerGpuTemporalLayer>),
     /// Full-frame solid color.
     SolidColor {
         /// Solid layer contract.
         layer: TimelineSolidColorLayer,
         /// Working-space GPU effect plan.
         effect_plan: Arc<CompiledEffectGpuPlan>,
+        /// Source-local spatial chain with an identity point plan.
+        spatial_plan: Option<GpuVisualSpatialPlan>,
     },
+}
+
+/// Placement of one prepared temporal picture in the working composite.
+pub struct ViewerGpuTemporalLayer {
+    /// Exact source frames and ordered device passes.
+    pub picture: Arc<crate::temporal_gpu::ViewerTemporalPicture>,
+    /// Layer opacity.
+    pub opacity: f32,
+    /// Canonical Timeline blend mode.
+    pub blend_mode: BlendMode,
+    /// Timeline affine transform.
+    pub transform: [f32; 6],
+    /// Seed used by compositing blend modes.
+    pub frame_seed: i64,
 }
 
 /// One input to a typed two-input Viewer visual Transition.
@@ -205,6 +231,7 @@ impl ViewerGpuSourceLayer {
         match self {
             Self::Media { opacity, .. } => *opacity > 0.0,
             Self::SolidColor { layer, .. } => layer.opacity > 0.0 && layer.color.a > 0.0,
+            Self::Temporal(layer) => layer.opacity > 0.0,
         }
     }
 
@@ -216,7 +243,15 @@ impl ViewerGpuSourceLayer {
     }
 
     fn can_preserve_associated_raster(&self, width: u32, height: u32) -> bool {
-        let Self::Media { opacity, blend_mode, transform, effect_plan, .. } = self else {
+        let Self::Media {
+            opacity,
+            blend_mode,
+            transform,
+            effect_plan,
+            spatial_plan: None,
+            ..
+        } = self
+        else {
             return false;
         };
         crate::gpu_compositor::preserves_single_layer_geometry(
@@ -1014,6 +1049,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_plan: Arc::clone(&plan),
+            spatial_plan: None,
             frame_seed: 0,
         };
         let layer =
@@ -1049,6 +1085,30 @@ mod tests {
             ),
             None,
         );
+        // Even a single full-frame source stops being a pass-through when
+        // its identity point placeholder accompanies an actual spatial chain.
+        let mut builder = mondrian_effects::EffectGraphBuilderState::new();
+        builder.append_unary(mondrian_effects::EffectRenderOp::Twirl {
+            grade: mondrian_effects::TwirlGrade::new(180.0, 50.0, [1.0, 0.5]).unwrap(),
+        });
+        let graph = mondrian_effects::compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline =
+            Arc::new(mondrian_effects::lower_effect_graph_to_gpu_pipeline(&graph).unwrap());
+        for (alpha, expected) in [(associated, needs_cpu), (coverage, None)] {
+            let mut source = media(alpha, 1.0);
+            let ViewerGpuSourceLayer::Media { spatial_plan, .. } = &mut source else {
+                unreachable!();
+            };
+            *spatial_plan = Some(GpuVisualSpatialPlan {
+                pipeline: Arc::clone(&pipeline),
+                auxiliary: Vec::new(),
+            });
+            let spatial = ViewerGpuExecutionLayer::Source(Box::new(source));
+            assert_eq!(
+                viewer_gpu_alpha_composite_blocker(&[spatial], 2, 1),
+                expected
+            );
+        }
         let dissolve = |progress| {
             ViewerGpuExecutionLayer::CrossDissolve(Box::new(ViewerGpuCrossDissolveLayer {
                 left: ViewerGpuTransitionInput::Source(Box::new(media(coverage, 1.0))),

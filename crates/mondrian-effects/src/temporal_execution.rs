@@ -5,10 +5,17 @@
 //! directly; it does not introduce a second graph or reinterpret definition
 //! contracts.
 
+mod gpu;
 mod program;
 mod schedule;
 #[cfg(test)]
 mod source_tests;
+
+pub use gpu::{
+    EffectTemporalGpuPlanBlocker, PreparedEffectTemporalGpuExecution, TemporalGpuContext,
+    TemporalGpuLeaf, TemporalGpuLeafRequest, TemporalGpuStep, TemporalGpuStepOperation,
+    TemporalGpuValue,
+};
 
 use crate::adjustment::{
     apply_render_op_f32_region_controlled, render_op_f32_scratch_frames, EffectRasterRegion,
@@ -23,8 +30,7 @@ use crate::{
     CompiledEffectGraph, EffectExecutionDemand, EffectExecutionDemandError, EffectExecutionSession,
     EffectFrameExtent, EffectGraphNodeId, EffectGraphNodeKind, EffectInputRoi, EffectPixelRoi,
     EffectProcessingBackend, EffectResourceLifetime, EffectRoiHalo, EffectStateModel,
-    EffectTemporalBoundary, EffectTemporalSpan, EffectWorkingPrecision, PreparedEffectInput,
-    PreparedEffectProgram,
+    EffectTemporalBoundary, EffectWorkingPrecision, PreparedEffectInput, PreparedEffectProgram,
 };
 use mondrian_core::{ExecutionCancellationToken, TimelineTime};
 use sha2::{Digest, Sha256};
@@ -221,6 +227,7 @@ pub struct PreparedEffectTemporalExecution {
     request: EffectTemporalExecutionRequest,
     program: Arc<PreparedTemporalValueProgram>,
     demands: EffectTemporalFrameDemandBatch,
+    auxiliary_demands: EffectTemporalAuxiliaryDemandBatch,
 }
 
 /// Frozen time-expanded values and exact source instants, before an image
@@ -230,6 +237,7 @@ pub struct PreparedEffectTemporalExecution {
 pub struct PreparedEffectTemporalProgram {
     graph: Arc<CompiledEffectGraph>,
     program: Arc<PreparedTemporalValueProgram>,
+    auxiliary_demands: EffectTemporalAuxiliaryDemandBatch,
 }
 
 impl PreparedEffectTemporalExecution {
@@ -268,6 +276,20 @@ impl PreparedEffectTemporalProgram {
         self.program.source_times()
     }
 
+    /// Exact auxiliary rasters this program reads, by context and slot.
+    pub const fn auxiliary_demands(&self) -> &EffectTemporalAuxiliaryDemandBatch {
+        &self.auxiliary_demands
+    }
+
+    /// Frozen evaluation graph at the author's exact instant.
+    pub fn graph_at(&self, time: TimelineTime) -> Option<&Arc<CompiledEffectGraph>> {
+        self.program
+            .contexts()
+            .iter()
+            .find(|context| context.time == time)
+            .map(|context| &context.graph)
+    }
+
     /// Bind the producer-selected image domain without evaluating author state
     /// again. Output time and seed must still address this frozen program.
     pub fn bind_image_domain(
@@ -275,9 +297,13 @@ impl PreparedEffectTemporalProgram {
         request: &EffectTemporalExecutionRequest,
     ) -> Result<PreparedEffectTemporalExecution, EffectTemporalExecutionError> {
         let root = self.program.context(0)?;
-        if root.time != request.output_time || root.frame_seed != request.output_frame_seed {
+        if root.time != request.output_time
+            || root.frame_seed != request.output_frame_seed
+            || self.auxiliary_demands.generation() != request.generation
+        {
             return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
-                reason: "image-domain binding changed the frozen temporal time or seed",
+                reason:
+                    "image-domain binding changed the frozen temporal time, seed, or generation",
             });
         }
         bind_temporal_image_domain(self, request)
@@ -290,6 +316,15 @@ impl PreparedEffectTemporalExecution {
         &self.graph
     }
 
+    /// Frozen evaluation graph at one exact sampled author time.
+    pub fn graph_at(&self, time: TimelineTime) -> Option<&Arc<CompiledEffectGraph>> {
+        self.program
+            .contexts()
+            .iter()
+            .find(|context| context.time == time)
+            .map(|context| &context.graph)
+    }
+
     /// Exact scheduler-owned execution request.
     pub const fn request(&self) -> &EffectTemporalExecutionRequest {
         &self.request
@@ -298,6 +333,11 @@ impl PreparedEffectTemporalExecution {
     /// Exact raw-source dependencies of the complete expanded execution.
     pub const fn demands(&self) -> &EffectTemporalFrameDemandBatch {
         &self.demands
+    }
+
+    /// Exact auxiliary rasters this execution reads, by context and slot.
+    pub const fn auxiliary_demands(&self) -> &EffectTemporalAuxiliaryDemandBatch {
+        &self.auxiliary_demands
     }
 
     /// An invocation-owned identity prefix can return its frozen Source as
@@ -336,6 +376,7 @@ impl PreparedEffectTemporalExecution {
             &request,
             Arc::clone(&self.program),
             frames,
+            &NoAuxiliaryProvider,
             false,
         );
         processor_input_checkpoint(&request, control)?;
@@ -995,6 +1036,421 @@ pub enum PreparedTemporalFrameSetError {
     },
 }
 
+/// One host auxiliary raster demanded by an exact temporal evaluation context.
+///
+/// Two Echo taps may reuse the same compiled slot number in different
+/// contexts. The context's own author time is part of the request, so each tap
+/// is materialized from its own instant instead of sharing one raster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EffectTemporalAuxiliaryRequest {
+    generation: u64,
+    context_time: TimelineTime,
+    frame_seed: i64,
+    slot: u32,
+    extent: EffectFrameExtent,
+    format: crate::EffectValueFormat,
+    sampling: mondrian_core::ImageSampling,
+}
+
+impl EffectTemporalAuxiliaryRequest {
+    /// Scheduler generation that owns this raster.
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// Exact author time of the evaluation context that reads this slot.
+    pub const fn context_time(self) -> TimelineTime {
+        self.context_time
+    }
+
+    /// Deterministic frame seed of that same context.
+    pub const fn frame_seed(self) -> i64 {
+        self.frame_seed
+    }
+
+    /// Graph-declared external slot.
+    pub const fn slot(self) -> u32 {
+        self.slot
+    }
+
+    /// Complete authored raster extent.
+    pub const fn extent(self) -> EffectFrameExtent {
+        self.extent
+    }
+
+    /// Declared sample representation of the delivered raster.
+    pub const fn format(self) -> crate::EffectValueFormat {
+        self.format
+    }
+
+    /// Original sample shape and X/Y density of the raster.
+    pub const fn sampling(self) -> mondrian_core::ImageSampling {
+        self.sampling
+    }
+}
+
+/// Adapter that delivers complete auxiliary rasters per evaluation context.
+///
+/// Unlike [`EffectTemporalFrameProvider`], this seam never copies a subregion:
+/// an auxiliary raster is sampled by normalized `uv`, so the kernel needs the
+/// complete authored image. Implementations must not decode, convert color, or
+/// allocate hidden state here; production freezes the rasters first.
+pub trait EffectTemporalAuxiliaryProvider {
+    /// Complete immutable identity of every raster this provider can deliver.
+    fn source_identity(&self) -> EffectTemporalSourceIdentity;
+
+    /// Exact immutable bytes retained by the frozen rasters.
+    fn retained_coverage_bytes(&self) -> usize;
+
+    /// Authored extent of one slot, or `None` when this provider has no raster.
+    fn auxiliary_image(
+        &self,
+        context_time: TimelineTime,
+        slot: u32,
+    ) -> Option<(
+        EffectFrameExtent,
+        mondrian_core::ImageSampling,
+        crate::EffectValueFormat,
+    )>;
+
+    /// Copy exactly one complete raster in row-major order.
+    fn copy_auxiliary(
+        &mut self,
+        request: EffectTemporalAuxiliaryRequest,
+        cancellation: &ExecutionCancellationToken,
+        destination: &mut Vec<[f32; 4]>,
+    ) -> Result<(), EffectTemporalFrameProviderError>;
+}
+
+/// A fully resolved immutable auxiliary batch.
+///
+/// Construction validates each supplied raster and rejects duplicate keys.
+/// The executor checks completeness against its own frozen demands before DSP.
+#[derive(Debug, Clone)]
+pub struct PreparedTemporalAuxiliarySet {
+    source_identity: EffectTemporalSourceIdentity,
+    generation: u64,
+    rasters: Arc<HashMap<(TimelineTime, u32), crate::EffectFloatFrame>>,
+    retained_coverage_bytes: usize,
+}
+
+impl PreparedTemporalAuxiliarySet {
+    /// Freeze one completely resolved auxiliary demand set.
+    pub fn prepare(
+        source_identity: EffectTemporalSourceIdentity,
+        generation: u64,
+        resolved: impl IntoIterator<Item = (EffectTemporalAuxiliaryRequest, crate::EffectFloatFrame)>,
+    ) -> Result<Self, PreparedTemporalAuxiliarySetError> {
+        let mut rasters = HashMap::new();
+        let mut retained = 0usize;
+        let mut digest = Sha256::new();
+        digest.update(b"mondrian.effect-temporal-auxiliary-pixels.v1");
+        digest.update(source_identity.semantic_fingerprint());
+        digest.update(generation.to_le_bytes());
+        for (request, frame) in resolved {
+            if request.generation != generation {
+                return Err(PreparedTemporalAuxiliarySetError::GenerationMismatch {
+                    expected: generation,
+                    actual: request.generation,
+                });
+            }
+            if frame.extent() != request.extent {
+                return Err(PreparedTemporalAuxiliarySetError::ExtentMismatch {
+                    slot: request.slot,
+                    expected: request.extent,
+                    actual: frame.extent(),
+                });
+            }
+            if frame.format() != request.format || frame.sampling() != request.sampling {
+                return Err(PreparedTemporalAuxiliarySetError::FormatMismatch {
+                    slot: request.slot,
+                });
+            }
+            retained = retained
+                .checked_add(frame.retained_bytes())
+                .ok_or(PreparedTemporalAuxiliarySetError::SizeOverflow)?;
+            hash_time(&mut digest, request.context_time);
+            digest.update(request.slot.to_le_bytes());
+            digest.update(request.frame_seed.to_le_bytes());
+            digest.update(frame.extent().width().to_le_bytes());
+            digest.update(frame.extent().height().to_le_bytes());
+            let par = frame.sampling().sample_aspect_ratio();
+            digest.update(par.numerator().to_le_bytes());
+            digest.update(par.denominator().to_le_bytes());
+            for scale in frame.sampling().render_scale() {
+                digest.update(scale.num.to_le_bytes());
+                digest.update(scale.den.to_le_bytes());
+            }
+            let mut staging = [0_u8; 4096];
+            for band in frame.pixels().chunks(256) {
+                for (bytes, channel) in staging.chunks_exact_mut(4).zip(band.iter().flatten()) {
+                    bytes.copy_from_slice(&channel.to_bits().to_le_bytes());
+                }
+                digest.update(&staging[..band.len() * 16]);
+            }
+            if rasters.insert((request.context_time, request.slot), frame).is_some() {
+                return Err(PreparedTemporalAuxiliarySetError::DuplicateRaster {
+                    slot: request.slot,
+                });
+            }
+        }
+        Ok(Self {
+            source_identity: EffectTemporalSourceIdentity::from_complete_semantic_fingerprint(
+                digest.finalize().into(),
+            ),
+            generation,
+            rasters: Arc::new(rasters),
+            retained_coverage_bytes: retained,
+        })
+    }
+
+    /// Exact number of retained rasters.
+    pub fn len(&self) -> usize {
+        self.rasters.len()
+    }
+
+    /// Whether no raster is retained.
+    pub fn is_empty(&self) -> bool {
+        self.rasters.is_empty()
+    }
+}
+
+impl EffectTemporalAuxiliaryProvider for PreparedTemporalAuxiliarySet {
+    fn source_identity(&self) -> EffectTemporalSourceIdentity {
+        self.source_identity
+    }
+
+    fn retained_coverage_bytes(&self) -> usize {
+        self.retained_coverage_bytes
+    }
+
+    fn auxiliary_image(
+        &self,
+        context_time: TimelineTime,
+        slot: u32,
+    ) -> Option<(
+        EffectFrameExtent,
+        mondrian_core::ImageSampling,
+        crate::EffectValueFormat,
+    )> {
+        let frame = self.rasters.get(&(context_time, slot))?;
+        Some((frame.extent(), frame.sampling(), frame.format()))
+    }
+
+    fn copy_auxiliary(
+        &mut self,
+        request: EffectTemporalAuxiliaryRequest,
+        cancellation: &ExecutionCancellationToken,
+        destination: &mut Vec<[f32; 4]>,
+    ) -> Result<(), EffectTemporalFrameProviderError> {
+        if cancellation.is_canceled() {
+            return Err(EffectTemporalFrameProviderError::Canceled);
+        }
+        if request.generation != self.generation {
+            return Err(EffectTemporalFrameProviderError::Unavailable {
+                reason: format!(
+                    "prepared auxiliary set belongs to generation {}, not {}",
+                    self.generation, request.generation
+                ),
+            });
+        }
+        if !destination.is_empty() {
+            return Err(EffectTemporalFrameProviderError::InvalidTile {
+                reason: "auxiliary destination was not empty at the provider seam".to_owned(),
+            });
+        }
+        let frame = self.rasters.get(&(request.context_time, request.slot)).ok_or(
+            EffectTemporalFrameProviderError::Unavailable {
+                reason: format!(
+                    "prepared auxiliary set has no raster for slot {} at {}",
+                    request.slot,
+                    request.context_time.numerator()
+                ),
+            },
+        )?;
+        if (frame.extent(), frame.sampling(), frame.format())
+            != (request.extent, request.sampling, request.format)
+        {
+            return Err(EffectTemporalFrameProviderError::InvalidTile {
+                reason: format!(
+                    "temporal auxiliary slot {} changed image domain",
+                    request.slot
+                ),
+            });
+        }
+        for band in frame.pixels().chunks(4096) {
+            provider_cancellation_checkpoint(cancellation)?;
+            destination.extend_from_slice(band);
+        }
+        Ok(())
+    }
+}
+
+/// Invalid or incomplete input while freezing an auxiliary set.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PreparedTemporalAuxiliarySetError {
+    /// A resolved raster belongs to another scheduler generation.
+    #[error("temporal auxiliary generation mismatch: expected {expected}, received {actual}")]
+    GenerationMismatch {
+        /// Batch generation.
+        expected: u64,
+        /// Resolved raster generation.
+        actual: u64,
+    },
+    /// A raster did not have the extent its request declared.
+    #[error("temporal auxiliary slot {slot} delivered {actual:?} but {expected:?} was demanded")]
+    ExtentMismatch {
+        /// Graph-declared slot.
+        slot: u32,
+        /// Demanded extent.
+        expected: EffectFrameExtent,
+        /// Delivered extent.
+        actual: EffectFrameExtent,
+    },
+    /// A raster did not have the declared sample representation.
+    #[error("temporal auxiliary slot {slot} delivered an undeclared sample format")]
+    FormatMismatch {
+        /// Graph-declared slot.
+        slot: u32,
+    },
+    /// The same context and slot were resolved twice.
+    #[error("temporal auxiliary slot {slot} was resolved more than once for one context")]
+    DuplicateRaster {
+        /// Graph-declared slot.
+        slot: u32,
+    },
+    /// The retained raster bytes overflowed the address space.
+    #[error("temporal auxiliary retained byte size overflowed")]
+    SizeOverflow,
+}
+
+/// One auxiliary raster demand, addressed by evaluation context and slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EffectTemporalAuxiliaryDemand {
+    context_time: TimelineTime,
+    frame_seed: i64,
+    slot: u32,
+    format: crate::EffectValueFormat,
+}
+
+impl EffectTemporalAuxiliaryDemand {
+    /// Bind a host-provided raster's actual grid to this exact demand.
+    pub const fn request(
+        self,
+        generation: u64,
+        extent: EffectFrameExtent,
+        sampling: mondrian_core::ImageSampling,
+    ) -> EffectTemporalAuxiliaryRequest {
+        EffectTemporalAuxiliaryRequest {
+            generation,
+            context_time: self.context_time,
+            frame_seed: self.frame_seed,
+            slot: self.slot,
+            extent,
+            format: self.format,
+            sampling,
+        }
+    }
+
+    /// Exact author time of the context that reads this slot.
+    pub const fn context_time(self) -> TimelineTime {
+        self.context_time
+    }
+
+    /// Deterministic frame seed of that same context.
+    pub const fn frame_seed(self) -> i64 {
+        self.frame_seed
+    }
+
+    /// Graph-declared external slot.
+    pub const fn slot(self) -> u32 {
+        self.slot
+    }
+
+    /// Declared sample representation.
+    pub const fn format(self) -> crate::EffectValueFormat {
+        self.format
+    }
+}
+
+/// Immutable auxiliary demand set collected from one frozen temporal program.
+///
+/// Preview and Export resolve exactly these demands, so a per-frame prepare and
+/// a range preflight cannot disagree about which instants feed which slot.
+#[derive(Debug, Clone)]
+pub struct EffectTemporalAuxiliaryDemandBatch {
+    generation: u64,
+    demands: Arc<[EffectTemporalAuxiliaryDemand]>,
+}
+
+impl EffectTemporalAuxiliaryDemandBatch {
+    /// Scheduler generation that owns every demand.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Exact, de-duplicated demands in deterministic evaluation order.
+    pub fn demands(&self) -> &[EffectTemporalAuxiliaryDemand] {
+        &self.demands
+    }
+
+    /// Whether this batch has no auxiliary dependency.
+    pub fn is_empty(&self) -> bool {
+        self.demands.is_empty()
+    }
+
+    /// Distinct slots this batch reads, in ascending order.
+    pub fn slots(&self) -> Vec<u32> {
+        let mut slots = self.demands.iter().map(|demand| demand.slot).collect::<Vec<_>>();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+}
+
+/// Provider used when a graph declares no auxiliary input.
+///
+/// It fails closed: any auxiliary demand reaching it is a real contract
+/// violation, never a silent zero raster.
+pub(crate) struct NoAuxiliaryProvider;
+
+impl EffectTemporalAuxiliaryProvider for NoAuxiliaryProvider {
+    fn source_identity(&self) -> EffectTemporalSourceIdentity {
+        EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([0; 32])
+    }
+
+    fn retained_coverage_bytes(&self) -> usize {
+        0
+    }
+
+    fn auxiliary_image(
+        &self,
+        _context_time: TimelineTime,
+        _slot: u32,
+    ) -> Option<(
+        EffectFrameExtent,
+        mondrian_core::ImageSampling,
+        crate::EffectValueFormat,
+    )> {
+        None
+    }
+
+    fn copy_auxiliary(
+        &mut self,
+        request: EffectTemporalAuxiliaryRequest,
+        _cancellation: &ExecutionCancellationToken,
+        _destination: &mut Vec<[f32; 4]>,
+    ) -> Result<(), EffectTemporalFrameProviderError> {
+        Err(EffectTemporalFrameProviderError::Unavailable {
+            reason: format!(
+                "no auxiliary provider was supplied for slot {} at {}",
+                request.slot,
+                request.context_time.numerator()
+            ),
+        })
+    }
+}
+
 /// One completed exact ROI execution.
 #[derive(Debug, Clone)]
 pub struct EffectTemporalExecutionOutput {
@@ -1049,6 +1505,72 @@ pub enum EffectTemporalExecutionError {
     /// A bound custom Float32 processor failed without publishing staged pixels.
     #[error(transparent)]
     CustomProcessor(#[from] crate::EffectExecutionError),
+    /// Mask Path Stroke layout preparation or application failed.
+    #[error(transparent)]
+    MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
+    /// Particle layout preparation or application failed.
+    #[error(transparent)]
+    ParticleSystem(#[from] crate::particle_system::ParticleError),
+    /// The point overlay did not fit the raster or its execution budget.
+    #[error(transparent)]
+    PointTrails(crate::point_trails::PointTrailsError),
+    /// A bounded motion resampling map could not be applied.
+    #[error(transparent)]
+    MotionWarp(crate::motion_warp::MotionWarpError),
+    /// A frozen named OCIO processor failed.
+    #[error(transparent)]
+    OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    /// Auto Correct admission or Float32 frame execution failed.
+    #[error(transparent)]
+    AutoCorrect(crate::AutoCorrectError),
+    /// Shadow/Highlight admission or Float32 frame execution failed.
+    #[error(transparent)]
+    ShadowHighlight(crate::ShadowHighlightError),
+    /// Paint Bucket admission or Float32 frame execution failed.
+    #[error(transparent)]
+    PaintBucket(crate::PaintBucketError),
+    /// Pixel Burst admission or Float32 frame execution failed.
+    #[error(transparent)]
+    PixelBurst(crate::PixelBurstError),
+    /// Sphere Grid admission or Float32 frame execution failed.
+    #[error(transparent)]
+    SphereGrid(crate::SphereGridError),
+    /// Plasma admission or Float32 frame execution failed.
+    #[error(transparent)]
+    Plasma(crate::PlasmaError),
+    /// ContourLights admission or Float32 frame execution failed.
+    #[error(transparent)]
+    ContourLights(crate::ContourLightsError),
+    /// Paint geometry or tiled coverage could not be materialized.
+    #[error("temporal Paint raster failed: {0:?}")]
+    Paint(#[from] crate::paint::PaintRasterError),
+    /// Liquify geometry or tiled coverage could not be materialized.
+    #[error("temporal Liquify raster failed: {0:?}")]
+    Liquify(#[from] crate::liquify::LiquifyError),
+    #[error(transparent)]
+    DeadPixelFixer(#[from] crate::dead_pixel_fixer::DeadPixelFixerError),
+    /// Video Collage needs the complete source grid and one address per cell.
+    #[error(transparent)]
+    VideoCollage(#[from] crate::VideoCollageError),
+    /// Invalid water projection, source geometry or accumulation workspace.
+    #[error(transparent)]
+    Caustics(#[from] crate::CausticsError),
+    /// Invalid card grid, projection or index workspace.
+    #[error(transparent)]
+    CardField(#[from] crate::CardFieldError),
+    #[error(transparent)]
+    Shatter(#[from] crate::ShatterError),
+    /// Invalid film sources or replay workspace.
+    #[error(transparent)]
+    Foam(#[from] crate::FoamError),
+    /// A time-selected result is absent or on a different grid.
+    #[error(transparent)]
+    TimeDisplacement(#[from] crate::time_displacement::DisplacementError),
+    /// Fog depth or color layer is invalid.
+    #[error(transparent)]
+    WaveWorld(#[from] crate::wave_world::WaveWorldError),
+    #[error(transparent)]
+    Fog3D(#[from] crate::fog3d::Fog3DError),
     /// One definition stage does not admit CPU Float32.
     #[error("effect stage {stage_index} does not admit CPU Float32 temporal execution")]
     ExecutionModeNotAdmitted {
@@ -1131,6 +1653,14 @@ pub enum EffectTemporalExecutionError {
     /// A concrete source or nested Sequence Adapter failed.
     #[error(transparent)]
     Provider(#[from] EffectTemporalFrameProviderError),
+    /// A required auxiliary raster was not supplied for this execution.
+    #[error("effect temporal execution requires auxiliary slot {slot} at {time:?}")]
+    AuxiliaryFrameMissing {
+        /// Exact author time of the missing value.
+        time: TimelineTime,
+        /// Graph-declared external slot.
+        slot: u32,
+    },
     /// Execution was canceled at a cooperative checkpoint.
     #[error("effect temporal execution was canceled")]
     Canceled,
@@ -1195,6 +1725,8 @@ pub enum EffectTemporalExecutionError {
         actual_bytes: usize,
     },
 }
+
+crate::adjustment::impl_render_op_error!(EffectTemporalExecutionError);
 
 impl From<crate::EffectProcessorTransientMemoryRefusal> for EffectTemporalExecutionError {
     fn from(refusal: crate::EffectProcessorTransientMemoryRefusal) -> Self {
@@ -1294,6 +1826,29 @@ impl PreparedEffectInput {
         )
     }
 
+    /// Bind host-owned values on the same entering graph at every sampled time,
+    /// before the producer selects the input image domain.
+    pub fn prepare_frame_program_with_binding(
+        &self,
+        request: &EffectTemporalExecutionRequest,
+        mut sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
+        mut bind: impl FnMut(
+            TimelineTime,
+            Arc<CompiledEffectGraph>,
+        ) -> Result<Arc<CompiledEffectGraph>, String>,
+    ) -> Result<PreparedEffectTemporalProgram, EffectTemporalExecutionError> {
+        prepare_exact_frame_program_with_evaluator(
+            request,
+            |time| {
+                bind(
+                    time,
+                    self.evaluate(time).map_err(|error| error.to_string())?,
+                )
+            },
+            &mut sample_frame_seed,
+        )
+    }
+
     /// Prepare the exact entering value using the existing bounded executor.
     /// Ordinary as well as temporal upstream programs are valid here. This
     /// capability selects the original program's upstream value; it does not
@@ -1349,16 +1904,10 @@ fn prepare_temporal_program_inner(
     if request.cancellation.is_canceled() {
         return Err(EffectTemporalExecutionError::Canceled);
     }
-    admit_temporal_scalar(&compiled)?;
+    let (earliest, latest) = admit_temporal_scalar(&compiled, request.output_time)?;
     if compiled.domain_plan().requires_conversion() || !compiled.domain_plan().blockers.is_empty() {
         return Err(EffectTemporalExecutionError::ColorDomainUnsupported);
     }
-    let window = crate::execution_planning::plan_temporal_window(
-        request.output_time,
-        compiled.execution_envelope().aggregate().temporal_input,
-    )?;
-    ensure_bounded_temporal_window(window)?;
-    let (earliest, latest) = finite_temporal_bounds(window)?;
     let program = prepare_temporal_value_program(
         Arc::clone(&compiled),
         request.output_time,
@@ -1372,14 +1921,54 @@ fn prepare_temporal_program_inner(
             });
         }
     }
-    for context in program.contexts() {
-        let window = crate::execution_planning::plan_temporal_window(
-            context.time,
-            context.graph.execution_envelope().aggregate().temporal_input,
-        )?;
-        ensure_bounded_temporal_window(window)?;
+    let auxiliary_demands = collect_auxiliary_demands(&program, request.generation)?;
+    Ok(PreparedEffectTemporalProgram {
+        graph: compiled,
+        program: Arc::new(program),
+        auxiliary_demands,
+    })
+}
+
+/// Freeze every auxiliary raster this program reads, addressed by the exact
+/// evaluation context that reads it.
+///
+/// The slot's declared format comes from the compiled node, so a context that
+/// reuses a slot number still carries its own author-time identity.
+fn collect_auxiliary_demands(
+    program: &PreparedTemporalValueProgram,
+    generation: u64,
+) -> Result<EffectTemporalAuxiliaryDemandBatch, EffectTemporalExecutionError> {
+    let mut demands = Vec::new();
+    for address in program.ordered_values() {
+        let TemporalValueAddress::Auxiliary { context, slot } = *address else {
+            continue;
+        };
+        let context_ref = program.context(context)?;
+        let format = context_ref
+            .graph
+            .graph()
+            .nodes
+            .iter()
+            .find_map(|node| match node.kind {
+                EffectGraphNodeKind::ExternalInput { slot: declared, format, .. }
+                    if declared == slot =>
+                {
+                    Some(format)
+                }
+                _ => None,
+            })
+            .ok_or(EffectTemporalExecutionError::UnsupportedGraphNode {
+                node_id: EffectGraphNodeId(0),
+                kind: "external_input",
+            })?;
+        demands.push(EffectTemporalAuxiliaryDemand {
+            context_time: context_ref.time,
+            frame_seed: context_ref.frame_seed,
+            slot,
+            format,
+        });
     }
-    Ok(PreparedEffectTemporalProgram { graph: compiled, program: Arc::new(program) })
+    Ok(EffectTemporalAuxiliaryDemandBatch { generation, demands: demands.into() })
 }
 
 fn bind_temporal_image_domain(
@@ -1396,15 +1985,13 @@ fn bind_temporal_image_domain(
         request.frame_extent,
         request.output_roi,
     )?;
-    ensure_bounded_temporal_window(demand.temporal_window())?;
-    let (earliest, latest) = finite_temporal_bounds(demand.temporal_window())?;
+    let (earliest, latest) = primary_sample_bounds(compiled, request.output_time)?;
     for context in program.contexts() {
         let sampled = context.graph.plan_execution_demand(
             context.time,
             request.frame_extent,
             request.output_roi,
         )?;
-        ensure_bounded_temporal_window(sampled.temporal_window())?;
         if !roi_contains(demand.input_roi().region(), sampled.input_roi().region()) {
             return Err(EffectTemporalExecutionError::SampledSpatialDemandEscaped {
                 time: context.time,
@@ -1455,6 +2042,7 @@ fn bind_temporal_image_domain(
         request: request.clone(),
         program: Arc::clone(program),
         demands,
+        auxiliary_demands: frozen.auxiliary_demands.clone(),
     })
 }
 
@@ -1470,9 +2058,19 @@ fn ensure_temporal_program(
     }
 }
 
-fn finite_temporal_bounds(
-    window: crate::EffectTemporalWindow,
+/// Bound the primary provider at each exact context time. The aggregate
+/// contract can include an unbounded host search for an external plate.
+/// Such a plate enters the frozen program as one separately validated slot.
+fn primary_sample_bounds(
+    graph: &CompiledEffectGraph,
+    time: TimelineTime,
 ) -> Result<(TimelineTime, TimelineTime), EffectTemporalExecutionError> {
+    let extent = graph.primary_temporal_input_extent().map_err(|_| {
+        EffectTemporalExecutionError::InvalidTemporalOperation {
+            reason: "primary temporal extent overflowed",
+        }
+    })?;
+    let window = crate::execution_planning::plan_temporal_window(time, extent)?;
     match (window.earliest(), window.latest()) {
         (EffectTemporalBoundary::Finite(earliest), EffectTemporalBoundary::Finite(latest)) => {
             Ok((earliest, latest))
@@ -1488,8 +2086,9 @@ struct PreparedScalarTemporalRequest {
     cache_identity: Option<[u8; 32]>,
     retained_coverage_bytes: usize,
     mask_rasters: HashMap<usize, Arc<PreparedMaskRasterSet>>,
+    /// Exact authored byte size of every auxiliary slot this execution reads.
+    auxiliary_bytes: HashMap<TemporalValueAddress, usize>,
 }
-
 impl PreparedScalarTemporalRequest {
     fn prepare_mask_rasters(
         mut self,
@@ -1575,16 +2174,59 @@ impl EffectExecutionSession {
         &mut self,
         program: &PreparedEffectProgram,
         request: &EffectTemporalExecutionRequest,
-        mut sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
+        sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
     ) -> Result<PreparedEffectTemporalProgram, EffectTemporalExecutionError> {
-        self.bind_generation(request.generation());
-        let prepared = prepare_exact_frame_program_with_evaluator(
+        self.prepare_temporal_frame_program_with_binding(
+            program,
             request,
-            |time| program.evaluate_with_session(time, self).map_err(|error| error.to_string()),
-            &mut sample_frame_seed,
+            sample_frame_seed,
+            |_, graph| Ok(graph),
+        )
+    }
+
+    /// Bind host-owned values on the root and at each requested exact author
+    /// time, before any sampling edges from that graph are expanded.
+    pub fn prepare_temporal_frame_program_with_binding(
+        &mut self,
+        program: &PreparedEffectProgram,
+        request: &EffectTemporalExecutionRequest,
+        sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
+        bind_graph: impl FnMut(
+            TimelineTime,
+            Arc<CompiledEffectGraph>,
+        ) -> Result<Arc<CompiledEffectGraph>, String>,
+    ) -> Result<PreparedEffectTemporalProgram, EffectTemporalExecutionError> {
+        let prepared = self.prepare_source_frame_program_with_binding(
+            program,
+            request,
+            sample_frame_seed,
+            bind_graph,
         )?;
         ensure_temporal_program(&prepared.program)?;
         Ok(prepared)
+    }
+
+    /// Freeze one source picture graph, including any time edges, before pixel-domain admission.
+    pub fn prepare_source_frame_program_with_binding(
+        &mut self,
+        program: &PreparedEffectProgram,
+        request: &EffectTemporalExecutionRequest,
+        mut sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
+        mut bind_graph: impl FnMut(
+            TimelineTime,
+            Arc<CompiledEffectGraph>,
+        ) -> Result<Arc<CompiledEffectGraph>, String>,
+    ) -> Result<PreparedEffectTemporalProgram, EffectTemporalExecutionError> {
+        self.bind_generation(request.generation());
+        prepare_exact_frame_program_with_evaluator(
+            request,
+            |time| {
+                let graph =
+                    program.evaluate_with_session(time, self).map_err(|error| error.to_string())?;
+                bind_graph(time, graph)
+            },
+            &mut sample_frame_seed,
+        )
     }
 
     /// Prepare one exact finite temporal execution while retaining every
@@ -1658,14 +2300,35 @@ impl EffectExecutionSession {
         provider: &mut dyn EffectTemporalFrameProvider,
         control: &mut crate::EffectProcessorControl<'_>,
     ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
+        self.execute_prepared_temporal_f32_with_auxiliary(
+            execution,
+            provider,
+            &mut NoAuxiliaryProvider,
+            control,
+        )
+    }
+
+    /// Execute the prepared temporal program with explicit auxiliary rasters.
+    ///
+    /// Auxiliary rasters are addressed by evaluation context, so two Echo taps
+    /// that reuse one compiled slot number each read their own author time.
+    pub fn execute_prepared_temporal_f32_with_auxiliary(
+        &mut self,
+        execution: &PreparedEffectTemporalExecution,
+        provider: &mut dyn EffectTemporalFrameProvider,
+        auxiliary: &mut dyn EffectTemporalAuxiliaryProvider,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
         let request = scoped_input_request(&execution.request, control);
         processor_input_checkpoint(&request, control)?;
         let compiled = execution.graph.as_ref();
+        let mut sources = ScalarSources::Borrowed(provider);
         let prepared = prepare_temporal_scalar_request(
             compiled,
             &request,
             Arc::clone(&execution.program),
-            provider,
+            sources.provider(),
+            auxiliary,
             true,
         )?;
         self.bind_generation(request.generation);
@@ -1685,7 +2348,8 @@ impl EffectExecutionSession {
             control,
             compiled,
             &request,
-            ScalarSources::Borrowed(provider),
+            sources,
+            auxiliary,
             prepared,
         )?;
         processor_input_checkpoint(&request, control)?;
@@ -1747,11 +2411,13 @@ impl EffectExecutionSession {
         let budget = self.max_working_bytes();
         let execution =
             prepare_temporal_execution_inner(Arc::new(compiled.clone()), request, None)?;
+        let mut auxiliaries = NoAuxiliaryProvider;
         let prepared = prepare_temporal_scalar_request(
             compiled,
             request,
             Arc::clone(&execution.program),
             provider,
+            &auxiliaries,
             true,
         )?;
         self.bind_generation(request.generation);
@@ -1780,6 +2446,7 @@ impl EffectExecutionSession {
             &mut control,
             request,
             ScalarSources::Borrowed(provider),
+            &mut auxiliaries,
             prepared,
             available,
         )?;
@@ -1887,7 +2554,23 @@ impl ScalarSources<'_> {
 
 pub(crate) fn execute_prepared_input_on_bank(
     execution: &PreparedEffectTemporalExecution,
-    mut sources: ScalarSources<'_>,
+    sources: ScalarSources<'_>,
+    scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
+    control: &mut crate::EffectProcessorControl<'_>,
+) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
+    execute_prepared_input_on_bank_with_auxiliary(
+        execution,
+        sources,
+        &mut NoAuxiliaryProvider,
+        scope,
+        control,
+    )
+}
+
+pub(crate) fn execute_prepared_input_on_bank_with_auxiliary<'source, 'aux>(
+    execution: &PreparedEffectTemporalExecution,
+    mut sources: ScalarSources<'source>,
+    auxiliary: &'aux mut dyn EffectTemporalAuxiliaryProvider,
     scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
@@ -1899,12 +2582,15 @@ pub(crate) fn execute_prepared_input_on_bank(
         &request,
         Arc::clone(&execution.program),
         sources.provider(),
+        auxiliary,
         false,
     )?;
     if let Some(output) = empty_temporal_output(&request, &prepared)? {
         return Ok(output);
     }
-    execute_prepared_scalar_on_bank(scope, control, compiled, &request, sources, prepared)
+    execute_prepared_scalar_on_bank(
+        scope, control, compiled, &request, sources, auxiliary, prepared,
+    )
 }
 
 fn prepare_temporal_scalar_request(
@@ -1912,12 +2598,13 @@ fn prepare_temporal_scalar_request(
     request: &EffectTemporalExecutionRequest,
     temporal_program: Arc<PreparedTemporalValueProgram>,
     provider: &dyn EffectTemporalFrameProvider,
+    auxiliary: &dyn EffectTemporalAuxiliaryProvider,
     require_cache_identity: bool,
 ) -> Result<PreparedScalarTemporalRequest, EffectTemporalExecutionError> {
     if request.cancellation.is_canceled() {
         return Err(EffectTemporalExecutionError::Canceled);
     }
-    admit_temporal_scalar(compiled)?;
+    admit_temporal_scalar(compiled, request.output_time)?;
     if compiled.domain_plan().requires_conversion() || !compiled.domain_plan().blockers.is_empty() {
         return Err(EffectTemporalExecutionError::ColorDomainUnsupported);
     }
@@ -1944,8 +2631,33 @@ fn prepare_temporal_scalar_request(
         request.frame_extent,
         request.output_roi,
     )?;
-    ensure_bounded_temporal_window(demand.temporal_window())?;
-    let retained_coverage_bytes = provider.retained_coverage_bytes();
+    let retained_coverage_bytes = provider
+        .retained_coverage_bytes()
+        .checked_add(auxiliary.retained_coverage_bytes())
+        .ok_or(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+            required_bytes: usize::MAX,
+            budget_bytes: usize::MAX,
+        })?;
+    // Each auxiliary slot is charged at its authored size, and every distinct
+    // (context, slot) value that stays resident is charged again by the
+    // schedule, so simultaneously live historical rasters are counted.
+    let mut auxiliary_bytes = HashMap::new();
+    for &address in temporal_program.ordered_values() {
+        let TemporalValueAddress::Auxiliary { context, slot } = address else {
+            continue;
+        };
+        let time = temporal_program.context(context)?.time;
+        let (authored, _, _) = auxiliary
+            .auxiliary_image(time, slot)
+            .ok_or(EffectTemporalExecutionError::AuxiliaryFrameMissing { time, slot })?;
+        let bytes = checked_pixel_count(authored)
+            .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()))
+            .ok_or(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: usize::MAX,
+            })?;
+        auxiliary_bytes.insert(address, bytes);
+    }
     let cache_identity = if require_cache_identity {
         Some(temporal_cache_identity(
             compiled,
@@ -1953,6 +2665,7 @@ fn prepare_temporal_scalar_request(
             demand.input_roi(),
             provider.source_identity()?,
             temporal_program.fingerprint(),
+            (!auxiliary_bytes.is_empty()).then(|| auxiliary.source_identity()),
         ))
     } else {
         None
@@ -1963,6 +2676,7 @@ fn prepare_temporal_scalar_request(
         cache_identity,
         retained_coverage_bytes,
         mask_rasters: HashMap::new(),
+        auxiliary_bytes,
     })
 }
 
@@ -1990,12 +2704,13 @@ fn empty_temporal_output(
     Ok(None)
 }
 
-fn execute_prepared_scalar_on_bank(
+fn execute_prepared_scalar_on_bank<'source, 'aux>(
     scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
     control: &mut crate::EffectProcessorControl<'_>,
     compiled: &CompiledEffectGraph,
     request: &EffectTemporalExecutionRequest,
-    mut sources: ScalarSources<'_>,
+    mut sources: ScalarSources<'source>,
+    auxiliary: &'aux mut dyn EffectTemporalAuxiliaryProvider,
     prepared: PreparedScalarTemporalRequest,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
     let budget = scope.working_bytes;
@@ -2013,6 +2728,7 @@ fn execute_prepared_scalar_on_bank(
         &prepared.temporal_program,
         &prepared.demand,
         &prepared.mask_rasters,
+        &prepared.auxiliary_bytes,
         control.processor_parallelism(),
     )?;
     let retained_execution_bytes = prepared.retained_execution_bytes()?;
@@ -2028,6 +2744,7 @@ fn execute_prepared_scalar_on_bank(
             control,
             request,
             sources,
+            auxiliary,
             prepared,
             budget - retained_execution_bytes,
         )?;
@@ -2036,22 +2753,43 @@ fn execute_prepared_scalar_on_bank(
         return Ok(output);
     }
 
+    // Splitting only reduces work when it can shrink the source ROI. A
+    // full-frame contract keeps every input and all kernel scratch live
+    // for every tile. Retaining a separate assembly raster can only raise
+    // that peak. Report the direct requirement, including provider coverage.
+    // Use the contract, not the current input ROI: a pixel-local request
+    // may also cover the whole frame before a split.
+    if compiled
+        .execution_envelope()
+        .aggregate()
+        .roi_propagation
+        .covers(crate::EffectRoiPropagation::FullFrame)
+    {
+        processor_input_checkpoint(request, control)?;
+        return Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+            required_bytes: direct_required,
+            budget_bytes: budget,
+        });
+    }
+
     execute_tiled_temporal_f32(
         scope,
         control,
         compiled,
         request,
         sources.provider(),
+        auxiliary,
         prepared,
         budget,
     )
 }
 
-fn execute_prepared_temporal_tile_f32(
+fn execute_prepared_temporal_tile_f32<'source, 'aux>(
     scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
     control: &mut crate::EffectProcessorControl<'_>,
     request: &EffectTemporalExecutionRequest,
-    sources: ScalarSources<'_>,
+    sources: ScalarSources<'source>,
+    auxiliary: &'aux mut dyn EffectTemporalAuxiliaryProvider,
     prepared: PreparedScalarTemporalRequest,
     working_budget: usize,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
@@ -2059,6 +2797,7 @@ fn execute_prepared_temporal_tile_f32(
         &prepared.temporal_program,
         &prepared.demand,
         &prepared.mask_rasters,
+        &prepared.auxiliary_bytes,
         control.processor_parallelism(),
     )?;
     if footprint.required_bytes > working_budget {
@@ -2075,6 +2814,8 @@ fn execute_prepared_temporal_tile_f32(
         Arc::clone(&prepared.temporal_program),
         mask_rasters,
         sources,
+        auxiliary,
+        &prepared.auxiliary_bytes,
         working_budget,
     )?;
     let output = evaluator.execute(scope, control, &footprint.pixel_reservations)?;
@@ -2142,6 +2883,7 @@ fn execute_tiled_temporal_f32(
     compiled: &CompiledEffectGraph,
     request: &EffectTemporalExecutionRequest,
     provider: &mut dyn EffectTemporalFrameProvider,
+    auxiliary: &mut dyn EffectTemporalAuxiliaryProvider,
     prepared: PreparedScalarTemporalRequest,
     budget: usize,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
@@ -2188,6 +2930,7 @@ fn execute_tiled_temporal_f32(
         tile_budget,
         budget,
         &mask_rasters,
+        &prepared.auxiliary_bytes,
         control.processor_parallelism(),
     )?;
     scope.bank.admit_working(tile_budget, 0)?;
@@ -2213,6 +2956,7 @@ fn execute_tiled_temporal_f32(
             &tile_request,
             Arc::clone(&prepared.temporal_program),
             provider,
+            auxiliary,
             prepared.cache_identity.is_some(),
         )?;
         if tile_prepared.retained_coverage_bytes != prepared.retained_coverage_bytes {
@@ -2230,6 +2974,7 @@ fn execute_tiled_temporal_f32(
             control,
             &tile_request,
             ScalarSources::Borrowed(provider),
+            auxiliary,
             tile_prepared,
             tile_budget,
         )?;
@@ -2276,7 +3021,8 @@ fn execute_tiled_temporal_f32(
 
 fn admit_temporal_scalar(
     compiled: &CompiledEffectGraph,
-) -> Result<(), EffectTemporalExecutionError> {
+    time: TimelineTime,
+) -> Result<(TimelineTime, TimelineTime), EffectTemporalExecutionError> {
     for (stage_index, contract) in compiled.execution_envelope().stages().iter().enumerate() {
         if !contract.execution_modes.contains(
             EffectProcessingBackend::Cpu,
@@ -2292,15 +3038,7 @@ fn admit_temporal_scalar(
     if aggregate.resource_lifetime == EffectResourceLifetime::ContinuitySession {
         return Err(EffectTemporalExecutionError::ContinuityResourceUnsupported);
     }
-    if matches!(aggregate.temporal_input.past, EffectTemporalSpan::Unbounded)
-        || matches!(
-            aggregate.temporal_input.future,
-            EffectTemporalSpan::Unbounded
-        )
-    {
-        return Err(EffectTemporalExecutionError::UnboundedTemporalInput);
-    }
-    Ok(())
+    primary_sample_bounds(compiled, time)
 }
 
 fn validate_temporal_blend(
@@ -2324,17 +3062,6 @@ fn temporal_sample_time(
             reason: "temporal sample arithmetic overflowed",
         }
     })
-}
-
-fn ensure_bounded_temporal_window(
-    window: crate::EffectTemporalWindow,
-) -> Result<(), EffectTemporalExecutionError> {
-    if matches!(window.earliest(), EffectTemporalBoundary::Unbounded)
-        || matches!(window.latest(), EffectTemporalBoundary::Unbounded)
-    {
-        return Err(EffectTemporalExecutionError::UnboundedTemporalInput);
-    }
-    Ok(())
 }
 
 fn stitch_temporal_output_tile(
@@ -2366,7 +3093,77 @@ fn stitch_temporal_output_tile(
     Ok(())
 }
 
-struct ScalarTemporalEvaluator<'a, 'source> {
+/// Validate the executor's projected `TemporalReads::Window` against its plan.
+///
+/// Returns the current-frame slot index. A length mismatch, invalid plan,
+/// missing/extra neighbour or a current slot that is not `None` is a typed
+/// graph-liveness failure; the kernel is never allowed to fall back to a
+/// current-only correction.
+fn validate_auto_correct_temporal_window(
+    plan: &crate::AutoCorrectTemporalPlan,
+    samples: &[Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: u8,
+) -> Result<usize, EffectTemporalExecutionError> {
+    if len != plan.len() {
+        return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "auto correct temporal window length differs from its plan",
+        });
+    }
+    plan.validate()
+        .map_err(|_| EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "auto correct temporal plan is invalid",
+        })?;
+    let len = usize::from(len);
+    let current_index =
+        plan.current_index().ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "auto correct temporal plan has no current-frame shift",
+        })?;
+    for (index, slot) in samples.iter().enumerate() {
+        let expects_neighbour = index < len && index != current_index;
+        if slot.is_some() != expects_neighbour {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "auto correct temporal window slots do not match its plan",
+            });
+        }
+    }
+    Ok(current_index)
+}
+
+/// Validate the projected `TemporalReads::Window` against a Shadow/Highlight
+/// temporal plan. The Stage-B op reuses the COL-18 bounded window and plan;
+/// malformed lengths, plans or slot shapes fail as typed graph-liveness
+/// errors before any raster is taken or mutated.
+fn validate_shadow_highlight_temporal_window(
+    plan: &crate::AutoCorrectTemporalPlan,
+    samples: &[Option<TemporalValueAddress>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES],
+    len: u8,
+) -> Result<usize, EffectTemporalExecutionError> {
+    if len != plan.len() {
+        return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "shadow/highlight temporal window length differs from its plan",
+        });
+    }
+    plan.validate()
+        .map_err(|_| EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "shadow/highlight temporal plan is invalid",
+        })?;
+    let len = usize::from(len);
+    let current_index =
+        plan.current_index().ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+            reason: "shadow/highlight temporal plan has no current-frame shift",
+        })?;
+    for (index, slot) in samples.iter().enumerate() {
+        let expects_neighbour = index < len && index != current_index;
+        if slot.is_some() != expects_neighbour {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "shadow/highlight temporal window slots do not match its plan",
+            });
+        }
+    }
+    Ok(current_index)
+}
+
+struct ScalarTemporalEvaluator<'a, 'source, 'aux> {
     request: &'a EffectTemporalExecutionRequest,
     input_roi: EffectInputRoi,
     raster_region: EffectRasterRegion,
@@ -2374,13 +3171,15 @@ struct ScalarTemporalEvaluator<'a, 'source> {
     temporal_program: Arc<PreparedTemporalValueProgram>,
     mask_rasters: HashMap<usize, Arc<PreparedMaskRasterSet>>,
     sources: ScalarSources<'source>,
+    auxiliary_provider: &'aux mut dyn EffectTemporalAuxiliaryProvider,
     outputs: HashMap<TemporalValueAddress, Vec<[f32; 4]>>,
     remaining_uses: HashMap<TemporalValueAddress, usize>,
     provider_requests: usize,
+    auxiliary_bytes: &'a HashMap<TemporalValueAddress, usize>,
     working: ScalarWorkingSet,
 }
 
-impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
+impl<'a, 'source, 'aux> ScalarTemporalEvaluator<'a, 'source, 'aux> {
     fn new(
         request: &'a EffectTemporalExecutionRequest,
         input_roi: EffectInputRoi,
@@ -2388,6 +3187,8 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
         temporal_program: Arc<PreparedTemporalValueProgram>,
         mask_rasters: HashMap<usize, Arc<PreparedMaskRasterSet>>,
         sources: ScalarSources<'source>,
+        auxiliary_provider: &'aux mut dyn EffectTemporalAuxiliaryProvider,
+        auxiliary_bytes: &'a HashMap<TemporalValueAddress, usize>,
         working_budget: usize,
     ) -> Result<Self, EffectTemporalExecutionError> {
         let input_region = input_roi.region();
@@ -2420,9 +3221,11 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
             temporal_program,
             mask_rasters,
             sources,
+            auxiliary_provider,
             outputs: HashMap::with_capacity(output_capacity),
             remaining_uses,
             provider_requests: 0,
+            auxiliary_bytes,
             working: ScalarWorkingSet::new(working_budget, frame_bytes),
         })
     }
@@ -2448,6 +3251,9 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
             processor_input_checkpoint(self.request, control)?;
             let output = match address {
                 TemporalValueAddress::Source(time) => self.fetch_source(time, control)?,
+                TemporalValueAddress::Auxiliary { context, slot } => {
+                    self.fetch_auxiliary(context, slot, control)?
+                }
                 TemporalValueAddress::Graph { context, node_id } => {
                     let context_ref = self.temporal_program.context(context)?;
                     let frame_seed = context_ref.frame_seed;
@@ -2528,6 +3334,128 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
                                 )
                             })?
                         }
+                        EffectGraphNodeKind::ExternalInput { .. } => {
+                            unreachable!(
+                                "external input was normalized in the time-expanded schedule"
+                            )
+                        }
+                        EffectGraphNodeKind::AuxiliaryEffect {
+                            input: input_id,
+                            auxiliary: auxiliary_id,
+                            op,
+                            sampling,
+                            output_matte,
+                            ..
+                        } => {
+                            let input =
+                                self.temporal_program.address_for_input(context, input_id)?;
+                            let auxiliary =
+                                self.temporal_program.address_for_input(context, auxiliary_id)?;
+                            let mut output = self.take_value(input)?;
+                            let raster = self.take_value(auxiliary)?;
+                            let (extent, image_sampling, format) =
+                                self.auxiliary_image(auxiliary)?;
+                            let frame = crate::EffectFloatFrameView::new(
+                                extent,
+                                format,
+                                image_sampling,
+                                &raster,
+                            );
+                            let raster = crate::AuxiliaryFloatFrame::new(
+                                frame,
+                                crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                            );
+                            let mut checkpoint =
+                                || processor_input_checkpoint(self.request, control);
+                            let applied = if let crate::EffectRenderOp::VectorBlur { grade } = op {
+                                output = self.vector_blur(
+                                    output,
+                                    Some((raster, sampling)),
+                                    grade,
+                                    control,
+                                )?;
+                                true
+                            } else if let crate::EffectRenderOp::CameraLensBlur { grade }
+                            | crate::EffectRenderOp::DepthBlur {
+                                grade: crate::DepthBlurGrade { kernel: grade, .. },
+                            } = &op
+                            {
+                                output = self.camera_lens_blur(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
+                            } else if let crate::EffectRenderOp::EnvironmentMap { grade } = &op {
+                                output = self.environment_map(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
+                            } else if let crate::EffectRenderOp::SurfaceMap { grade } = &op {
+                                output = self.surface_map(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
+                            } else if let crate::EffectRenderOp::LightingEffects { grade } = &op {
+                                output = self.lighting_effects(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
+                            } else if output_matte
+                                && let crate::EffectRenderOp::SetMatte { grade } = op
+                            {
+                                crate::set_matte::apply_set_matte_auxiliary_region_controlled(
+                                    &mut output,
+                                    self.raster_region,
+                                    raster,
+                                    grade,
+                                    sampling,
+                                    true,
+                                    &mut checkpoint,
+                                )?
+                            } else {
+                                self.working.ensure_transient(
+                                    crate::adjustment::render_op_tile_scratch_bytes(
+                                        &op,
+                                        self.raster_region.width(),
+                                        self.raster_region.height(),
+                                    ),
+                                )?;
+                                crate::auxiliary::apply_auxiliary_effect_f32_region(
+                                    &mut output,
+                                    self.raster_region,
+                                    &op,
+                                    raster,
+                                    sampling,
+                                    &mut checkpoint,
+                                )?
+                            };
+                            if !applied {
+                                return Err(
+                                    EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                        op: render_op_name(&op),
+                                    },
+                                );
+                            }
+                            self.working.release_bytes(self.auxiliary_bytes[&auxiliary])?;
+                            output
+                        }
+                        kind if let Some(grade) = kind.motion_grade() => {
+                            self.temporal_motion(address, grade.filter(), control)?
+                        }
+                        EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+                            self.multi_source(context, input, &sources, &effect, control)?
+                        }
                         EffectGraphNodeKind::Source => {
                             return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
                                 reason:
@@ -2547,6 +3475,186 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
                                 )?;
                                 self.temporal_blend(input, sample, mix, control)?
                             }
+                            crate::EffectRenderOp::TemporalFrameResample { weight, .. } => {
+                                let Some(program::TemporalReads::Resample { first, following }) =
+                                    self.temporal_program.temporal_reads(address)
+                                else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "temporal resample has no planned sample edges",
+                                        },
+                                    );
+                                };
+                                if let Some(following) = following {
+                                    self.temporal_blend(first, following, weight, control)?
+                                } else {
+                                    self.take_value(first)?
+                                }
+                            }
+                            crate::EffectRenderOp::TemporalGrain { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let Some(program::TemporalReads::Neighbors(neighbors)) =
+                                    self.temporal_program.temporal_reads(address)
+                                else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "temporal grain value has no planned neighbors",
+                                        },
+                                    );
+                                };
+                                self.temporal_grain(input, neighbors, grade, control)?
+                            }
+                            crate::EffectRenderOp::Deflicker { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let Some(program::TemporalReads::Reference(reference)) =
+                                    self.temporal_program.temporal_reads(address)
+                                else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "deflicker value has no planned reference read",
+                                        },
+                                    );
+                                };
+                                self.temporal_deflicker(input, reference, grade, control)?
+                            }
+                            crate::EffectRenderOp::SimpleWireRemoval {
+                                grade,
+                                frame_shift: Some(shift),
+                            } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let Some(program::TemporalReads::FrameOffsetSample(sample)) =
+                                    self.temporal_program.temporal_reads(address)
+                                else {
+                                    return Err(
+                                        EffectTemporalExecutionError::InvalidGraphLiveness {
+                                            reason: "simple wire removal value has no planned frame offset read",
+                                        },
+                                    );
+                                };
+                                self.temporal_simple_wire_removal(
+                                    input, sample, grade, shift, control,
+                                )?
+                            }
+                            crate::EffectRenderOp::AutoCorrectTemporal { grade, plan } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                self.temporal_auto_correct(input, address, grade, plan, control)?
+                            }
+                            crate::EffectRenderOp::ShadowHighlightTemporal { grade, plan } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                self.temporal_shadow_highlight(
+                                    input, address, grade, plan, control,
+                                )?
+                            }
+                            crate::EffectRenderOp::VectorBlur { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.vector_blur(pixels, None, grade, control)?
+                            }
+                            crate::EffectRenderOp::CameraLensBlur { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.camera_lens_blur(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::EnvironmentMap { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.environment_map(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::SurfaceMap { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.surface_map(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::LightingEffects { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.lighting_effects(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::Paint { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                if !self.raster_region.is_full_frame() {
+                                    return Err(
+                                        EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                            op: "paint",
+                                        },
+                                    );
+                                }
+                                let extent = self.request.frame_extent;
+                                self.working.ensure_transient(
+                                    self.working.frame_bytes.saturating_mul(2).saturating_add(
+                                        grade.scratch_bytes(extent.width(), extent.height()),
+                                    ),
+                                )?;
+                                grade.render_cpu(
+                                    &pixels,
+                                    extent,
+                                    crate::EffectRasterBounds::from_extent(extent),
+                                    self.request.sampling,
+                                    &mut || processor_input_checkpoint(self.request, control),
+                                )?
+                            }
+                            crate::EffectRenderOp::Liquify { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                if !self.raster_region.is_full_frame() {
+                                    return Err(
+                                        EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                            op: "liquify",
+                                        },
+                                    );
+                                }
+                                let extent = self.request.frame_extent;
+                                self.working.ensure_transient(
+                                    self.working.frame_bytes.saturating_mul(2).saturating_add(
+                                        grade.scratch_bytes(extent.width(), extent.height()),
+                                    ),
+                                )?;
+                                grade.render_cpu(
+                                    &pixels,
+                                    extent,
+                                    crate::EffectRasterBounds::from_extent(extent),
+                                    self.request.sampling,
+                                    &mut || processor_input_checkpoint(self.request, control),
+                                )?
+                            }
+                            crate::EffectRenderOp::DeadPixelFixer { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                if !self.raster_region.is_full_frame() {
+                                    return Err(
+                                        EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                            op: "dead_pixel_fixer",
+                                        },
+                                    );
+                                }
+                                let extent = self.request.frame_extent;
+                                self.working.ensure_transient(
+                                    self.working.frame_bytes.saturating_mul(2).saturating_add(
+                                        grade.scratch_bytes(extent.width(), extent.height()),
+                                    ),
+                                )?;
+                                grade.render_cpu(
+                                    &pixels,
+                                    extent,
+                                    crate::EffectRasterBounds::from_extent(extent),
+                                    self.request.sampling,
+                                    &mut || processor_input_checkpoint(self.request, control),
+                                )?
+                            }
                             op => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -2560,7 +3668,15 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
                                         },
                                     )?;
                                 self.working.ensure_transient(
-                                    scratch_bytes.saturating_add(scope.feedback_bytes(control)),
+                                    scratch_bytes
+                                        .saturating_add(
+                                            crate::adjustment::render_op_tile_scratch_bytes(
+                                                &op,
+                                                self.raster_region.width(),
+                                                self.raster_region.height(),
+                                            ),
+                                        )
+                                        .saturating_add(scope.feedback_bytes(control)),
                                 )?;
                                 let execution =
                                     if matches!(op, crate::EffectRenderOp::Custom { .. }) {
@@ -2592,12 +3708,14 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
                                         apply_render_op_f32_region_controlled(
                                             &mut output,
                                             self.raster_region,
+                                            self.request.sampling,
                                             &op,
                                             frame_seed,
                                             &mut || {
                                                 processor_input_checkpoint(self.request, control)
                                             },
                                         )
+                                        .map_err(EffectTemporalExecutionError::from)
                                     };
                                 match execution {
                                     Ok(true) => {}
@@ -2705,7 +3823,7 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
                             self.working.release_frame()?;
                             output
                         }
-                        EffectGraphNodeKind::MatteMix { base, graded, matte } => {
+                        EffectGraphNodeKind::MatteMix { base, graded, matte, amount } => {
                             let base = self.temporal_program.address_for_input(context, base)?;
                             let graded =
                                 self.temporal_program.address_for_input(context, graded)?;
@@ -2718,11 +3836,67 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
                                     reason: "MatteMix values do not cover the same region",
                                 });
                             }
-                            matte_mix_f32_controlled(&mut output, &graded, &matte, &mut || {
+                            matte_mix_f32_controlled(
+                                &mut output,
+                                &graded,
+                                &matte,
+                                amount,
+                                &mut || processor_input_checkpoint(self.request, control),
+                            )?;
+                            self.working.release_frame()?;
+                            self.working.release_frame()?;
+                            output
+                        }
+                        EffectGraphNodeKind::PreviewWindow { original, processed, window } => {
+                            let original =
+                                self.temporal_program.address_for_input(context, original)?;
+                            let processed =
+                                self.temporal_program.address_for_input(context, processed)?;
+                            let mut output = self.take_value(original)?;
+                            let processed = self.take_value(processed)?;
+                            if output.len() != processed.len() {
+                                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                                    reason: "Preview window values do not cover the same region",
+                                });
+                            }
+                            let roi = self.input_roi.region();
+                            window.apply(
+                                &mut output,
+                                &processed,
+                                roi,
+                                self.request.sampling(),
+                                &mut || processor_input_checkpoint(self.request, control),
+                            )?;
+                            self.working.release_frame()?;
+                            output
+                        }
+                        EffectGraphNodeKind::GrainSampleBoxes { input, placement } => {
+                            let boxes = placement.boxes().ok_or(
+                                EffectTemporalExecutionError::InvalidRoiProjection {
+                                    reason: "grain sample display was not bound",
+                                },
+                            )?;
+                            if boxes.extent() != self.request.frame_extent() {
+                                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                                    reason:
+                                        "grain sample boxes require their original decoded grid",
+                                });
+                            }
+                            let input = self.temporal_program.address_for_input(context, input)?;
+                            if let TemporalValueAddress::Auxiliary { .. } = input {
+                                let (extent, sampling, _) = self.auxiliary_image(input)?;
+                                if extent != boxes.extent()
+                                    || sampling != self.request.sampling()
+                                    || !self.raster_region.is_full_frame()
+                                {
+                                    return Err(EffectTemporalExecutionError::InvalidRoiProjection { reason: "sample picture does not match the frozen calibration grid" });
+                                }
+                            }
+                            let mut output = self.take_value(input)?;
+                            let roi = self.input_roi.region();
+                            boxes.apply(&mut output, roi, &mut || {
                                 processor_input_checkpoint(self.request, control)
                             })?;
-                            self.working.release_frame()?;
-                            self.working.release_frame()?;
                             output
                         }
                         EffectGraphNodeKind::MultiInput { inputs, blend_mode, opacity } => {
@@ -2903,6 +4077,277 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
         Ok(pixels)
     }
 
+    fn fetch_auxiliary(
+        &mut self,
+        context: usize,
+        slot: u32,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        processor_input_checkpoint(self.request, control)?;
+        let context_ref = self.temporal_program.context(context)?;
+        let declared_format = context_ref
+            .graph
+            .graph()
+            .nodes
+            .iter()
+            .find_map(|node| match node.kind {
+                EffectGraphNodeKind::ExternalInput { slot: declared, format, .. }
+                    if declared == slot =>
+                {
+                    Some(format)
+                }
+                _ => None,
+            })
+            .ok_or(EffectTemporalExecutionError::UnsupportedGraphNode {
+                node_id: EffectGraphNodeId(0),
+                kind: "external_input",
+            })?;
+        let address = TemporalValueAddress::Auxiliary { context, slot };
+        let (authored, sampling, format) = self.auxiliary_image(address)?;
+        if format != declared_format {
+            return Err(EffectTemporalFrameProviderError::InvalidTile {
+                reason: format!(
+                    "temporal auxiliary slot {slot} does not match its declared format"
+                ),
+            }
+            .into());
+        }
+        let pixel_count = checked_pixel_count(authored).ok_or(
+            EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: self.working.budget,
+            },
+        )?;
+        let bytes = pixel_count.checked_mul(std::mem::size_of::<[f32; 4]>()).ok_or(
+            EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: self.working.budget,
+            },
+        )?;
+        self.working.reserve_bytes(bytes)?;
+        let request = EffectTemporalAuxiliaryRequest {
+            generation: self.request.generation,
+            context_time: context_ref.time,
+            frame_seed: context_ref.frame_seed,
+            slot,
+            extent: authored,
+            format,
+            sampling,
+        };
+        let mut pixels = Vec::with_capacity(pixel_count);
+        self.auxiliary_provider
+            .copy_auxiliary(request, &self.request.cancellation, &mut pixels)?;
+        processor_input_checkpoint(self.request, control)?;
+        if pixels.len() != pixel_count {
+            return Err(EffectTemporalFrameProviderError::InvalidTile {
+                reason: format!(
+                    "auxiliary provider copied {} pixels but the raster requires {pixel_count}",
+                    pixels.len()
+                ),
+            }
+            .into());
+        }
+        Ok(pixels)
+    }
+
+    fn auxiliary_image(
+        &self,
+        address: TemporalValueAddress,
+    ) -> Result<
+        (
+            EffectFrameExtent,
+            mondrian_core::ImageSampling,
+            crate::EffectValueFormat,
+        ),
+        EffectTemporalExecutionError,
+    > {
+        let TemporalValueAddress::Auxiliary { context, slot } = address else {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "temporal auxiliary raster must be a host input",
+            });
+        };
+        let time = self.temporal_program.context(context)?.time;
+        self.auxiliary_provider
+            .auxiliary_image(time, slot)
+            .ok_or(EffectTemporalExecutionError::AuxiliaryFrameMissing { time, slot })
+    }
+
+    fn vector_blur(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        auxiliary: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::VectorBlurGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "vector_blur",
+            });
+        }
+        if grade.is_identity() {
+            return Ok(pixels);
+        }
+        let extent = self.request.frame_extent;
+        self.working.ensure_transient(
+            self.working.frame_bytes.saturating_add(grade.scratch_bytes(extent)),
+        )?;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::vector_blur::blur_pixels(view, extent.into(), auxiliary, grade, &mut || {
+            processor_input_checkpoint(self.request, control)
+        })
+    }
+
+    fn camera_lens_blur(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        auxiliary: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::CameraLensBlurGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "camera_lens_blur",
+            });
+        }
+        if grade.is_identity() {
+            return Ok(pixels);
+        }
+        let extent = self.request.frame_extent;
+        self.working.ensure_transient(
+            self.working.frame_bytes.saturating_add(grade.scratch_bytes(extent)),
+        )?;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::camera_lens_blur::lens_blur_pixels(
+            view,
+            extent,
+            crate::EffectRasterBounds::from_extent(extent),
+            auxiliary,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
+
+    fn environment_map(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        environment: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::environment_map::EnvironmentMapGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "environment_map",
+            });
+        }
+
+        self.working.ensure_transient(self.working.frame_bytes)?;
+        let extent = self.request.frame_extent;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::environment_map::render_environment(
+            view,
+            crate::EffectRasterBounds::from_extent(extent),
+            environment,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
+    fn surface_map(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        environment: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::surface_map::SurfaceMapGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "surface_map",
+            });
+        }
+
+        self.working.ensure_transient(self.working.frame_bytes)?;
+        let extent = self.request.frame_extent;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::surface_map::render_surface(
+            view,
+            crate::EffectRasterBounds::from_extent(extent),
+            environment,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
+    fn lighting_effects(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        bump: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::lighting_effects::LightingGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "lighting_effects",
+            });
+        }
+        if grade.is_identity() {
+            return Ok(pixels);
+        }
+        self.working.ensure_transient(self.working.frame_bytes)?;
+        let extent = self.request.frame_extent;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::lighting_effects::render_lighting(
+            view,
+            extent,
+            crate::EffectRasterBounds::from_extent(extent),
+            bump,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
+
     fn temporal_blend(
         &mut self,
         input: TemporalValueAddress,
@@ -2921,6 +4366,482 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
             processor_input_checkpoint(self.request, control)
         })?;
         self.working.release_frame()?;
+        Ok(current)
+    }
+
+    fn multi_source(
+        &mut self,
+        context: usize,
+        input: EffectGraphNodeId,
+        sources: &[Option<EffectGraphNodeId>],
+        effect: &crate::MultiSourceEffect,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: effect.full_grid_requirement(),
+            });
+        }
+        let primary = self.take_value(self.temporal_program.address_for_input(context, input)?)?;
+        let mut images = HashMap::new();
+        // Temporal scheduling holds one lease per external address. Ports
+        // retain their authored order and can share a lease.
+        let ports = crate::multi_source::resolve_sources(sources, |id| {
+            let address = self.temporal_program.address_for_input(context, id)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = images.entry(address) {
+                let (extent, sampling, format) = self.auxiliary_image(address)?;
+                entry.insert((extent, sampling, format, self.take_value(address)?));
+            }
+            Ok::<_, EffectTemporalExecutionError>(address)
+        })?;
+        let rasters = ports
+            .iter()
+            .map(|address| {
+                address.map(|address| {
+                    let (extent, sampling, format, pixels) = &images[&address];
+                    crate::AuxiliaryFloatFrame::new(
+                        crate::EffectFloatFrameView::new(*extent, *format, *sampling, pixels),
+                        crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let frame = crate::EffectFloatFrameView::new(
+            self.request.frame_extent(),
+            crate::EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling(),
+            &primary,
+        );
+        self.working.reserve_multi_source(effect, frame.extent(), sources)?;
+        let output = effect.apply_controlled(
+            frame,
+            crate::EffectRasterBounds::from_extent(frame.extent()),
+            &rasters,
+            &mut || processor_input_checkpoint(self.request, control),
+        )?;
+        drop(rasters);
+        for (address, image) in images {
+            drop(image);
+            self.working.release_bytes(self.auxiliary_bytes[&address])?;
+        }
+        drop(primary);
+        self.working.release_frame()?;
+        Ok(output)
+    }
+
+    fn temporal_grain(
+        &mut self,
+        input: TemporalValueAddress,
+        neighbors: [Option<TemporalValueAddress>; 2],
+        grade: crate::grain_temporal::GrainTemporalGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let mut current = self.take_value(input)?;
+        let mut frames = [None, None];
+        for (slot, address) in frames.iter_mut().zip(neighbors) {
+            if let Some(address) = address {
+                let sample = self.take_value(address)?;
+                if sample.len() != current.len() {
+                    return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                        reason: "temporal grain input frames do not have equal pixel counts",
+                    });
+                }
+                *slot = Some(sample);
+            }
+        }
+        grade.apply_controlled(
+            &mut current,
+            frames.each_ref().map(|frame| frame.as_deref()),
+            &mut || processor_input_checkpoint(self.request, control),
+        )?;
+        for frame in frames.into_iter().flatten() {
+            drop(frame);
+            self.working.release_frame()?;
+        }
+        Ok(current)
+    }
+
+    fn temporal_motion(
+        &mut self,
+        address: TemporalValueAddress,
+        grade: crate::motion_window::MotionFilter<'_>,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        use crate::motion_window::IntegrationError;
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "motion filter requires a full raster",
+            });
+        }
+        let extent = [
+            self.raster_region.frame_width(),
+            self.raster_region.frame_height(),
+        ];
+        let addresses = self
+            .temporal_program
+            .temporal_reads(address)
+            .and_then(|reads| reads.motion_frames(grade.input_count()))
+            .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "motion filter lost its temporal neighbors",
+            })?;
+        for &input in addresses.iter() {
+            if matches!(input, TemporalValueAddress::Auxiliary { .. }) {
+                let (grid, _, _) = self.auxiliary_image(input)?;
+                if grid.width() != extent[0] || grid.height() != extent[1] {
+                    return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                        reason: "motion layers require the primary image grid",
+                    });
+                }
+            }
+        }
+        let frames =
+            addresses.iter().map(|&a| self.take_value(a)).collect::<Result<Vec<_>, _>>()?;
+        let budget = self.working.reserve_motion(grade, extent)?;
+        let views = frames.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let output = grade
+            .frame(extent, &views, budget, || {
+                processor_input_checkpoint(self.request, control)
+            })
+            .map_err(|e| match e {
+                IntegrationError::Checkpoint(e) => e,
+                IntegrationError::InvalidWindow => {
+                    EffectTemporalExecutionError::InvalidGraphLiveness {
+                        reason: "motion filter inputs differ in size",
+                    }
+                }
+                IntegrationError::Analysis(_) => {
+                    EffectTemporalExecutionError::InvalidTemporalOperation {
+                        reason: "motion filter analysis failed on the working raster",
+                    }
+                }
+            })?;
+        for _ in 1..frames.len() {
+            self.working.release_frame()?;
+        }
+        Ok(output)
+    }
+
+    /// Apply first-frame colour stabilisation to the complete current raster.
+    ///
+    /// The reference frame is the exact `start` instant frozen by the value
+    /// program. The first frame has no reference read (`None`) and the kernel's
+    /// zero offset makes it a bit-identical identity without a second frame.
+    /// The kernel polls cancellation before its commit sweep, so a checkpoint
+    /// error never publishes a partially adjusted output.
+    fn temporal_deflicker(
+        &mut self,
+        input: TemporalValueAddress,
+        reference: Option<TemporalValueAddress>,
+        grade: crate::DeflickerGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let mut current = self.take_value(input)?;
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "deflicker requires the complete input raster",
+            });
+        }
+        let reference = match reference {
+            Some(address) => {
+                let pixels = self.take_value(address)?;
+                if pixels.len() != current.len() {
+                    return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                        reason: "deflicker input frames do not have equal pixel counts",
+                    });
+                }
+                Some(pixels)
+            }
+            None => None,
+        };
+        let width = self.raster_region.frame_width() as usize;
+        let height = self.raster_region.frame_height() as usize;
+        match crate::apply_deflicker_f32_controlled(
+            &mut current,
+            reference.as_deref(),
+            width,
+            height,
+            &grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        ) {
+            Ok(_) => {}
+            Err(crate::DeflickerControlledError::Checkpoint(error)) => return Err(error),
+            Err(crate::DeflickerControlledError::ExtentMismatch { .. }) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "deflicker raster extent does not match the full input grid",
+                });
+            }
+        }
+        if reference.is_some() {
+            self.working.release_frame()?;
+        }
+        Ok(current)
+    }
+
+    /// Apply Frame Offset to an owned current frame using the exact target-time
+    /// sample of the stage-entering value.
+    ///
+    /// A zero shift still consumes the planned second use but returns the
+    /// current frame bit-identically, without reading or mixing any sample
+    /// pixel. A nonzero shift runs the same-position Frame Offset kernel in
+    /// place and releases the sample frame once. The sample is the entering
+    /// value of this stage at `t + frame_shift`; the wire operation is never
+    /// applied recursively to it.
+    fn temporal_simple_wire_removal(
+        &mut self,
+        input: TemporalValueAddress,
+        sample: TemporalValueAddress,
+        grade: crate::SimpleWireRemovalGrade,
+        frame_shift: TimelineTime,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let mut current = self.take_value(input)?;
+        let sampled = self.take_value(sample)?;
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "simple wire removal requires the complete input raster",
+            });
+        }
+        if sampled.len() != current.len() {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "simple wire removal input frames do not have equal pixel counts",
+            });
+        }
+        if !frame_shift.is_zero() {
+            let width = self.raster_region.frame_width() as usize;
+            let height = self.raster_region.frame_height() as usize;
+            match crate::apply_simple_wire_removal_frame_offset_f32_controlled(
+                &mut current,
+                &sampled,
+                width,
+                height,
+                &grade,
+                &mut || processor_input_checkpoint(self.request, control),
+            ) {
+                Ok(_) => {}
+                Err(crate::SimpleWireRemovalControlledError::Checkpoint(error)) => {
+                    return Err(error);
+                }
+                Err(crate::SimpleWireRemovalControlledError::ExtentMismatch { .. }) => {
+                    return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                        reason:
+                            "simple wire removal raster extent does not match the full input grid",
+                    });
+                }
+            }
+        }
+        self.working.release_frame()?;
+        Ok(current)
+    }
+
+    /// Apply bounded temporal Auto Correct using the planned exact-time window.
+    ///
+    /// The plan and planned window reads are validated before the current
+    /// raster is taken or mutated. Neighbours are taken in chronological plan
+    /// order and released after the kernel returns; the current frame remains
+    /// the node output. Cancellation returns a typed error with the local
+    /// current value dropped, so a partially mutated local is never published.
+    fn temporal_auto_correct(
+        &mut self,
+        input: TemporalValueAddress,
+        address: TemporalValueAddress,
+        grade: crate::AutoCorrectGrade,
+        plan: crate::AutoCorrectTemporalPlan,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let Some(program::TemporalReads::Window { samples, len }) =
+            self.temporal_program.temporal_reads(address)
+        else {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "auto correct temporal value has no planned window reads",
+            });
+        };
+        let current_index = validate_auto_correct_temporal_window(&plan, &samples, len)?;
+        let len = usize::from(len);
+        let mut current = self.take_value(input)?;
+        let frame_pixels = (self.raster_region.frame_width() as usize)
+            .checked_mul(self.raster_region.frame_height() as usize)
+            .ok_or(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "auto correct temporal full-frame extent overflowed",
+            })?;
+        if !self.raster_region.is_full_frame() || current.len() != frame_pixels {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "auto correct temporal smoothing requires the complete input raster",
+            });
+        }
+        let mut neighbours: [Option<Vec<[f32; 4]>>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            std::array::from_fn(|_| None);
+        for (index, slot) in samples.iter().enumerate().take(len) {
+            if index == current_index {
+                continue;
+            }
+            let neighbour = slot.ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "auto correct temporal neighbour slot is missing",
+            })?;
+            let pixels = self.take_value(neighbour)?;
+            if pixels.len() != current.len() {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "auto correct temporal input frames do not have equal pixel counts",
+                });
+            }
+            neighbours[index] = Some(pixels);
+        }
+        let mut window: [Option<&[[f32; 4]]>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+        for (index, slot) in window.iter_mut().enumerate().take(len) {
+            if index != current_index {
+                *slot = neighbours[index].as_deref();
+            }
+        }
+        let outcome = crate::auto_correct::apply_auto_correct_temporal_f32_controlled(
+            &mut current,
+            &window[..len],
+            current_index,
+            &grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        );
+        match outcome {
+            Ok(_changed) => {}
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::Checkpoint(error)) => {
+                return Err(error);
+            }
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::ExtentMismatch {
+                ..
+            }) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason:
+                        "auto correct temporal raster extent does not match the full input grid",
+                });
+            }
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::InvalidWindow(_)) => {
+                return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                    reason: "auto correct temporal window is malformed",
+                });
+            }
+            Err(crate::auto_correct::AutoCorrectTemporalControlledError::CountOverflow) => {
+                return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                    reason: "auto correct temporal histogram count overflowed",
+                });
+            }
+        }
+        for neighbour in neighbours.into_iter().flatten() {
+            drop(neighbour);
+            self.working.release_frame()?;
+        }
+        Ok(current)
+    }
+
+    /// Apply bounded temporal Shadow/Highlight using the planned exact-time
+    /// window.
+    ///
+    /// The plan and planned window reads are validated before the current
+    /// raster is taken or mutated. Neighbours are taken in chronological plan
+    /// order and released after the kernel returns; the current frame remains
+    /// the node output. Cancellation returns a typed error with the local
+    /// current value dropped, so a partially mutated local is never published.
+    fn temporal_shadow_highlight(
+        &mut self,
+        input: TemporalValueAddress,
+        address: TemporalValueAddress,
+        grade: crate::ShadowHighlightGrade,
+        plan: crate::AutoCorrectTemporalPlan,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        let Some(program::TemporalReads::Window { samples, len }) =
+            self.temporal_program.temporal_reads(address)
+        else {
+            return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "shadow/highlight temporal value has no planned window reads",
+            });
+        };
+        let current_index = validate_shadow_highlight_temporal_window(&plan, &samples, len)?;
+        let len = usize::from(len);
+        let mut current = self.take_value(input)?;
+        let frame_pixels = (self.raster_region.frame_width() as usize)
+            .checked_mul(self.raster_region.frame_height() as usize)
+            .ok_or(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "shadow/highlight temporal full-frame extent overflowed",
+            })?;
+        if !self.raster_region.is_full_frame() || current.len() != frame_pixels {
+            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                reason: "shadow/highlight temporal smoothing requires the complete input raster",
+            });
+        }
+        let mut neighbours: [Option<Vec<[f32; 4]>>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            std::array::from_fn(|_| None);
+        for (index, slot) in samples.iter().enumerate().take(len) {
+            if index == current_index {
+                continue;
+            }
+            let neighbour = slot.ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "shadow/highlight temporal neighbour slot is missing",
+            })?;
+            let pixels = self.take_value(neighbour)?;
+            if pixels.len() != current.len() {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "shadow/highlight temporal input frames do not have equal pixel counts",
+                });
+            }
+            neighbours[index] = Some(pixels);
+        }
+        let mut window: [Option<&[[f32; 4]]>; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES] =
+            [None; crate::AUTO_CORRECT_TEMPORAL_MAX_SAMPLES];
+        for (index, slot) in window.iter_mut().enumerate().take(len) {
+            if index != current_index {
+                *slot = neighbours[index].as_deref();
+            }
+        }
+        let outcome = crate::shadow_highlight::apply_shadow_highlight_temporal_f32_controlled(
+            &mut current,
+            self.raster_region.frame_width() as usize,
+            self.raster_region.frame_height() as usize,
+            &window[..len],
+            current_index,
+            &grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        );
+        match outcome {
+            Ok(_changed) => {}
+            Err(crate::shadow_highlight::ShadowHighlightTemporalControlledError::Checkpoint(
+                error,
+            )) => {
+                return Err(error);
+            }
+            Err(
+                crate::shadow_highlight::ShadowHighlightTemporalControlledError::ExtentMismatch {
+                    ..
+                },
+            ) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason:
+                        "shadow/highlight temporal raster extent does not match the full input grid",
+                });
+            }
+            Err(
+                crate::shadow_highlight::ShadowHighlightTemporalControlledError::InvalidWindow(_),
+            ) => {
+                return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                    reason: "shadow/highlight temporal window is malformed",
+                });
+            }
+            Err(crate::shadow_highlight::ShadowHighlightTemporalControlledError::InvalidRaster) => {
+                return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                    reason: "shadow/highlight temporal current raster does not match the full input grid",
+                });
+            }
+            Err(crate::shadow_highlight::ShadowHighlightTemporalControlledError::CountOverflow) => {
+                return Err(EffectTemporalExecutionError::InvalidTemporalOperation {
+                    reason: "shadow/highlight temporal histogram count overflowed",
+                });
+            }
+        }
+        for neighbour in neighbours.into_iter().flatten() {
+            drop(neighbour);
+            self.working.release_frame()?;
+        }
         Ok(current)
     }
 
@@ -2946,7 +4867,8 @@ impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
             return self.outputs.remove(&address).ok_or_else(|| missing_temporal_value(address));
         }
 
-        self.working.reserve_frame()?;
+        let bytes = self.auxiliary_bytes.get(&address).copied().unwrap_or(self.working.frame_bytes);
+        self.working.reserve_bytes(bytes)?;
         self.outputs
             .get(&address)
             .cloned()
@@ -2959,9 +4881,11 @@ fn missing_temporal_value(address: TemporalValueAddress) -> EffectTemporalExecut
         TemporalValueAddress::Graph { node_id, .. } => {
             EffectTemporalExecutionError::MissingGraphValue { node_id }
         }
-        TemporalValueAddress::Source(_) => EffectTemporalExecutionError::InvalidGraphLiveness {
-            reason: "time-expanded source value is missing",
-        },
+        TemporalValueAddress::Source(_) | TemporalValueAddress::Auxiliary { .. } => {
+            EffectTemporalExecutionError::InvalidGraphLiveness {
+                reason: "time-expanded source value is missing",
+            }
+        }
     }
 }
 
@@ -2975,6 +4899,40 @@ struct ScalarWorkingSet {
 impl ScalarWorkingSet {
     const fn new(budget: usize, frame_bytes: usize) -> Self {
         Self { budget, frame_bytes, resident_bytes: 0, peak: 0 }
+    }
+
+    // The private difference plane becomes the result. Reserve its lifetime
+    // with one pair of analysis pyramids while all incoming values are live.
+    fn reserve_motion(
+        &mut self,
+        grade: crate::motion_window::MotionFilter<'_>,
+        extent: [u32; 2],
+    ) -> Result<u64, EffectTemporalExecutionError> {
+        let bytes = grade.scratch_bytes(extent).map_err(|_| {
+            EffectTemporalExecutionError::InvalidTemporalOperation {
+                reason: "motion analysis grid is outside its supported dimensions",
+            }
+        })?;
+        self.ensure_transient(usize::try_from(bytes).map_err(|_| {
+            EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: self.budget,
+            }
+        })?)?;
+        Ok(bytes)
+    }
+
+    /// Schedule and execute against the same peak while primary, source
+    /// leases, output and temporary geometry or map planes are all live.
+    fn reserve_multi_source(
+        &mut self,
+        effect: &crate::MultiSourceEffect,
+        extent: crate::EffectFrameExtent,
+        sources: &[Option<EffectGraphNodeId>],
+    ) -> Result<(), EffectTemporalExecutionError> {
+        let scratch = effect.scratch_bytes::<EffectTemporalExecutionError>(extent, sources)?;
+        self.reserve_frame()?;
+        self.ensure_transient(scratch)
     }
 
     fn reserve_frame(&mut self) -> Result<(), EffectTemporalExecutionError> {
@@ -2996,7 +4954,33 @@ impl ScalarWorkingSet {
     }
 
     fn release_frame(&mut self) -> Result<(), EffectTemporalExecutionError> {
-        self.resident_bytes = self.resident_bytes.checked_sub(self.frame_bytes).ok_or(
+        self.release_bytes(self.frame_bytes)
+    }
+
+    /// Reserve one value whose exact size is not a primary frame.
+    ///
+    /// Auxiliary rasters are sampled by normalized `uv`, so their authored
+    /// extent, not the primary ROI, decides how many bytes they occupy.
+    fn reserve_bytes(&mut self, bytes: usize) -> Result<(), EffectTemporalExecutionError> {
+        let required = self.resident_bytes.checked_add(bytes).ok_or(
+            EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: self.budget,
+            },
+        )?;
+        if required > self.budget {
+            return Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: required,
+                budget_bytes: self.budget,
+            });
+        }
+        self.resident_bytes = required;
+        self.peak = self.peak.max(required);
+        Ok(())
+    }
+
+    fn release_bytes(&mut self, bytes: usize) -> Result<(), EffectTemporalExecutionError> {
+        self.resident_bytes = self.resident_bytes.checked_sub(bytes).ok_or(
             EffectTemporalExecutionError::InvalidGraphLiveness {
                 reason: "working-set ledger released a non-resident frame",
             },
@@ -3061,12 +5045,20 @@ fn temporal_cache_identity(
     input_roi: EffectInputRoi,
     source_identity: EffectTemporalSourceIdentity,
     temporal_program_fingerprint: [u8; 32],
+    auxiliary_identity: Option<EffectTemporalSourceIdentity>,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"mondrian.effect-temporal-roi-execution.v4");
+    hasher.update(b"mondrian.effect-temporal-roi-execution.v5");
     hasher.update(compiled.semantic_fingerprint());
     hasher.update(temporal_program_fingerprint);
     hasher.update(source_identity.semantic_fingerprint());
+    match auxiliary_identity {
+        Some(identity) => {
+            hasher.update([1]);
+            hasher.update(identity.semantic_fingerprint());
+        }
+        None => hasher.update([0]),
+    }
     hasher.update(request.generation.to_le_bytes());
     hash_time(&mut hasher, request.output_time);
     hasher.update(request.output_frame_seed.to_le_bytes());
@@ -3298,31 +5290,7 @@ fn mix_temporal_frames_controlled<E>(
     Ok(output)
 }
 
-fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
-    match op {
-        crate::EffectRenderOp::ColorAdjust { .. } => "color_adjust",
-        crate::EffectRenderOp::WhiteBalance { .. } => "white_balance",
-        crate::EffectRenderOp::Primaries { .. } => "primaries",
-        crate::EffectRenderOp::HdrGrading { .. } => "hdr_grading",
-        crate::EffectRenderOp::AscCdl { .. } => "asc_cdl",
-        crate::EffectRenderOp::GamutCompression { .. } => "gamut_compression",
-        crate::EffectRenderOp::HighlightRecovery { .. } => "highlight_recovery",
-        crate::EffectRenderOp::ColorCurves { .. } => "color_curves",
-        crate::EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
-        crate::EffectRenderOp::ChromaKey { .. } => "chroma_key",
-        crate::EffectRenderOp::Qualifier { .. } => "qualifier",
-        crate::EffectRenderOp::MattePreview { .. } => "matte_preview",
-        crate::EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",
-        crate::EffectRenderOp::Sharpen { .. } => "sharpen",
-        crate::EffectRenderOp::Vignette { .. } => "vignette",
-        crate::EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
-        crate::EffectRenderOp::Grain { .. } => "grain",
-        crate::EffectRenderOp::Crop { .. } => "crop",
-        crate::EffectRenderOp::TemporalFrameBlend { .. } => "temporal_frame_blend",
-        crate::EffectRenderOp::Lut3D { .. } => "lut3d",
-        crate::EffectRenderOp::Custom { .. } => "custom",
-    }
-}
+pub(crate) use crate::execution::effect_render_op_name as render_op_name;
 
 fn frame_seed_for_output(time: TimelineTime) -> i64 {
     let mut hasher = Sha256::new();
@@ -3337,14 +5305,168 @@ fn frame_seed_for_output(time: TimelineTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temporal_execution::program::TemporalReads;
     use crate::{
         apply_compiled_effect_graph_rgba_f32, prepare_effect_graph_topology, EffectDeterminism,
         EffectExecutionContract, EffectExecutionEnvelope, EffectExecutionModes,
         EffectExecutionSessionConfig, EffectGraphBuilderState, EffectGraphNode,
         EffectGraphTopology, EffectRenderGraph, EffectResourceLifetime, EffectRoiPropagation,
-        EffectTemporalInputExtent,
+        EffectTemporalInputExtent, EffectTemporalSpan,
     };
     use mondrian_core::BlendMode;
+
+    #[test]
+    fn a_frozen_external_plate_bounds_only_the_primary_picture_window() {
+        let time = TimelineTime::new(7, 25).unwrap();
+        let build = |masks: &[crate::MaskComponent]| {
+            let effect = crate::instantiate_effect_node(crate::EffectType::ObjectRemoval).unwrap();
+            crate::compile_clip_effect_graph(
+                &[effect],
+                masks,
+                time,
+                mondrian_core::WorkingColorSpace::LinearRec709,
+            )
+            .unwrap()
+        };
+        let plate = build(&[crate::MaskComponent::new(
+            "region".into(),
+            Default::default(),
+        )]);
+        assert_eq!(
+            plate.execution_envelope().aggregate().temporal_input,
+            EffectTemporalInputExtent::UNBOUNDED
+        );
+        assert_eq!(admit_temporal_scalar(&plate, time).unwrap(), (time, time));
+        assert!(matches!(
+            admit_temporal_scalar(&build(&[]), time),
+            Err(EffectTemporalExecutionError::UnboundedTemporalInput)
+        ));
+    }
+
+    #[test]
+    fn fog_3d_temporal_peak_keeps_native_and_gradient_resident_across_the_dispatch() {
+        let effect = crate::MultiSourceEffect::Fog3D(
+            crate::fog3d::Fog3DGrade::new(Default::default()).unwrap(),
+        );
+        let extent = EffectFrameExtent::new(32, 16);
+        let frame = 32 * 16 * 16;
+        for gradient in [false, true] {
+            let ports = [
+                Some(EffectGraphNodeId(1)),
+                gradient.then_some(EffectGraphNodeId(2)),
+            ];
+            let bound = frame + if gradient { 17 * 7 * 16 } else { 0 };
+            let required = frame * 2 + bound;
+            for budget in [required - 1, required] {
+                let mut work = ScalarWorkingSet::new(budget, frame);
+                work.reserve_frame().unwrap();
+                work.reserve_bytes(bound).unwrap();
+                let admission = work.reserve_multi_source(&effect, extent, &ports);
+                if budget < required {
+                    assert!(
+                        matches!(admission,Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded{required_bytes,..}) if required_bytes==required)
+                    );
+                } else {
+                    admission.unwrap();
+                    assert_eq!(work.peak, required);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_source_caustics_temporal_peak_includes_bound_raster_and_transient_storage() {
+        let effect = crate::MultiSourceEffect::Caustics(Arc::new(
+            crate::CausticsGrade::new(crate::caustics::CausticsParameters::default()).unwrap(),
+        ));
+        assert_multi_source_peak(&effect, false, 0);
+        assert_multi_source_peak(&effect, true, 32 * 16 * 8);
+    }
+
+    #[test]
+    fn multi_source_card_field_temporal_peak_charges_the_card_index() {
+        let parameters = crate::card_field::CardFieldParameters {
+            rows: 3,
+            columns: 5,
+            square_cards: false,
+            ..Default::default()
+        };
+        let effect = crate::MultiSourceEffect::CardField(Arc::new(
+            crate::CardFieldGrade::new(parameters).unwrap(),
+        ));
+        assert_multi_source_peak(&effect, true, 3 * 5 * 96 + (8 + 2 + 1) * 4);
+    }
+
+    fn assert_multi_source_peak(effect: &crate::MultiSourceEffect, bound: bool, scratch: usize) {
+        let extent = EffectFrameExtent::new(32, 16);
+        let frame = 32 * 16 * 16;
+        let map = if bound { 17 * 7 * 16 } else { 0 };
+        let sources = [None, bound.then_some(EffectGraphNodeId(1)), None];
+        let peak = 2 * frame + map + scratch;
+        for budget in [peak - 1, peak] {
+            let mut working = ScalarWorkingSet::new(budget, frame);
+            working.reserve_frame().unwrap();
+            working.reserve_bytes(map).unwrap();
+            let admission = working.reserve_multi_source(effect, extent, &sources);
+            if budget == peak {
+                admission.unwrap();
+                assert_eq!(working.peak, peak);
+                assert_eq!(working.resident_bytes, 2 * frame + map);
+            } else {
+                assert!(
+                    matches!(admission,Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded{required_bytes,..}) if required_bytes==peak)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scene_lighting_temporal_caustics_requires_geometry_only_for_a_directional_sample() {
+        use crate::caustics::{CausticsParameters, Light};
+        use mondrian_core::{SceneLightFalloff, SceneLightSample, SceneLightSource};
+        let mut graph = EffectGraphBuilderState::new();
+        let grade = crate::CausticsGrade::new(CausticsParameters {
+            light_type: Light::FirstSequence,
+            ..Default::default()
+        })
+        .unwrap();
+        graph.append_multi_source(
+            crate::MultiSourceEffect::Caustics(Arc::new(grade)),
+            [None; 3],
+        );
+        let graph = crate::compile_reference_render_graph(graph.finish()).unwrap();
+        let extent = EffectFrameExtent::new(4, 4);
+        let request = EffectTemporalExecutionRequest::new(
+            12,
+            EffectExecutionContinuity::Discontinuous,
+            TimelineTime::ZERO,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepare = |samples: &[SceneLightSample]| {
+            let scene = Arc::new(crate::SceneLighting::freeze(samples).unwrap());
+            let frozen = graph.bind_scene_lighting(Some(&scene), None);
+            prepare_temporal_program_inner(frozen, &request, None)
+        };
+        let ambient = SceneLightSample::default();
+        let point = SceneLightSample {
+            source: SceneLightSource::Point {
+                position: [1., 2., 3.],
+                falloff: SceneLightFalloff::None,
+            },
+            ..ambient
+        };
+        prepare(&[]).unwrap();
+        prepare(&[ambient, point]).unwrap();
+        assert!(matches!(
+            prepare(&[point, ambient]),
+            Err(EffectTemporalExecutionError::Caustics(
+                crate::CausticsError::MissingProjection
+            ))
+        ));
+    }
 
     #[test]
     fn temporal_straight_copy_preserves_roi_bits_and_first_conversion_error() {
@@ -3686,6 +5808,314 @@ mod tests {
             resource_lifetime: EffectResourceLifetime::Frame,
             topology: EffectGraphTopology::GeneralDag,
         }
+    }
+
+    #[test]
+    fn echo_binds_raster_extent_and_pixels_by_temporal_auxiliary_context() {
+        use crate::EffectType;
+        use mondrian_core::{AssetId, PropertyValue, VisualSourceReference, WorkingColorSpace};
+        let mut matte = crate::instantiate_effect_node(EffectType::SetMatte).unwrap();
+        matte
+            .set_static_value_by_parameter(
+                &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: AssetId::new(),
+                    retime: Default::default(),
+                }),
+            )
+            .unwrap();
+        let mut echo = crate::instantiate_effect_node(EffectType::Echo).unwrap();
+        for (key, value) in [
+            ("echo_time", PropertyValue::Float(-0.25)),
+            ("operator", PropertyValue::Enum("normal".to_owned())),
+            ("starting_intensity", PropertyValue::Float(0.5)),
+        ] {
+            echo.set_static_value_by_parameter(&EffectType::Echo.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let program =
+            PreparedEffectProgram::prepare(&[matte, echo], &[], WorkingColorSpace::LinearRec709)
+                .unwrap();
+        let extent = EffectFrameExtent::new(3, 2);
+        let now = TimelineTime::new(1, 2).unwrap();
+        let historical = TimelineTime::new(1, 4).unwrap();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            now,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let execution = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+        let demands = execution.auxiliary_demands();
+        assert_eq!(
+            demands
+                .demands()
+                .iter()
+                .map(|demand| (demand.context_time(), demand.slot()))
+                .collect::<Vec<_>>(),
+            [(now, 0), (historical, 0)]
+        );
+        let freeze = |history_alpha, skip_history| {
+            PreparedTemporalAuxiliarySet::prepare(
+                EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([4; 32]),
+                demands.generation(),
+                demands.demands().iter().filter_map(|&demand| {
+                    let current = demand.context_time() == now;
+                    if !current && skip_history {
+                        return None;
+                    }
+                    let (extent, alpha) = if current {
+                        (EffectFrameExtent::new(1, 3), 0.0)
+                    } else {
+                        (EffectFrameExtent::new(5, 2), history_alpha)
+                    };
+                    let domain = mondrian_core::ImageSampling::UNIT_SQUARE;
+                    let request = demand.request(demands.generation(), extent, domain);
+                    let pixels = vec![[1.0, 1.0, 1.0, alpha]; checked_pixel_count(extent).unwrap()];
+                    Some((
+                        request,
+                        crate::EffectFloatFrame::from_pixels(
+                            extent,
+                            request.format(),
+                            domain,
+                            pixels,
+                        )
+                        .unwrap(),
+                    ))
+                }),
+            )
+            .unwrap()
+        };
+        let mut session = EffectExecutionSession::default();
+        let mut run = |history_alpha, skip_history| {
+            session.execute_prepared_temporal_f32_with_auxiliary(
+                &execution,
+                &mut GradientProvider::new(extent),
+                &mut freeze(history_alpha, skip_history),
+                &mut crate::EffectProcessorControl::uncancelled(),
+            )
+        };
+        let mixed = run(1.0, false).unwrap();
+        assert!(mixed.tile().pixels().iter().all(|pixel| (pixel[3] - 0.5).abs() < 1e-6));
+        let disabled = run(0.0, false).unwrap();
+        assert_ne!(mixed.cache_identity(), disabled.cache_identity());
+        assert!(disabled.tile().pixels().iter().all(|pixel| pixel[3] == 0.0));
+        assert!(
+            matches!(run(1.0, true), Err(EffectTemporalExecutionError::AuxiliaryFrameMissing { time, slot: 0 }) if time == historical)
+        );
+    }
+
+    #[test]
+    fn temporal_grain_freezes_two_signed_roi_reads_and_rejects_motion() {
+        use crate::grain_temporal::GrainTemporalGrade;
+        let previous = TimelineTime::new(-1, 8).unwrap();
+        let following = TimelineTime::new(1, 4).unwrap();
+        let offsets = [Some(previous), Some(following)];
+        let extent = EffectFrameExtent::new(4, 2);
+        let request = EffectTemporalExecutionRequest::new(
+            9,
+            EffectExecutionContinuity::Discontinuous,
+            TimelineTime::ZERO,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            EffectPixelRoi::new(1, 0, 2, 1),
+            ExecutionCancellationToken::new(),
+        );
+        let run = |sigma: [f32; 3]| {
+            let grade = GrainTemporalGrade::new(offsets, sigma, 1.0, 1.0).unwrap();
+            let graph = bind_linear(
+                [crate::EffectRenderOp::TemporalGrain { grade }],
+                EffectExecutionContract {
+                    temporal_input: grade.temporal_extent(),
+                    ..temporal_contract(TimelineTime::ZERO, EffectRoiPropagation::PixelLocal)
+                },
+            );
+            let mut provider = GradientProvider::new(extent);
+            let output = EffectExecutionSession::default()
+                .execute_temporal_roi_f32(&graph, &request, &mut provider)
+                .unwrap();
+            assert_eq!(
+                provider.requests.iter().map(|sample| sample.time()).collect::<Vec<_>>(),
+                [TimelineTime::ZERO, previous, following],
+            );
+            assert!(provider
+                .requests
+                .iter()
+                .all(|sample| sample.input_roi().region() == request.output_roi()));
+            output
+        };
+        let stationary = run([0.2; 3]);
+        let moving = run([0.001; 3]);
+        assert!((stationary.tile().pixels()[0][0] - (0.1 + 0.125 / 3.0)).abs() < 1.0e-6);
+        assert_eq!(stationary.tile().pixels()[0][3], 1.0);
+        assert_eq!(
+            moving.tile().pixels()[0],
+            GradientProvider::pixel(TimelineTime::ZERO, 1, 0)
+        );
+        assert_ne!(stationary.cache_identity(), moving.cache_identity());
+    }
+
+    #[test]
+    fn source_grain_calibration_freezes_one_profile_and_only_admitted_taps() {
+        use crate::{
+            grain_calibration::{GrainCalibrationRequest, GrainCalibrationSettings},
+            grain_spatial::{GrainSpatialGrade, GrainSpatialShaping},
+            grain_temporal::GrainTemporalGrade,
+            EffectRenderOp,
+        };
+        let calibration =
+            GrainCalibrationRequest::new(4, GrainCalibrationSettings::DEFAULT).unwrap();
+        let offset = TimelineTime::new(1, 24).unwrap();
+        let temporal = GrainTemporalGrade::awaiting_source_calibration(
+            [Some(past_offset(offset)), Some(offset)],
+            calibration,
+            0.8,
+            0.9,
+        )
+        .unwrap();
+        let spatial = GrainSpatialGrade::awaiting_source_calibration(
+            calibration,
+            [2.0; 3],
+            GrainSpatialShaping::default(),
+        )
+        .unwrap();
+        let graph = bind_linear(
+            [
+                EffectRenderOp::TemporalGrain { grade: temporal },
+                EffectRenderOp::SpatialGrain { grade: spatial },
+            ],
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                temporal_input: temporal.temporal_extent(),
+                ..temporal_contract(
+                    offset,
+                    EffectRoiPropagation::Expand { horizontal_pixels: 1, vertical_pixels: 1 },
+                )
+            },
+        );
+        let extent = EffectFrameExtent::new(4, 4);
+        let request = EffectTemporalExecutionRequest::new(
+            12,
+            EffectExecutionContinuity::Discontinuous,
+            TimelineTime::ZERO,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        assert!(matches!(
+            prepare_temporal_program_inner(Arc::clone(&graph), &request, None),
+            Err(EffectTemporalExecutionError::InvalidTemporalOperation { .. })
+        ));
+        let mut resolved = 0;
+        let sigma = [0.08, 0.09, 0.1];
+        let bound = graph
+            .bind_grain_calibration(
+                |key| {
+                    assert_eq!(key, calibration);
+                    resolved += 1;
+                    Ok(Some(sigma))
+                },
+                |tap| Ok(tap == offset),
+            )
+            .unwrap();
+        assert_eq!(resolved, 1);
+        assert_ne!(bound.semantic_fingerprint(), graph.semantic_fingerprint());
+        assert_eq!(bound.grain_calibration_requests().count(), 0);
+        let execution = prepare_temporal_execution_inner(bound, &request, None).unwrap();
+        assert_eq!(
+            execution
+                .demands()
+                .requests()
+                .iter()
+                .map(|sample| sample.time())
+                .collect::<Vec<_>>(),
+            [TimelineTime::ZERO, offset],
+        );
+        let schedule = execution.plan_gpu_execution().unwrap();
+        assert!(schedule.steps().iter().any(|step| matches!(
+            step.operation(), TemporalGpuStepOperation::TemporalGrain { grade, .. }
+                if grade.gpu_controls()[0][..3] == sigma
+        )));
+        assert!(schedule.steps().iter().any(|step| matches!(
+            step.operation(), TemporalGpuStepOperation::Spatial { plan, .. }
+                if matches!(plan.stages(), [crate::EffectGpuStage::Spatial {
+                    pass: crate::EffectGpuSpatialPass::SpatialGrain { grade }, ..
+                }] if grade.gpu_controls()[0][..3] == sigma)
+        )));
+        let missing = graph
+            .bind_grain_calibration(
+                |_| Ok(None),
+                |_| panic!("a missing profile cannot ask for neighbors"),
+            )
+            .unwrap();
+        let pending = prepare_temporal_program_inner(missing, &request, None).unwrap();
+        assert_eq!(pending.source_times(), [TimelineTime::ZERO]);
+    }
+
+    #[test]
+    fn spatial_grain_after_temporal_grain_uses_the_exact_raster_halo() {
+        use crate::{grain_spatial::GrainSpatialGrade, grain_temporal::GrainTemporalGrade};
+
+        let radius = TimelineTime::new(1, 8).unwrap();
+        let temporal = GrainTemporalGrade::new(
+            [Some(past_offset(radius)), Some(radius)],
+            [0.15; 3],
+            0.8,
+            0.9,
+        )
+        .unwrap();
+        let spatial = GrainSpatialGrade::new(
+            [0.12; 3],
+            [2.0; 3],
+            crate::grain_spatial::GrainSpatialShaping { size_bias: 0.4, ..Default::default() },
+        )
+        .unwrap();
+        let contract = EffectExecutionContract {
+            temporal_input: temporal.temporal_extent(),
+            ..temporal_contract(
+                radius,
+                EffectRoiPropagation::Expand { horizontal_pixels: 2, vertical_pixels: 2 },
+            )
+        };
+        let graph = bind_linear(
+            [
+                crate::EffectRenderOp::TemporalGrain { grade: temporal },
+                crate::EffectRenderOp::SpatialGrain { grade: spatial },
+            ],
+            contract,
+        );
+        let extent = EffectFrameExtent::new(11, 10);
+        let run = |roi| {
+            let request = EffectTemporalExecutionRequest::new(
+                11,
+                EffectExecutionContinuity::Discontinuous,
+                TimelineTime::ZERO,
+                extent,
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                roi,
+                ExecutionCancellationToken::new(),
+            );
+            let mut provider = GradientProvider::new(extent);
+            let frame = EffectExecutionSession::default()
+                .execute_temporal_roi_f32(&graph, &request, &mut provider)
+                .unwrap();
+            (frame, provider.requests)
+        };
+        let (full, _) = run(extent.full_frame_roi());
+        let (tile, demands) = run(EffectPixelRoi::new(3, 3, 2, 2));
+        assert_eq!(demands.len(), 3);
+        assert!(demands
+            .iter()
+            .all(|demand| demand.input_roi().region() == EffectPixelRoi::new(1, 1, 6, 6)));
+        let full = full.tile().pixels();
+        assert_eq!(
+            tile.tile().pixels(),
+            [full[36], full[37], full[47], full[48]]
+        );
     }
 
     #[test]
@@ -4191,6 +6621,7 @@ mod tests {
 
     #[test]
     fn temporal_power_window_dag_matches_full_frame_reference_in_direct_and_tiled_execution() {
+        let amount = 0.625;
         let offset = TimelineTime::new(1, 2).expect("offset");
         let mask_shape = crate::mask::MaskShape::Path {
             points: vec![
@@ -4247,7 +6678,7 @@ mod tests {
                         kind: EffectGraphNodeKind::MaskCombine {
                             left: EffectGraphNodeId(2),
                             right: EffectGraphNodeId(3),
-                            mask_op: crate::mask::MaskOp::Difference,
+                            mask_op: crate::mask::MaskOp::Difference.into(),
                         },
                     },
                     EffectGraphNode {
@@ -4256,6 +6687,7 @@ mod tests {
                             base: EffectGraphNodeId(0),
                             graded: EffectGraphNodeId(1),
                             matte: EffectGraphNodeId(4),
+                            amount,
                         },
                     },
                 ],
@@ -4325,10 +6757,15 @@ mod tests {
         crate::execution::combine_alpha_masks_f32_in_place(
             &mut combined_matte,
             &inverted_secondary,
-            crate::mask::MaskOp::Difference,
+            crate::mask::MaskOp::Difference.into(),
         );
         let mut reference = current;
-        crate::execution::matte_mix_f32_in_place(&mut reference, &mixed, &combined_matte);
+        for ((base, graded), matte) in reference.iter_mut().zip(&mixed).zip(&combined_matte) {
+            let weight = matte[3] * amount;
+            for channel in 0..3 {
+                base[channel] = base[channel] * (1.0 - weight) + graded[channel] * weight;
+            }
+        }
 
         let mut direct_session = EffectExecutionSession::default();
         let mut direct_provider = GradientProvider::new(extent);
@@ -4860,6 +7297,7 @@ mod tests {
             &temporal_program,
             &demand,
             &mask_rasters,
+            &HashMap::new(),
             std::num::NonZeroUsize::MIN,
         )
         .expect("direct proof");
@@ -4875,6 +7313,7 @@ mod tests {
             budget - base_resident_bytes,
             budget,
             &mask_rasters,
+            &HashMap::new(),
             std::num::NonZeroUsize::MIN,
         )
         .expect("bounded UHD tile schedule");
@@ -5070,6 +7509,74 @@ mod tests {
         assert_eq!(halo.top(), 3);
         assert_eq!(halo.right(), 3);
         assert_eq!(halo.bottom(), 3);
+    }
+
+    #[test]
+    fn final_matte_feather_matches_full_frame_at_non_origin_roi() {
+        let mut builder = crate::EffectGraphBuilderState::new();
+        let source = builder.source();
+        let graded =
+            builder.append_unary(crate::EffectRenderOp::Vignette { intensity: 0.8, feather: 0.5 });
+        let mask = builder.add_mask_source(
+            crate::mask::MaskShape::Ellipse {
+                center: glam::Vec2::new(0.41, 0.52),
+                radii: glam::Vec2::new(0.21, 0.24),
+            },
+            0.0,
+            0.0,
+            0.85,
+        );
+        builder.set_current_output(mask);
+        let feathered = builder.append_matte_feather(3.0).unwrap();
+        let mix = builder.add_matte_mix(graded, source, feathered);
+        builder.set_current_output(mix);
+        let mut contract = dag_contract(EffectTemporalSpan::None);
+        contract.roi_propagation =
+            EffectRoiPropagation::Expand { horizontal_pixels: 3, vertical_pixels: 3 };
+        let graph = bind_graph(builder.finish(), contract);
+        let extent = EffectFrameExtent::new(29, 23);
+        let roi = EffectPixelRoi::new(11, 8, 7, 5);
+        let request = |output_roi| {
+            EffectTemporalExecutionRequest::new(
+                1,
+                EffectExecutionContinuity::Continuous,
+                TimelineTime::ONE,
+                extent,
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                output_roi,
+                ExecutionCancellationToken::new(),
+            )
+        };
+        let mut tile_provider = GradientProvider::new(extent);
+        let tiled = EffectExecutionSession::default()
+            .execute_temporal_roi_f32(&graph, &request(roi), &mut tile_provider)
+            .unwrap();
+        let full = EffectExecutionSession::default()
+            .execute_temporal_roi_f32(
+                &graph,
+                &request(extent.full_frame_roi()),
+                &mut GradientProvider::new(extent),
+            )
+            .unwrap();
+        let expected = crop_frame(
+            full.tile().pixels(),
+            extent,
+            roi,
+            &ExecutionCancellationToken::new(),
+        )
+        .unwrap();
+        for (actual, expected) in
+            tiled.tile().pixels().iter().flatten().zip(expected.iter().flatten())
+        {
+            assert!(
+                (actual - expected).abs() <= 1.0e-6,
+                "{actual} != {expected}"
+            );
+        }
+        assert_eq!(
+            tile_provider.requests[0].input_roi().region(),
+            EffectPixelRoi::new(8, 5, 13, 11)
+        );
     }
 
     #[test]
@@ -5284,6 +7791,57 @@ mod tests {
                 budget_bytes: exact_peak - 1,
             }
         );
+    }
+
+    #[test]
+    fn full_frame_temporal_refusal_reports_the_direct_peak_without_an_assembly_plane() {
+        let offset = TimelineTime::new(1, 2).unwrap();
+        let extent = EffectFrameExtent::new(17, 11);
+        let peak = 2 * 17 * 11 * std::mem::size_of::<[f32; 4]>();
+        for policy in [
+            EffectRoiPropagation::FullFrame,
+            EffectRoiPropagation::UnknownRequiresFullFrame,
+        ] {
+            let graph = bind_linear(
+                [crate::EffectRenderOp::TemporalFrameBlend {
+                    sample_offset: past_offset(offset),
+                    mix: 0.5,
+                }],
+                temporal_contract(offset, policy),
+            );
+            for roi in [extent.full_frame_roi(), EffectPixelRoi::new(4, 2, 3, 5)] {
+                let request = EffectTemporalExecutionRequest::new(
+                    43,
+                    EffectExecutionContinuity::Continuous,
+                    TimelineTime::ONE,
+                    extent,
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    roi,
+                    ExecutionCancellationToken::new(),
+                );
+                let run = |budget, provider: &mut GradientProvider| {
+                    EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(budget))
+                        .execute_temporal_f32(&graph, &request, provider)
+                };
+                let mut provider = GradientProvider::new(extent);
+                assert_eq!(
+                    run(peak - 1, &mut provider).expect_err("one byte short"),
+                    EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                        required_bytes: peak,
+                        budget_bytes: peak - 1
+                    }
+                );
+                assert!(provider.requests.is_empty());
+                let output = run(peak, &mut provider).unwrap();
+                assert_eq!(output.peak_working_bytes(), peak);
+                assert_eq!(output.execution_tiles(), 1);
+                assert_eq!(output.provider_requests(), 2);
+                assert!(provider
+                    .requests
+                    .iter()
+                    .all(|request| request.input_roi().region() == extent.full_frame_roi()));
+            }
+        }
     }
 
     #[test]
@@ -5538,5 +8096,238 @@ mod tests {
             .execute_temporal_roi_f32(&graph, &second, &mut provider)
             .expect("new generation");
         assert!(provider.requests.len() > first_request_count);
+    }
+
+    fn auto_correct_temporal_contract(span: TimelineTime) -> EffectExecutionContract {
+        EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            determinism: EffectDeterminism::Deterministic,
+            state_model: EffectStateModel::Stateless,
+            temporal_input: EffectTemporalInputExtent {
+                past: EffectTemporalSpan::Finite(span),
+                future: EffectTemporalSpan::Finite(span),
+            },
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            resource_lifetime: EffectResourceLifetime::Frame,
+            topology: EffectGraphTopology::LinearChain,
+        }
+    }
+
+    #[test]
+    fn auto_correct_temporal_window_projection_uses_one_current_edge_and_ordered_neighbours() {
+        let now = TimelineTime::new(10, 25).expect("time");
+        let past = TimelineTime::new(9, 25).expect("time");
+        let future = TimelineTime::new(11, 25).expect("time");
+        let grade = crate::AutoCorrectGrade::new(0.1, 0.0, 0.1, 0.1, 0.0, 35.0).expect("grade");
+        let plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let contract = auto_correct_temporal_contract(TimelineTime::ONE);
+        let graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan }],
+            contract,
+        );
+        let program = prepare_temporal_value_program(graph, now, 0, None).expect("program");
+        assert_eq!(program.temporal_nodes(), 1);
+        let root = program.root();
+        assert!(matches!(
+            root,
+            TemporalValueAddress::Graph { context: 0, node_id: EffectGraphNodeId(1) }
+        ));
+        let TemporalReads::Window { samples, len } = program.temporal_reads(root).expect("reads")
+        else {
+            panic!("AutoCorrectTemporal must project to TemporalReads::Window");
+        };
+        assert_eq!(len, 3);
+        assert_eq!(samples[0], Some(TemporalValueAddress::Source(past)));
+        assert_eq!(
+            samples[1], None,
+            "the zero shift is the ordinary current input edge"
+        );
+        assert_eq!(samples[2], Some(TemporalValueAddress::Source(future)));
+        assert_eq!(samples[3], None);
+        assert_eq!(samples[4], None);
+        assert_eq!(program.temporal_sample(root), None);
+        let mut source_times = program.source_times().to_vec();
+        source_times.sort();
+        assert_eq!(source_times, [past, now, future]);
+        let uses = program.use_counts();
+        assert_eq!(uses.get(&TemporalValueAddress::Source(now)), Some(&1));
+        assert_eq!(uses.get(&TemporalValueAddress::Source(past)), Some(&1));
+        assert_eq!(uses.get(&TemporalValueAddress::Source(future)), Some(&1));
+        assert_eq!(
+            uses.get(&root),
+            None,
+            "the root output is a use-count sink, not an extra current read"
+        );
+        let reads = program.temporal_reads(root).expect("reads");
+        assert_eq!(
+            reads.values().collect::<Vec<_>>(),
+            [
+                TemporalValueAddress::Source(past),
+                TemporalValueAddress::Source(future)
+            ],
+            "Window::values yields only neighbour addresses"
+        );
+
+        // A repeated preparation of the same window produces the same fingerprint.
+        let second_grade =
+            crate::AutoCorrectGrade::new(0.1, 0.0, 0.1, 0.1, 0.0, 35.0).expect("grade");
+        let second_plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let second_graph =
+            bind_linear(
+                [crate::EffectRenderOp::AutoCorrectTemporal {
+                    grade: second_grade,
+                    plan: second_plan,
+                }],
+                contract,
+            );
+        let second = prepare_temporal_value_program(second_graph, now, 0, None).expect("program");
+        assert_eq!(program.fingerprint(), second.fingerprint());
+        let changed_plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::new(2, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("different valid plan");
+        let changed_graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan: changed_plan }],
+            contract,
+        );
+        let changed = prepare_temporal_value_program(changed_graph, now, 0, None).expect("program");
+        assert_ne!(
+            program.fingerprint(),
+            changed.fingerprint(),
+            "a different resolved shift set must change the v2 program fingerprint"
+        );
+
+        // A one-sample plan owns exactly one current use and no neighbour.
+        let one_plan =
+            crate::AutoCorrectTemporalPlan::new([TimelineTime::ZERO; 5], 1).expect("one");
+        let one_graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan: one_plan }],
+            contract,
+        );
+        let one_program = prepare_temporal_value_program(one_graph, now, 0, None).expect("program");
+        let one_root = one_program.root();
+        let TemporalReads::Window { samples, len } =
+            one_program.temporal_reads(one_root).expect("reads")
+        else {
+            panic!("expected Window");
+        };
+        assert_eq!(len, 1);
+        assert!(samples.iter().all(Option::is_none));
+        assert_eq!(one_program.source_times(), [now]);
+        assert_eq!(
+            one_program.use_counts().get(&TemporalValueAddress::Source(now)),
+            Some(&1),
+            "the current frame is counted once, never twice"
+        );
+        assert_eq!(one_program.temporal_nodes(), 1);
+    }
+
+    #[test]
+    fn auto_correct_temporal_malformed_plan_and_window_shapes_fail_typed() {
+        let now = TimelineTime::new(10, 25).expect("time");
+        let contract = auto_correct_temporal_contract(TimelineTime::ONE);
+        let grade = crate::AutoCorrectGrade::new(0.1, 0.0, 0.1, 0.1, 0.0, 35.0).expect("grade");
+        let malformed_plan = crate::auto_correct::auto_correct_temporal_plan_for_test(
+            [
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        );
+        let graph = bind_linear(
+            [crate::EffectRenderOp::AutoCorrectTemporal { grade, plan: malformed_plan }],
+            contract,
+        );
+        let error = prepare_temporal_value_program(graph, now, 0, None)
+            .expect_err("a malformed plan must fail during projection");
+        assert!(
+            matches!(
+                error,
+                EffectTemporalExecutionError::InvalidTemporalOperation { reason }
+                    if reason == "auto correct temporal plan is invalid"
+            ),
+            "{error:?}"
+        );
+
+        let plan = crate::AutoCorrectTemporalPlan::new(
+            [
+                TimelineTime::new(-1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        )
+        .expect("plan");
+        let past = TemporalValueAddress::Source(TimelineTime::new(9, 25).expect("time"));
+        let future = TemporalValueAddress::Source(TimelineTime::new(11, 25).expect("time"));
+        let valid = [Some(past), None, Some(future), None, None];
+        assert_eq!(
+            validate_auto_correct_temporal_window(&plan, &valid, 3).expect("valid window"),
+            1
+        );
+        let cases = [
+            (valid, 2_u8),
+            ([Some(past), Some(past), Some(future), None, None], 3_u8),
+            ([None, None, Some(future), None, None], 3_u8),
+            ([Some(past), None, None, None, None], 3_u8),
+            ([Some(past), None, Some(future), Some(future), None], 3_u8),
+        ];
+        for (samples, len) in cases {
+            let error = validate_auto_correct_temporal_window(&plan, &samples, len)
+                .expect_err("malformed Window/plan shape must fail typed");
+            assert!(
+                matches!(
+                    error,
+                    EffectTemporalExecutionError::InvalidGraphLiveness { .. }
+                ),
+                "{error:?}"
+            );
+        }
+        let malformed_plan = crate::auto_correct::auto_correct_temporal_plan_for_test(
+            [
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 25).expect("time"),
+                TimelineTime::ZERO,
+                TimelineTime::ZERO,
+            ],
+            3,
+        );
+        assert!(matches!(
+            validate_auto_correct_temporal_window(&malformed_plan, &valid, 3),
+            Err(EffectTemporalExecutionError::InvalidGraphLiveness { .. })
+        ));
     }
 }

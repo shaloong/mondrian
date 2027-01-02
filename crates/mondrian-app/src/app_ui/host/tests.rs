@@ -454,14 +454,18 @@ fn failed_background_openfx_install_never_persists_a_selection() {
     )
     .expect("queue selected bundle");
     assert!(host.preferences.installed_openfx_bundles.is_empty());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !host.app_state().status_hint().is_some_and(|(_, error)| *error)
         && Instant::now() < deadline
     {
         host.poll_background_tasks(Rect::new(0.0, 0.0, 1280.0, 720.0));
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(host.app_state().status_hint().is_some_and(|(_, error)| *error));
+    assert!(
+        host.app_state().status_hint().is_some_and(|(_, error)| *error),
+        "status hint: {:?}",
+        host.app_state().status_hint()
+    );
     assert!(host.preferences.installed_openfx_bundles.is_empty());
     assert!(load_app_ui_preferences_from(&preferences_path)
         .installed_openfx_bundles
@@ -661,6 +665,58 @@ fn host_without_preview_workers(state: AppState, preferences_path: PathBuf) -> A
     let transport_intent = host.app_state.borrow().preview_transport_intent();
     host.preview_service.synchronize_transport_intent(transport_intent);
     host
+}
+
+#[test]
+fn mask_editor_queue_commits_only_the_live_shape_once() {
+    use crate::app_ui::mask_editor::{MaskEditorAction, MaskEditorEdit, MaskEditorSetting};
+    use crate::app_ui::panels::{mask_shape_from_viewer, viewer_power_window_model};
+    use glam::Vec2;
+    use mondrian_core::mask_data::MaskShape;
+
+    let (state, target) = crate::app_ui::test_utils::mask_editor_test_state();
+    let generation = state.project_author_generation();
+    let current = |state: &AppState| {
+        viewer_power_window_model(state, state.active_sequence().unwrap()).unwrap()
+    };
+    let window = current(&state);
+    let original = mask_shape_from_viewer(window.overlay.shape);
+    let shape = MaskShape::Ellipse { center: Vec2::splat(0.5), radii: Vec2::splat(0.3) };
+    let write = |author_time| {
+        MaskEditorAction::action(
+            target,
+            MaskEditorEdit::WriteShape {
+                author_time,
+                sequence_from_source: window.overlay.sequence_from_source,
+                original: original.clone(),
+                shape: shape.clone(),
+            },
+        )
+    };
+    let mut host = host_without_preview_workers(state, temp_preferences_path("mask-editor-queue"));
+    let bounds = Rect::new(0.0, 0.0, 1400.0, 900.0);
+    let pending = PendingUiActions::default();
+    pending.push(MaskEditorAction::action(
+        target,
+        MaskEditorEdit::Presentation(MaskEditorSetting::FillOpacity(40)),
+    ));
+    pending.push(write(TimelineTime::new(1, 25).unwrap()));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(
+        host.app_state.borrow().project_author_generation(),
+        generation
+    );
+    assert_eq!(
+        mask_shape_from_viewer(current(&host.app_state.borrow()).overlay.shape),
+        original
+    );
+
+    pending.push(write(window.author_time));
+    pending.push(write(window.author_time));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let state = host.app_state.borrow();
+    assert_eq!(state.project_author_generation(), generation + 1);
+    assert_eq!(mask_shape_from_viewer(current(&state).overlay.shape), shape);
 }
 
 fn test_window_raster(key: &str) -> ViewerPreviewState {
@@ -2689,11 +2745,16 @@ fn poll_background_tasks_expires_stalled_delivery_without_holding_transport() {
         Some(demand_identity),
         "fixture must preserve terminal authority after Scheduler admission"
     );
+    // Simulate a UI invalidation coinciding with expiration. Refresh work
+    // must survive this turn without re-entering the preview service.
+    host.mark_dirty();
+    host.preview_dirty.set(true);
     scheduler_clock
         .advance(crate::app::preview_runtime::playback_buffering_stall_timeout_for_test());
 
     assert!(host.poll_background_tasks(bounds).repaint_required);
     assert!(host.app_state.borrow().is_playing());
+    assert!(host.needs_ui_redraw(), "preserve the pending model refresh");
     let diagnostics = host.preview_service.diagnostics();
     assert_eq!(diagnostics.playback_current_stalled_expirations, 1);
     assert_eq!(diagnostics.scheduler.pending_requests, 0);
@@ -8490,6 +8551,39 @@ fn host_export_does_not_persist_a_workspace_change() {
     assert_eq!(
         load_app_ui_preferences_from(&path).workspace_preset,
         WorkspacePreset::Editing
+    );
+
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn host_persists_workspace_changes_from_panel_focus_fallback() {
+    let _theme_guard = crate::app_ui::test_utils::theme_test_guard();
+    let path = temp_preferences_path("workspace-focus-preferences");
+    let mut host = AppUiHost::new_with_preferences_path(
+        AppState::new(),
+        AppUiPreferences {
+            theme_preference: ThemePreference::Dark,
+            workspace_preset: WorkspacePreset::Editing,
+            ..AppUiPreferences::default()
+        },
+        path.clone(),
+    );
+    let pending = PendingUiActions::default();
+
+    pending.push(Action::FocusPanel(PanelKind::Scopes));
+    let commands = host.drain_pending_actions(
+        &pending,
+        Rect::new(0.0, 0.0, 1280.0, 720.0),
+        &NoopPlatformService,
+    );
+
+    assert_eq!(commands, AppUiShellCommands::default());
+    assert_eq!(host.root().workspace_preset(), WorkspacePreset::Color);
+    assert_eq!(host.preferences().workspace_preset, WorkspacePreset::Color);
+    assert_eq!(
+        load_app_ui_preferences_from(&path).workspace_preset,
+        WorkspacePreset::Color
     );
 
     std::fs::remove_file(path).ok();

@@ -732,6 +732,11 @@ impl<'a> EffectGraphValuePlanner<'a> {
         environment: &'a EffectExecutionEnvironment,
         request: EffectGraphExecutionRequest,
     ) -> Result<Self, EffectGraphExecutionPlanError> {
+        if compiled.has_raster_growth() {
+            return Err(EffectGraphExecutionPlanError::InvalidDerivedPlan {
+                reason: "heterogeneous_planner_requires_fixed_rasters",
+            });
+        }
         validate_current_frame_graph(compiled)?;
         let source_values = compiled
             .schedule()
@@ -791,9 +796,56 @@ impl<'a> EffectGraphValuePlanner<'a> {
         })
     }
 
-    fn build(mut self) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
+    // The executable partition is contiguous in schedule order. A point op
+    // before a CPU-only dispatch must stay on CPU too: this executor has no
+    // readback step. The general value planner and whole-image GPU pipeline
+    // do not share this constraint.
+    fn build_cpu_to_gpu(
+        self,
+    ) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
         let compiled = self.compiled;
-        for node_id in compiled.schedule().ordered_nodes.iter().copied() {
+        let cpu_prefix_len = compiled
+            .schedule()
+            .ordered_nodes
+            .iter()
+            .rposition(|&id| {
+                if !compiled.node_execution_modes(id).is_some_and(|modes| {
+                    modes.contains(
+                        EffectProcessingBackend::Gpu,
+                        EffectWorkingPrecision::Float32,
+                    )
+                }) {
+                    return true;
+                }
+                // Ordinary spatial passes belong to the image pipeline. The
+                // suffix has a separate dispatch for graph-local matte feather.
+                match compiled.graph().node(id).map(|node| &node.kind) {
+                    Some(EffectGraphNodeKind::DomainEffect { op, domain_contract, .. })
+                        if crate::box_blur::MatteFeatherKernel::for_graph_op(
+                            op,
+                            *domain_contract,
+                        )
+                        .is_some() =>
+                    {
+                        false
+                    }
+                    Some(
+                        EffectGraphNodeKind::UnaryEffect { op, .. }
+                        | EffectGraphNodeKind::DomainEffect { op, .. },
+                    ) => crate::spatial_pass_for(op).is_some(),
+                    _ => false,
+                }
+            })
+            .map_or(0, |last| last + 1);
+        self.build(cpu_prefix_len)
+    }
+
+    fn build(
+        mut self,
+        cpu_prefix_len: usize,
+    ) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
+        let compiled = self.compiled;
+        for (index, node_id) in compiled.schedule().ordered_nodes.iter().copied().enumerate() {
             let node = compiled.graph().node(node_id).ok_or(
                 EffectGraphExecutionPlanError::InvalidDerivedPlan {
                     reason: "scheduled_node_missing",
@@ -803,7 +855,12 @@ impl<'a> EffectGraphValuePlanner<'a> {
                 continue;
             }
             let input_values = node.input_ids();
-            let placement = self.choose_node_placement(node_id, &input_values)?;
+            let allowed = if index < cpu_prefix_len {
+                EffectExecutionModes::CPU_F32
+            } else {
+                EffectExecutionModes::ALL
+            };
+            let placement = self.choose_node_placement(node_id, &input_values, allowed)?;
             let lane = self.environment.lanes()[placement.lane_index];
             let mut routed_by_value = HashMap::new();
             let mut routed_values = HashSet::new();
@@ -947,11 +1004,13 @@ impl<'a> EffectGraphValuePlanner<'a> {
         &mut self,
         node_id: EffectGraphNodeId,
         input_values: &[EffectGraphNodeId],
+        allowed: EffectExecutionModes,
     ) -> Result<NodePlacement, EffectGraphExecutionPlanError> {
         let modes = self
             .compiled
             .node_execution_modes(node_id)
-            .unwrap_or(EffectExecutionModes::NONE);
+            .unwrap_or(EffectExecutionModes::NONE)
+            .intersection(allowed);
         let mut has_lane = false;
         let mut best = None::<NodePlacement>;
         let environment = self.environment;
@@ -1213,7 +1272,7 @@ pub fn plan_effect_graph_value_execution(
     environment: &EffectExecutionEnvironment,
     request: EffectGraphExecutionRequest,
 ) -> Result<CompiledEffectValueExecutionPlan, EffectGraphExecutionPlanError> {
-    EffectGraphValuePlanner::new(compiled, environment, request)?.build()
+    EffectGraphValuePlanner::new(compiled, environment, request)?.build(0)
 }
 
 impl CompiledEffectGraph {
@@ -2108,6 +2167,36 @@ pub enum PreparedHeterogeneousGpuDispatch {
         /// Immutable shared qualifier semantics.
         qualifier: Arc<crate::PreparedQualifier>,
     },
+    /// Produce a single typed AlphaMask before optional graph feathering.
+    KeyMatte {
+        /// Exact semantic DomainEffect node.
+        node: EffectGraphNodeId,
+        /// Scene-linear input materialization.
+        input: EffectMaterializationId,
+        /// AlphaMask output materialization.
+        output: EffectMaterializationId,
+        /// Producer-completion dependency.
+        waits: Arc<[EffectCompletionToken]>,
+        /// Completion token proved by the selection dispatch.
+        signal: EffectCompletionToken,
+        /// Frozen colour or luminance selection.
+        producer: crate::GpuMatteSelection,
+    },
+    /// Separable feather within the AlphaMask domain.
+    MatteFeather {
+        /// Exact semantic DomainEffect node.
+        node: EffectGraphNodeId,
+        /// AlphaMask input materialization.
+        input: EffectMaterializationId,
+        /// AlphaMask output materialization.
+        output: EffectMaterializationId,
+        /// Producer-completion dependency.
+        waits: Arc<[EffectCompletionToken]>,
+        /// Completion token proved by the feather dispatch.
+        signal: EffectCompletionToken,
+        /// Shared fractional box controls.
+        kernel: crate::box_blur::MatteFeatherKernel,
+    },
     /// AlphaMask to opaque black/white working-RGB observation transform.
     MattePreview {
         /// Exact semantic DomainEffect node.
@@ -2193,6 +2282,127 @@ pub enum PreparedHeterogeneousGpuDispatch {
         /// Canonical authored alpha combination operation.
         mask_op: crate::mask::MaskOp,
     },
+    /// Sample a graph-local AlphaMask with the native Fill spatial kernel.
+    FillMatte {
+        /// Exact semantic auxiliary node.
+        node: EffectGraphNodeId,
+        /// Scene-linear input materialization.
+        input: EffectMaterializationId,
+        /// Independent alpha-mask materialization.
+        mask: EffectMaterializationId,
+        /// New scene-linear materialization on the primary grid.
+        output: EffectMaterializationId,
+        /// Producer completion dependencies in input/mask order.
+        waits: Arc<[EffectCompletionToken]>,
+        /// Completion token for the spatial draw.
+        signal: EffectCompletionToken,
+        /// Native auxiliary spatial pass with a graph-local matte.
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Sample a graph-local picture with the Channel Combiner spatial kernel.
+    ChannelCombinerLayer {
+        /// Exact semantic auxiliary node.
+        node: EffectGraphNodeId,
+        /// Scene-linear input materialization.
+        input: EffectMaterializationId,
+        /// Independent scene-linear source materialization.
+        auxiliary: EffectMaterializationId,
+        /// New scene-linear materialization on the primary grid.
+        output: EffectMaterializationId,
+        /// Producer completions in primary/auxiliary order.
+        waits: Arc<[EffectCompletionToken]>,
+        /// Completion token for the spatial draw.
+        signal: EffectCompletionToken,
+        /// Native auxiliary spatial pass with a graph-local picture.
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Set primary coverage using a graph-local picture.
+    SetMatte {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Remap the primary using a graph-local picture.
+    DisplacementMap {
+        /// Exact semantic auxiliary node.
+        node: EffectGraphNodeId,
+        /// Scene-linear input materialization.
+        input: EffectMaterializationId,
+        /// Independent scene-linear map materialization.
+        auxiliary: EffectMaterializationId,
+        /// New scene-linear materialization on the primary grid.
+        output: EffectMaterializationId,
+        /// Producer completions in primary/map order.
+        waits: Arc<[EffectCompletionToken]>,
+        /// Completion token for the spatial draw.
+        signal: EffectCompletionToken,
+        /// Fixed-grid native displacement pass.
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Refract the primary through a graph-local height source.
+    GlassMap {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Blur the primary using a graph-local direction map.
+    VectorBlurMap {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Defocus the primary using a graph-local focus map.
+    CameraLensBlurMap {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Use original numeric media samples without interpreting them as color.
+    DataPlane {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Project the primary using a graph-local reflection map.
+    SurfaceProjection {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
+    /// Illuminate the primary using a graph-local bump map.
+    LightingEffectsMap {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
     /// Combine two AlphaMask-domain materializations.
     MaskCombine {
         node: EffectGraphNodeId,
@@ -2201,7 +2411,7 @@ pub enum PreparedHeterogeneousGpuDispatch {
         output: EffectMaterializationId,
         waits: Arc<[EffectCompletionToken]>,
         signal: EffectCompletionToken,
-        mask_op: crate::mask::MaskOp,
+        mask_op: crate::MaskCombineMode,
     },
     /// Mix base/graded working RGB through an AlphaMask-domain materialization.
     MatteMix {
@@ -2209,6 +2419,26 @@ pub enum PreparedHeterogeneousGpuDispatch {
         base: EffectMaterializationId,
         graded: EffectMaterializationId,
         matte: EffectMaterializationId,
+        amount: f32,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+    },
+    /// Compare two device-resident pictures inside a source-pixel window.
+    PreviewWindow {
+        node: EffectGraphNodeId,
+        original: EffectMaterializationId,
+        processed: EffectMaterializationId,
+        window: crate::EffectPreviewWindow,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+    },
+    /// Annotate the accepted sample windows on their decoded texture.
+    GrainSampleBoxes {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        boxes: Arc<crate::grain_calibration::GrainSampleBoxes>,
         output: EffectMaterializationId,
         waits: Arc<[EffectCompletionToken]>,
         signal: EffectCompletionToken,
@@ -2221,13 +2451,27 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { output, .. }
             | Self::Qualifier { output, .. }
+            | Self::KeyMatte { output, .. }
+            | Self::MatteFeather { output, .. }
             | Self::MattePreview { output, .. }
             | Self::Copy { output, .. }
             | Self::Blend { output, .. }
             | Self::MultiInput { output, .. }
             | Self::Mask { output, .. }
+            | Self::FillMatte { output, .. }
+            | Self::ChannelCombinerLayer { output, .. }
+            | Self::SetMatte { output, .. }
+            | Self::DisplacementMap { output, .. }
+            | Self::GlassMap { output, .. }
+            | Self::VectorBlurMap { output, .. }
+            | Self::CameraLensBlurMap { output, .. }
+            | Self::DataPlane { output, .. }
+            | Self::SurfaceProjection { output, .. }
+            | Self::LightingEffectsMap { output, .. }
             | Self::MaskCombine { output, .. }
-            | Self::MatteMix { output, .. } => *output,
+            | Self::MatteMix { output, .. }
+            | Self::PreviewWindow { output, .. }
+            | Self::GrainSampleBoxes { output, .. } => *output,
         }
     }
 
@@ -2236,13 +2480,27 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { waits, .. }
             | Self::Qualifier { waits, .. }
+            | Self::KeyMatte { waits, .. }
+            | Self::MatteFeather { waits, .. }
             | Self::MattePreview { waits, .. }
             | Self::Copy { waits, .. }
             | Self::Blend { waits, .. }
             | Self::MultiInput { waits, .. }
             | Self::Mask { waits, .. }
+            | Self::FillMatte { waits, .. }
+            | Self::ChannelCombinerLayer { waits, .. }
+            | Self::SetMatte { waits, .. }
+            | Self::DisplacementMap { waits, .. }
+            | Self::GlassMap { waits, .. }
+            | Self::VectorBlurMap { waits, .. }
+            | Self::CameraLensBlurMap { waits, .. }
+            | Self::DataPlane { waits, .. }
+            | Self::SurfaceProjection { waits, .. }
+            | Self::LightingEffectsMap { waits, .. }
             | Self::MaskCombine { waits, .. }
-            | Self::MatteMix { waits, .. } => waits,
+            | Self::MatteMix { waits, .. }
+            | Self::PreviewWindow { waits, .. }
+            | Self::GrainSampleBoxes { waits, .. } => waits,
         }
     }
 
@@ -2251,13 +2509,27 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { signal, .. }
             | Self::Qualifier { signal, .. }
+            | Self::KeyMatte { signal, .. }
+            | Self::MatteFeather { signal, .. }
             | Self::MattePreview { signal, .. }
             | Self::Copy { signal, .. }
             | Self::Blend { signal, .. }
             | Self::MultiInput { signal, .. }
             | Self::Mask { signal, .. }
+            | Self::FillMatte { signal, .. }
+            | Self::ChannelCombinerLayer { signal, .. }
+            | Self::SetMatte { signal, .. }
+            | Self::DisplacementMap { signal, .. }
+            | Self::GlassMap { signal, .. }
+            | Self::VectorBlurMap { signal, .. }
+            | Self::CameraLensBlurMap { signal, .. }
+            | Self::DataPlane { signal, .. }
+            | Self::SurfaceProjection { signal, .. }
+            | Self::LightingEffectsMap { signal, .. }
             | Self::MaskCombine { signal, .. }
-            | Self::MatteMix { signal, .. } => *signal,
+            | Self::MatteMix { signal, .. }
+            | Self::PreviewWindow { signal, .. }
+            | Self::GrainSampleBoxes { signal, .. } => *signal,
         }
     }
 
@@ -2265,13 +2537,27 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { nodes, .. } => output.extend(nodes.iter().copied()),
             Self::Qualifier { node, .. }
+            | Self::KeyMatte { node, .. }
+            | Self::MatteFeather { node, .. }
             | Self::MattePreview { node, .. }
             | Self::Copy { node, .. }
             | Self::Blend { node, .. }
             | Self::MultiInput { node, .. }
             | Self::Mask { node, .. }
+            | Self::FillMatte { node, .. }
+            | Self::ChannelCombinerLayer { node, .. }
+            | Self::SetMatte { node, .. }
+            | Self::DisplacementMap { node, .. }
+            | Self::GlassMap { node, .. }
+            | Self::VectorBlurMap { node, .. }
+            | Self::CameraLensBlurMap { node, .. }
+            | Self::DataPlane { node, .. }
+            | Self::SurfaceProjection { node, .. }
+            | Self::LightingEffectsMap { node, .. }
             | Self::MaskCombine { node, .. }
-            | Self::MatteMix { node, .. } => output.push(*node),
+            | Self::MatteMix { node, .. }
+            | Self::PreviewWindow { node, .. }
+            | Self::GrainSampleBoxes { node, .. } => output.push(*node),
         }
     }
 
@@ -2282,7 +2568,10 @@ impl PreparedHeterogeneousGpuDispatch {
         match self {
             Self::PointChain { input, .. }
             | Self::Qualifier { input, .. }
+            | Self::KeyMatte { input, .. }
+            | Self::MatteFeather { input, .. }
             | Self::MattePreview { input, .. }
+            | Self::GrainSampleBoxes { input, .. }
             | Self::Copy { input, .. } => visit(*input)?,
             Self::Blend { base, overlay, .. } => {
                 visit(*base)?;
@@ -2293,7 +2582,17 @@ impl PreparedHeterogeneousGpuDispatch {
                     visit(input)?;
                 }
             }
-            Self::Mask { input, mask, .. } => {
+            Self::Mask { input, mask, .. }
+            | Self::FillMatte { input, mask, .. }
+            | Self::ChannelCombinerLayer { input, auxiliary: mask, .. }
+            | Self::SetMatte { input, auxiliary: mask, .. }
+            | Self::DisplacementMap { input, auxiliary: mask, .. }
+            | Self::GlassMap { input, auxiliary: mask, .. }
+            | Self::VectorBlurMap { input, auxiliary: mask, .. }
+            | Self::CameraLensBlurMap { input, auxiliary: mask, .. }
+            | Self::DataPlane { input, auxiliary: mask, .. }
+            | Self::SurfaceProjection { input, auxiliary: mask, .. }
+            | Self::LightingEffectsMap { input, auxiliary: mask, .. } => {
                 visit(*input)?;
                 visit(*mask)?;
             }
@@ -2305,6 +2604,10 @@ impl PreparedHeterogeneousGpuDispatch {
                 visit(*base)?;
                 visit(*graded)?;
                 visit(*matte)?;
+            }
+            Self::PreviewWindow { original, processed, .. } => {
+                visit(*original)?;
+                visit(*processed)?;
             }
         }
         Ok(())
@@ -2566,6 +2869,75 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// A bound custom Float32 processor failed without publishing staged pixels.
     #[error(transparent)]
     CustomProcessor(#[from] crate::EffectExecutionError),
+    /// Mask Path Stroke layout preparation or application failed.
+    #[error(transparent)]
+    MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
+    /// Particle layout preparation or application failed.
+    #[error(transparent)]
+    ParticleSystem(crate::particle_system::ParticleError),
+    /// The point overlay did not fit the raster or its execution budget.
+    #[error(transparent)]
+    PointTrails(crate::point_trails::PointTrailsError),
+    /// A bounded motion resampling map could not be applied.
+    #[error(transparent)]
+    MotionWarp(crate::motion_warp::MotionWarpError),
+    /// A frozen named OCIO processor failed.
+    #[error(transparent)]
+    OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    /// Auto Correct admission or Float32 frame execution failed.
+    #[error(transparent)]
+    AutoCorrect(crate::AutoCorrectError),
+    /// Shadow/Highlight admission or Float32 frame execution failed.
+    #[error(transparent)]
+    ShadowHighlight(crate::ShadowHighlightError),
+    /// Paint Bucket admission or Float32 frame execution failed.
+    #[error(transparent)]
+    PaintBucket(crate::PaintBucketError),
+    /// Pixel Burst admission or Float32 frame execution failed.
+    #[error(transparent)]
+    PixelBurst(crate::PixelBurstError),
+    /// Sphere Grid admission or Float32 frame execution failed.
+    #[error(transparent)]
+    SphereGrid(crate::SphereGridError),
+    /// Plasma admission or Float32 frame execution failed.
+    #[error(transparent)]
+    Plasma(crate::PlasmaError),
+    /// ContourLights admission or Float32 frame execution failed.
+    #[error(transparent)]
+    ContourLights(crate::ContourLightsError),
+    /// A Glass node failed while producing its complete CPU materialization.
+    #[error("heterogeneous Glass execution failed: {0:?}")]
+    Glass(crate::EffectFloatExecutionError),
+    /// A Vector Blur node failed while producing its complete CPU materialization.
+    #[error("heterogeneous Vector Blur execution failed: {0:?}")]
+    VectorBlur(crate::EffectFloatExecutionError),
+    /// A Camera Lens Blur node could not materialize its Float32 output.
+    #[error("heterogeneous Camera Lens Blur execution failed: {0:?}")]
+    CameraLensBlur(crate::EffectFloatExecutionError),
+    /// A environment projection node could not materialize its Float32 output.
+    #[error("heterogeneous environment projection execution failed: {0:?}")]
+    EnvironmentMap(crate::EffectFloatExecutionError),
+    /// A surface projection node could not materialize its Float32 output.
+    #[error("heterogeneous surface projection execution failed: {0:?}")]
+    SurfaceMap(crate::EffectFloatExecutionError),
+    /// A Lighting Effects node could not materialize its Float32 output.
+    #[error("heterogeneous Lighting Effects execution failed: {0:?}")]
+    LightingEffects(crate::EffectFloatExecutionError),
+    /// An Advanced Lightning node could not materialize its Float32 output.
+    #[error("heterogeneous Advanced Lightning execution failed: {0:?}")]
+    AdvancedLightning(crate::EffectFloatExecutionError),
+    /// The Paint node could not produce a full Float32 raster.
+    #[error("heterogeneous Paint execution failed: {0:?}")]
+    Paint(crate::EffectFloatExecutionError),
+    /// The Liquify node could not produce a full Float32 raster.
+    #[error("heterogeneous Liquify execution failed: {0:?}")]
+    Liquify(crate::EffectFloatExecutionError),
+    /// The repair node could not produce a full Float32 raster.
+    #[error("heterogeneous Dead Pixel Fixer execution failed: {0:?}")]
+    DeadPixelFixer(crate::EffectFloatExecutionError),
+    /// Film Damage could not prepare its complete output raster.
+    #[error("heterogeneous Film Damage execution failed: {0:?}")]
+    FilmDamage(crate::EffectFloatExecutionError),
     /// The selected graph route is valid but outside the executable vertical slice.
     #[error(
         "effect heterogeneous route is not the supported CPU-F32 DAG to GPU-F32 DAG-suffix shape: {reason}"
@@ -2643,6 +3015,8 @@ pub enum PreparedHeterogeneousEffectWorkError {
     #[error("heterogeneous CPU input size overflowed")]
     InputSizeOverflow,
 }
+
+crate::adjustment::impl_render_op_error!(PreparedHeterogeneousEffectWorkError);
 
 impl PreparedHeterogeneousEffectWorkError {
     pub fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
@@ -2857,6 +3231,51 @@ fn hash_effect_operation_shape(
         EffectGraphNodeKind::MultiInput { .. } => hasher.update([6]),
         EffectGraphNodeKind::MaskCombine { .. } => hasher.update([7]),
         EffectGraphNodeKind::MatteMix { .. } => hasher.update([8]),
+        EffectGraphNodeKind::PreviewWindow { .. } => hasher.update([11]),
+        EffectGraphNodeKind::GrainSampleBoxes { .. } => hasher.update([12]),
+        EffectGraphNodeKind::AuxiliaryEffect {
+            op: op @ EffectRenderOp::Fill { .. },
+            role: crate::AuxiliaryRole::Matte,
+            sampling,
+            output_matte,
+            ..
+        }
+        | EffectGraphNodeKind::AuxiliaryEffect {
+            op: op @ (EffectRenderOp::ChannelCombiner { .. } | EffectRenderOp::SetMatte { .. }),
+            role: crate::AuxiliaryRole::Layer,
+            sampling,
+            output_matte,
+            ..
+        }
+        | EffectGraphNodeKind::AuxiliaryEffect {
+            op:
+                op @ (EffectRenderOp::DisplacementMap { .. }
+                | EffectRenderOp::Glass { .. }
+                | EffectRenderOp::VectorBlur { .. }
+                | EffectRenderOp::CameraLensBlur { .. }
+                | EffectRenderOp::DepthBlur { .. }
+                | EffectRenderOp::MultiIdMatte { .. }
+                | crate::EffectRenderOp::DataMatte { .. }
+                | EffectRenderOp::ChannelExtract { .. }
+                | EffectRenderOp::AmbientOcclusion { .. }
+                | EffectRenderOp::FieldDepth { .. }
+                | EffectRenderOp::EnvironmentMap { .. }
+                | EffectRenderOp::SurfaceMap { .. }
+                | EffectRenderOp::LightingEffects { .. }),
+            role: crate::AuxiliaryRole::Map,
+            sampling,
+            output_matte,
+            ..
+        } => {
+            let (mapping, filter, out_of_bounds) = sampling.identity_codes();
+            hasher.update([
+                if *output_matte { 10 } else { 9 },
+                effect_operation_shape_tag(op),
+                mapping,
+                filter,
+                out_of_bounds,
+            ]);
+        }
         EffectGraphNodeKind::Source | EffectGraphNodeKind::CustomSource { .. } => {
             return Err(
                 PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
@@ -2864,34 +3283,21 @@ fn hash_effect_operation_shape(
                 },
             );
         }
+        EffectGraphNodeKind::ExternalInput { .. }
+        | EffectGraphNodeKind::MultiSource { .. }
+        | EffectGraphNodeKind::AuxiliaryEffect { .. } => {
+            return Err(
+                PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                    reason: "shape_identity_contains_auxiliary_input",
+                },
+            );
+        }
     };
     Ok(())
 }
 
-const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8 {
-    match operation {
-        EffectRenderOp::ColorAdjust { .. } => 1,
-        EffectRenderOp::GaussianBlur { .. } => 2,
-        EffectRenderOp::Sharpen { .. } => 3,
-        EffectRenderOp::Vignette { .. } => 4,
-        EffectRenderOp::ChromaticAberration { .. } => 5,
-        EffectRenderOp::Grain { .. } => 6,
-        EffectRenderOp::TemporalFrameBlend { .. } => 7,
-        EffectRenderOp::Lut3D { .. } => 8,
-        EffectRenderOp::Custom { .. } => 9,
-        EffectRenderOp::Crop { .. } => 10,
-        EffectRenderOp::WhiteBalance { .. } => 11,
-        EffectRenderOp::Primaries { .. } => 12,
-        EffectRenderOp::HdrGrading { .. } => 19,
-        EffectRenderOp::AscCdl { .. } => 13,
-        EffectRenderOp::ColorCurves { .. } => 14,
-        EffectRenderOp::Qualifier { .. } => 15,
-        EffectRenderOp::MattePreview { .. } => 16,
-        EffectRenderOp::GamutCompression { .. } => 17,
-        EffectRenderOp::HighlightRecovery { .. } => 18,
-        EffectRenderOp::HueSaturationLightness { .. } => 20,
-        EffectRenderOp::ChromaKey { .. } => 21,
-    }
+pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8 {
+    operation.shape_tag()
 }
 
 /// Reusable exact CPU-DAG-prefix/GPU-DAG-suffix work prepared from one compiled graph.
@@ -2926,11 +3332,9 @@ impl PreparedHeterogeneousEffectWork {
         environment: &EffectExecutionEnvironment,
         request: EffectGraphExecutionRequest,
     ) -> Result<Self, PreparedHeterogeneousEffectWorkError> {
-        let plan = Arc::new(plan_effect_graph_value_execution(
-            &compiled,
-            environment,
-            request,
-        )?);
+        let plan = Arc::new(
+            EffectGraphValuePlanner::new(&compiled, environment, request)?.build_cpu_to_gpu()?,
+        );
         let input_lane = lane_by_id(environment, request.input_residency.lane).ok_or(
             PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
                 reason: "input_lane_missing_after_planning",
@@ -3750,6 +4154,183 @@ fn execute_cpu_dag_prefix(
             .collect::<Result<Vec<_>, _>>()?;
 
         let output = match node.kind {
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::AdvancedLightning { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::AdvancedLightning { grade },
+                ..
+            } => {
+                let source = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::advanced_lightning::apply_advanced_lightning_controlled(
+                    source,
+                    extent.into(),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::AdvancedLightning)?
+            }
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Paint { grade }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Paint { grade }, .. } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result =
+                    crate::paint::execute_paint_node(primary, extent.into(), &grade, control);
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::Paint)?
+            }
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Liquify { grade }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Liquify { grade }, .. } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result =
+                    crate::liquify::execute_liquify_node(primary, extent.into(), &grade, control);
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::Liquify)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::DeadPixelFixer { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::DeadPixelFixer { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::dead_pixel_fixer::execute_dead_pixel_node(
+                    primary,
+                    extent.into(),
+                    &grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::DeadPixelFixer)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::FilmDamage { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::FilmDamage { grade }, ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::film_damage::apply_film_damage_controlled(
+                    primary,
+                    extent.into(),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::FilmDamage)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::CameraLensBlur { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::CameraLensBlur { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::camera_lens_blur::execute_lens_blur_node(
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::environment_map::apply_environment_map_controlled(
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::EnvironmentMap)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::SurfaceMap { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::SurfaceMap { grade }, ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::surface_map::apply_surface_map_controlled(
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::SurfaceMap)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::LightingEffects { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::LightingEffects { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::lighting_effects::apply_lighting_effects_controlled(
+                    primary,
+                    extent.into(),
+                    None,
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::LightingEffects)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::VectorBlur { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::VectorBlur { grade }, ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::vector_blur::execute_vector_blur_node(
+                    primary,
+                    extent.into(),
+                    None,
+                    grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::VectorBlur)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::Glass { grade, lighting, projection },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::glass::execute_glass_node(
+                    primary,
+                    grade,
+                    lighting.as_deref(),
+                    projection,
+                    extent.into(),
+                    None,
+                    dispatch.node,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::Glass)?
+            }
             EffectGraphNodeKind::UnaryEffect { op, .. }
             | EffectGraphNodeKind::DomainEffect { op, .. } => {
                 let mut output = take_single_cpu_input(&mut inputs, dispatch.node)?;
@@ -3876,10 +4457,12 @@ fn execute_cpu_dag_prefix(
                         crate::EffectAlphaConsumer::StraightCoverageOperation,
                         &mut || heterogeneous_processor_checkpoint(control, generation),
                     )?;
+                    let sampling = output.sampling();
                     apply_render_op_f32_controlled(
                         output.allocation_mut(),
                         extent.width(),
                         extent.height(),
+                        sampling,
                         &op,
                         frame_seed,
                         &mut || heterogeneous_processor_checkpoint(control, generation),
@@ -3947,7 +4530,7 @@ fn execute_cpu_dag_prefix(
                     crate::EffectAlphaConsumer::AlphaMask,
                     &mut || heterogeneous_processor_checkpoint(control, generation),
                 )?;
-                output.ensure_same_sampling(mask.sampling())?;
+                output.ensure_same_grid(mask.view())?;
                 apply_alpha_mask_f32_region_controlled(
                     &mut output,
                     &mask,
@@ -3986,13 +4569,13 @@ fn execute_cpu_dag_prefix(
                     crate::EffectAlphaConsumer::AlphaMask,
                     &mut || heterogeneous_processor_checkpoint(control, generation),
                 )?;
-                left.ensure_same_sampling(right.sampling())?;
+                left.ensure_same_grid(right.view())?;
                 combine_alpha_masks_f32_controlled(&mut left, &right, mask_op, &mut || {
                     heterogeneous_processor_checkpoint(control, generation)
                 })?;
                 left
             }
-            EffectGraphNodeKind::MatteMix { .. } => {
+            EffectGraphNodeKind::MatteMix { amount, .. } => {
                 if inputs.len() != 3 {
                     return Err(PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
                         node: dispatch.node,
@@ -4030,12 +4613,54 @@ fn execute_cpu_dag_prefix(
                     crate::EffectAlphaConsumer::AlphaMask,
                     &mut || heterogeneous_processor_checkpoint(control, generation),
                 )?;
-                base.ensure_same_sampling(graded.sampling())?;
-                base.ensure_same_sampling(matte.sampling())?;
-                matte_mix_f32_controlled(&mut base, &graded, &matte, &mut || {
+                base.ensure_same_grid(graded.view())?;
+                base.ensure_same_grid(matte.view())?;
+                matte_mix_f32_controlled(&mut base, &graded, &matte, amount, &mut || {
                     heterogeneous_processor_checkpoint(control, generation)
                 })?;
                 base
+            }
+            EffectGraphNodeKind::PreviewWindow { window, .. } => {
+                let invalid =
+                    PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix { node: dispatch.node };
+                let [original, processed] = <[_; 2]>::try_from(inputs).map_err(|_| invalid)?;
+                let mut checkpoint = || heterogeneous_processor_checkpoint(control, generation);
+                let mut original = crate::materialize_finite_coverage_controlled(
+                    original,
+                    crate::EffectAlphaConsumer::AlphaMask,
+                    &mut checkpoint,
+                )?;
+                let processed = crate::materialize_finite_coverage_controlled(
+                    processed,
+                    crate::EffectAlphaConsumer::AlphaMask,
+                    &mut checkpoint,
+                )?;
+                original.ensure_same_grid(processed.view())?;
+                let region = original.extent().full_frame_roi();
+                let sampling = original.sampling();
+                window.apply(&mut original, &processed, region, sampling, &mut checkpoint)?;
+                original
+            }
+            EffectGraphNodeKind::GrainSampleBoxes { placement, .. } => {
+                let invalid = || PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                    node: dispatch.node,
+                };
+                let boxes = placement.boxes().ok_or_else(invalid)?;
+                let [input] = <[_; 1]>::try_from(inputs).map_err(|_| invalid())?;
+                if input.extent() != boxes.extent() {
+                    return Err(PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    });
+                }
+                let mut checkpoint = || heterogeneous_processor_checkpoint(control, generation);
+                let mut frame = crate::materialize_finite_coverage_controlled(
+                    input,
+                    crate::EffectAlphaConsumer::AlphaMask,
+                    &mut checkpoint,
+                )?;
+                let roi = frame.extent().full_frame_roi();
+                boxes.apply(&mut frame, roi, &mut checkpoint)?;
+                frame
             }
             EffectGraphNodeKind::MultiInput { blend_mode, opacity, .. } => {
                 if inputs.is_empty() {
@@ -4087,7 +4712,256 @@ fn execute_cpu_dag_prefix(
                     output,
                 )?
             }
-            EffectGraphNodeKind::Source | EffectGraphNodeKind::CustomSource { .. } => {
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op:
+                    EffectRenderOp::CameraLensBlur { grade }
+                    | EffectRenderOp::DepthBlur { grade: crate::DepthBlurGrade { kernel: grade, .. } },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::camera_lens_blur::execute_lens_blur_node(
+                    primary,
+                    extent.into(),
+                    Some((raster, sampling)),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::EnvironmentMap { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::environment_map::apply_environment_map_controlled(
+                    primary,
+                    extent.into(),
+                    Some((raster, sampling)),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::EnvironmentMap)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::SurfaceMap { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::surface_map::apply_surface_map_controlled(
+                    primary,
+                    extent.into(),
+                    Some((raster, sampling)),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::SurfaceMap)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::LightingEffects { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::lighting_effects::apply_lighting_effects_controlled(
+                    primary,
+                    extent.into(),
+                    Some((raster, sampling)),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::LightingEffects)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::VectorBlur { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::vector_blur::execute_vector_blur_node(
+                    primary,
+                    extent.into(),
+                    Some((raster, sampling)),
+                    grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::VectorBlur)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::Glass { grade, lighting, projection },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::glass::execute_glass_node(
+                    primary,
+                    grade,
+                    lighting.as_deref(),
+                    projection,
+                    extent.into(),
+                    Some((raster, sampling)),
+                    dispatch.node,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::Glass)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: op @ EffectRenderOp::Fill { .. },
+                role: crate::AuxiliaryRole::Matte,
+                sampling,
+                output_matte,
+                ..
+            }
+            | EffectGraphNodeKind::AuxiliaryEffect {
+                op:
+                    op @ (EffectRenderOp::ChannelCombiner { .. }
+                    | EffectRenderOp::SetMatte { .. }
+                    | EffectRenderOp::DifferenceMatte { .. }
+                    | EffectRenderOp::Blend { .. }
+                    | EffectRenderOp::CompoundArithmetic { .. }),
+                role: crate::AuxiliaryRole::Layer,
+                sampling,
+                output_matte,
+                ..
+            }
+            | EffectGraphNodeKind::AuxiliaryEffect {
+                op:
+                    op @ (EffectRenderOp::DisplacementMap { .. }
+                    | EffectRenderOp::CompoundBlur { .. }
+                    | EffectRenderOp::MultiIdMatte { .. }
+                    | crate::EffectRenderOp::DataMatte { .. }
+                    | EffectRenderOp::ChannelExtract { .. }
+                    | EffectRenderOp::AmbientOcclusion { .. }
+                    | EffectRenderOp::FieldDepth { .. }
+                    | EffectRenderOp::Texturize { .. }),
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                output_matte,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                if !output_matte {
+                    primary.ensure_same_grid(auxiliary.view())?;
+                }
+                let mut primary = crate::materialize_finite_coverage_controlled(
+                    primary,
+                    crate::EffectAlphaConsumer::StraightCoverageOperation,
+                    &mut || heterogeneous_processor_checkpoint(control, generation),
+                )?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let mut checkpoint = || heterogeneous_processor_checkpoint(control, generation);
+                let supported = if output_matte && let EffectRenderOp::SetMatte { grade } = op {
+                    let width = extent.width();
+                    let height = extent.height();
+                    let produced = crate::set_matte::apply_set_matte_auxiliary_region_controlled(
+                        primary.allocation_mut(),
+                        crate::adjustment::EffectRasterRegion::new(
+                            width, height, 0, 0, width, height,
+                        ),
+                        raster,
+                        grade,
+                        sampling,
+                        true,
+                        &mut checkpoint,
+                    )?;
+                    primary.set_format_after_write(
+                        primary.format().with_domain(EffectColorDomain::AlphaMask),
+                    );
+                    produced
+                } else {
+                    crate::auxiliary::apply_auxiliary_effect_f32(
+                        primary.allocation_mut(),
+                        extent.width(),
+                        extent.height(),
+                        &op,
+                        raster,
+                        sampling,
+                        &mut checkpoint,
+                    )?
+                };
+                if !supported {
+                    return Err(
+                        PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation {
+                            node: dispatch.node,
+                        },
+                    );
+                }
+                primary
+            }
+            EffectGraphNodeKind::Source
+            | EffectGraphNodeKind::CustomSource { .. }
+            | EffectGraphNodeKind::ExternalInput { .. }
+            | EffectGraphNodeKind::MultiSource { .. }
+            | EffectGraphNodeKind::AuxiliaryEffect { .. } => {
                 return Err(
                     PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation {
                         node: dispatch.node,
@@ -4392,7 +5266,15 @@ fn cpu_prefix_working_bytes(
             .checked_add(scratch_frames.max(usize::from(is_mask_source)))
             .and_then(|frames| frames.checked_mul(frame_bytes))
             .ok_or(PreparedHeterogeneousEffectWorkError::InputSizeOverflow)?;
-        reservations.push(node_peak);
+        let tile_scratch = match &node.kind {
+            EffectGraphNodeKind::UnaryEffect { op, .. }
+            | EffectGraphNodeKind::DomainEffect { op, .. }
+            | EffectGraphNodeKind::AuxiliaryEffect { op, .. } => {
+                crate::adjustment::render_op_tile_scratch_bytes(op, extent.width(), extent.height())
+            }
+            _ => 0,
+        };
+        reservations.push(node_peak.saturating_add(tile_scratch));
         if is_mask_source {
             live_frames = live_frames
                 .checked_add(1)
@@ -4426,7 +5308,10 @@ fn cpu_prefix_working_bytes(
     let peak = frame_bytes
         .checked_mul(peak_owned_frames)
         .ok_or(PreparedHeterogeneousEffectWorkError::InputSizeOverflow)?;
-    Ok((peak, reservations))
+    Ok((
+        peak.max(reservations.iter().copied().max().unwrap_or(0)),
+        reservations,
+    ))
 }
 
 fn prepare_gpu_suffix(
@@ -4590,20 +5475,24 @@ fn prepare_gpu_suffix(
                 | EffectGpuPlanBlocker::NonPreservingColorDomain { .. }
                 | EffectGpuPlanBlocker::UnsupportedColorDomainPlan { .. }
                 | EffectGpuPlanBlocker::UnsupportedOperation { .. },
-            ) => gpu_dispatches
-                .iter()
-                .map(|(node_id, inputs, output, waits, signal)| {
-                    let node = compiled.graph().node(*node_id).ok_or(
-                        PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
-                            reason: "gpu_partition_node_missing",
-                        },
-                    )?;
-                    match &node.kind {
-                        EffectGraphNodeKind::DomainEffect {
-                            op: EffectRenderOp::Qualifier { qualifier },
-                            domain_contract,
-                            ..
-                        } => {
+            ) => {
+                gpu_dispatches
+                    .iter()
+                    .map(|(node_id, inputs, output, waits, signal)| {
+                        let node = compiled.graph().node(*node_id).ok_or(
+                            PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                reason: "gpu_partition_node_missing",
+                            },
+                        )?;
+                        let key_matte = match &node.kind {
+                            EffectGraphNodeKind::DomainEffect { op, domain_contract, .. } =>
+                                crate::GpuMatteSelection::for_graph_op(op, *domain_contract),
+                            _ => None,
+                        };
+                        match &node.kind {
+                        EffectGraphNodeKind::DomainEffect { op, domain_contract, .. }
+                            if key_matte.is_some() || matches!(op, EffectRenderOp::Qualifier { .. }) =>
+                        {
                             if inputs.len() != 1 {
                                 return Err(
                                     PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
@@ -4643,6 +5532,21 @@ fn prepare_gpu_suffix(
                                     },
                                 );
                             }
+                            if let Some(producer) = key_matte {
+                                return Ok(PreparedHeterogeneousGpuDispatch::KeyMatte {
+                                    node: *node_id,
+                                    input: inputs[0],
+                                    output: *output,
+                                    waits: Arc::clone(waits),
+                                    signal: *signal,
+                                    producer,
+                                });
+                            }
+                            let EffectRenderOp::Qualifier { qualifier } = op else {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_selection_kernel_unavailable",
+                                });
+                            };
                             Ok(PreparedHeterogeneousGpuDispatch::Qualifier {
                                 node: *node_id,
                                 input: inputs[0],
@@ -4650,6 +5554,39 @@ fn prepare_gpu_suffix(
                                 waits: Arc::clone(waits),
                                 signal: *signal,
                                 qualifier: Arc::clone(qualifier),
+                            })
+                        }
+                        EffectGraphNodeKind::DomainEffect {
+                            op: op @ EffectRenderOp::BoxBlur { .. },
+                            domain_contract,
+                            ..
+                        } if *domain_contract == crate::box_blur::MATTE_FEATHER_DOMAIN => {
+                            let kernel = crate::box_blur::MatteFeatherKernel::for_graph_op(op, *domain_contract)
+                                .ok_or(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_matte_feather_kernel_unavailable",
+                                })?;
+                            let [input] = inputs.as_ref() else {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_matte_feather_dispatch_input_arity",
+                                });
+                            };
+                            let alpha_mask = EffectValueFormat::new(
+                                EffectWorkingPrecision::Float32,
+                                EffectColorDomain::AlphaMask,
+                                mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            );
+                            if [input, output].into_iter().any(|id|
+                                plan.materialization(*id)
+                                    .and_then(|value| value.residency().format().exact_format())
+                                    != Some(alpha_mask)
+                            ) {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_matte_feather_dispatch_domain_mismatch",
+                                });
+                            }
+                            Ok(PreparedHeterogeneousGpuDispatch::MatteFeather {
+                                node: *node_id, input: *input, output: *output, waits: Arc::clone(waits),
+                                signal: *signal, kernel,
                             })
                         }
                         EffectGraphNodeKind::DomainEffect {
@@ -4744,6 +5681,235 @@ fn prepare_gpu_suffix(
                                 blend_mode: *blend_mode,
                             })
                         }
+                        EffectGraphNodeKind::AuxiliaryEffect {
+                            op, role, sampling, output_matte, ..
+                        } => {
+                            let pass = crate::gpu_pipeline::lower_auxiliary_spatial_pass(
+                                op, *role, *sampling, None, *output_matte,
+                            )
+                            .ok_or(
+                                PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_auxiliary_dispatch_kernel_unavailable",
+                                },
+                            )?;
+                            let [input, auxiliary] = inputs.as_ref() else {
+                                return Err(
+                                    PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                        reason: "gpu_auxiliary_dispatch_input_arity",
+                                    },
+                                );
+                            };
+                            let format = |id| {
+                                plan.materialization(id)
+                                    .and_then(|value| value.residency().format().exact_format())
+                            };
+                            let exact = |domain| {
+                                EffectValueFormat::new(
+                                    EffectWorkingPrecision::Float32,
+                                    domain,
+                                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                                )
+                            };
+                            let scene_linear = exact(EffectColorDomain::SceneLinearRgb);
+                            let output_format = if *output_matte {
+                                exact(EffectColorDomain::AlphaMask)
+                            } else {
+                                scene_linear
+                            };
+                            let auxiliary_format = match role {
+                                crate::AuxiliaryRole::Matte => exact(EffectColorDomain::AlphaMask),
+                                crate::AuxiliaryRole::RegisteredLayer | crate::AuxiliaryRole::Layer | crate::AuxiliaryRole::Map => {
+                                    scene_linear
+                                }
+                            };
+                            if format(*input) != Some(scene_linear)
+                                || format(*auxiliary) != Some(auxiliary_format)
+                                || format(*output) != Some(output_format)
+                            {
+                                return Err(
+                                    PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                        reason: "gpu_auxiliary_dispatch_domain_mismatch",
+                                    },
+                                );
+                            }
+                            Ok(match pass {
+                                crate::EffectGpuSpatialPass::FillMatte { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::FillMatte {
+                                        node: *node_id,
+                                        input: *input,
+                                        mask: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::ChannelCombinerLayer { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::SetMatte { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::SetMatte {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::DisplacementMap { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::DisplacementMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::DifferenceMatte { .. } => {
+                                    // The shared picture-and-auxiliary dispatch shape:
+                                    // the pass itself carries the difference kernel, so
+                                    // the renderer records it through the generic
+                                    // auxiliary path.
+                                    PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::Blend { .. } => {
+                                    // The same shared picture-and-auxiliary dispatch
+                                    // shape: the pass itself carries the blend kernel,
+                                    // so the renderer records it through the generic
+                                    // auxiliary path.
+                                    PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::CompoundBlur { .. } => {
+                                    // The same shared picture-and-auxiliary dispatch
+                                    // shape: the pass itself carries the compound blur
+                                    // kernel, so the renderer records it through the
+                                    // generic auxiliary path.
+                                    PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::Texturize { .. } => {
+                                    // The same shared picture-and-auxiliary dispatch
+                                    // shape: the pass itself carries the texturize
+                                    // kernel, so the renderer records it through the
+                                    // generic auxiliary path.
+                                    PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::Glass { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::GlassMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::VectorBlur { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::VectorBlurMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::CameraLensBlur { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::CameraLensBlurMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::MultiIdMatte { .. } | crate::EffectGpuSpatialPass::DataMatte { .. } | crate::EffectGpuSpatialPass::AmbientOcclusion { .. } | crate::EffectGpuSpatialPass::ChannelExtract { .. } | crate::EffectGpuSpatialPass::FieldDepth { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::DataPlane {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::SurfaceMap { .. } | crate::EffectGpuSpatialPass::EnvironmentMap { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::SurfaceProjection {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                crate::EffectGpuSpatialPass::LightingEffects { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
+                                _ => return Err(
+                                    PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                        reason: "gpu_auxiliary_dispatch_kernel_unavailable",
+                                    },
+                                ),
+                            })
+                        }
                         EffectGraphNodeKind::Mask { invert, mask_op, .. } => {
                             if inputs.len() != 2 {
                                 return Err(
@@ -4835,7 +6001,7 @@ fn prepare_gpu_suffix(
                                 mask_op: *mask_op,
                             })
                         }
-                        EffectGraphNodeKind::MatteMix { .. } => {
+                        EffectGraphNodeKind::MatteMix { amount, .. } => {
                             if inputs.len() != 3 {
                                 return Err(
                                     PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
@@ -4880,9 +6046,56 @@ fn prepare_gpu_suffix(
                                 base: inputs[0],
                                 graded: inputs[1],
                                 matte: inputs[2],
+                                amount: *amount,
                                 output: *output,
                                 waits: Arc::clone(waits),
                                 signal: *signal,
+                            })
+                        }
+                        EffectGraphNodeKind::PreviewWindow { window, .. } => {
+                            let [original, processed] = inputs.as_ref() else {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_preview_window_dispatch_input_arity",
+                                });
+                            };
+                            let scene_linear = EffectValueFormat::new(
+                                EffectWorkingPrecision::Float32, EffectColorDomain::SceneLinearRgb,
+                                mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            );
+                            if [*original, *processed, *output].into_iter().any(|id| {
+                                plan.materialization(id).map(EffectValueMaterialization::residency)
+                                    .and_then(|residency| residency.format().exact_format()) != Some(scene_linear)
+                            }) {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_preview_window_dispatch_domain_mismatch",
+                                });
+                            }
+                            Ok(PreparedHeterogeneousGpuDispatch::PreviewWindow {
+                                node: *node_id, original: *original, processed: *processed, window: *window,
+                                output: *output, waits: Arc::clone(waits), signal: *signal,
+                            })
+                        }
+                        EffectGraphNodeKind::GrainSampleBoxes { placement, .. } => {
+                            let boxes = placement.boxes().ok_or(
+                                PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                                    reason: "gpu_grain_sample_boxes_unbound",
+                                },
+                            )?;
+                            let [input] = inputs.as_ref() else {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape { reason: "gpu_grain_sample_boxes_input_arity" });
+                            };
+                            let expected = EffectValueFormat::new(
+                                EffectWorkingPrecision::Float32, EffectColorDomain::SceneLinearRgb,
+                                mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            );
+                            if [input, output].into_iter().any(|id| {
+                                plan.materialization(*id).and_then(|value| value.residency().format().exact_format()) != Some(expected)
+                            }) {
+                                return Err(PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape { reason: "gpu_grain_sample_boxes_domain_mismatch" });
+                            }
+                            Ok(PreparedHeterogeneousGpuDispatch::GrainSampleBoxes {
+                                node: *node_id, input: *input, boxes: Arc::clone(boxes), output: *output,
+                                waits: Arc::clone(waits), signal: *signal,
                             })
                         }
                         EffectGraphNodeKind::MultiInput { blend_mode, opacity, .. } => {
@@ -4916,8 +6129,9 @@ fn prepare_gpu_suffix(
                             },
                         ),
                     }
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
             Err(error) => return Err(error.into()),
         }
     };
@@ -5128,35 +6342,238 @@ fn cpu_materialization_use_counts(
     Ok(use_counts)
 }
 
-fn cpu_node_scratch_frames(
+pub(crate) fn cpu_node_scratch_frames(
     node: &crate::EffectGraphNode,
 ) -> Result<usize, PreparedHeterogeneousEffectWorkError> {
     match &node.kind {
         EffectGraphNodeKind::UnaryEffect { op, .. }
         | EffectGraphNodeKind::DomainEffect { op, .. } => match op {
             crate::EffectRenderOp::GaussianBlur { .. }
+            | crate::EffectRenderOp::GaussianBlurControlled { .. }
             | crate::EffectRenderOp::Sharpen { .. }
             | crate::EffectRenderOp::ChromaticAberration { .. }
+            | crate::EffectRenderOp::PrismBlur { .. }
             | crate::EffectRenderOp::ColorAdjust { .. }
+            | crate::EffectRenderOp::ExposureGrade { .. }
             | crate::EffectRenderOp::WhiteBalance { .. }
+            | crate::EffectRenderOp::WhiteBalanceWorkbook { .. }
             | crate::EffectRenderOp::Primaries { .. }
             | crate::EffectRenderOp::HdrGrading { .. }
             | crate::EffectRenderOp::AscCdl { .. }
-            | crate::EffectRenderOp::GamutCompression { .. }
+            | crate::EffectRenderOp::GamutLimiter { .. }
             | crate::EffectRenderOp::HighlightRecovery { .. }
             | crate::EffectRenderOp::ColorCurves { .. }
             | crate::EffectRenderOp::HueSaturationLightness { .. }
             | crate::EffectRenderOp::ChromaKey { .. }
+            | crate::EffectRenderOp::ChromaKeyWorkbook { .. }
+            | crate::EffectRenderOp::LumaKeyMatte { .. }
             | crate::EffectRenderOp::Qualifier { .. }
+            | crate::EffectRenderOp::QualifierKeyer { .. }
             | crate::EffectRenderOp::MattePreview { .. }
             | crate::EffectRenderOp::Vignette { .. }
             | crate::EffectRenderOp::Grain { .. }
+            | crate::EffectRenderOp::FilmGrain { .. }
+            | crate::EffectRenderOp::ShadowHighlight { .. }
+            | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
+            | crate::EffectRenderOp::ColorCompressor { .. }
+            | crate::EffectRenderOp::GamutMapping { .. }
+            | crate::EffectRenderOp::ThreeWayColor { .. }
+            | crate::EffectRenderOp::IntegratedColor { .. }
+            | crate::EffectRenderOp::Invert { .. }
+            | crate::EffectRenderOp::BoxBlur { .. }
+            | crate::EffectRenderOp::HueSaturation { .. }
+            | crate::EffectRenderOp::BlackAndWhite { .. }
+            | crate::EffectRenderOp::ShiftChannels { .. }
+            | crate::EffectRenderOp::DirectionalBlur { .. }
+            | crate::EffectRenderOp::ChannelMixer { .. }
+            | crate::EffectRenderOp::FindEdges { .. }
+            | crate::EffectRenderOp::DropShadow { .. }
+            | crate::EffectRenderOp::UnsharpMask { .. }
+            | crate::EffectRenderOp::Threshold { .. }
+            | crate::EffectRenderOp::Tint { .. }
+            | crate::EffectRenderOp::Vibrance { .. }
+            | crate::EffectRenderOp::Tritone { .. }
+            | crate::EffectRenderOp::Mosaic { .. }
+            | crate::EffectRenderOp::Posterize { .. }
+            | crate::EffectRenderOp::MotionTile { .. }
+            | crate::EffectRenderOp::Kaleidoscope { .. }
+            | crate::EffectRenderOp::Bevel { .. }
+            | crate::EffectRenderOp::Scatter { .. }
+            | crate::EffectRenderOp::RadialBlur { .. }
+            | crate::EffectRenderOp::Mirror { .. }
+            | crate::EffectRenderOp::PolarCoordinates { .. }
+            | crate::EffectRenderOp::Flip { .. }
+            | crate::EffectRenderOp::Ripple { .. }
+            | crate::EffectRenderOp::WaveWarp { .. }
+            | crate::EffectRenderOp::LensDistortion { .. }
+            | crate::EffectRenderOp::LensFlare { .. }
+            | crate::EffectRenderOp::Bulge { .. }
+            | crate::EffectRenderOp::Split { .. }
+            | crate::EffectRenderOp::LinearColorKey { .. }
+            | crate::EffectRenderOp::Extract { .. }
+            | crate::EffectRenderOp::BrightnessContrast { .. }
+            | crate::EffectRenderOp::Levels { .. }
+            | crate::EffectRenderOp::Transform { .. }
+            | crate::EffectRenderOp::CornerPin { .. }
+            | crate::EffectRenderOp::StabilizationWarp { .. }
+            | crate::EffectRenderOp::TurbulentDisplace { .. }
+            | crate::EffectRenderOp::Deband { .. }
+            | crate::EffectRenderOp::Glow { .. }
+            | crate::EffectRenderOp::FractalNoise { .. }
+            | crate::EffectRenderOp::ScreenKeyer { .. }
+            | crate::EffectRenderOp::MatteRefine { .. }
+            | crate::EffectRenderOp::Ramp { .. }
+            | crate::EffectRenderOp::Arithmetic { .. }
+            | crate::EffectRenderOp::LeaveColor { .. }
+            | crate::EffectRenderOp::ChangeToColor { .. }
+            | crate::EffectRenderOp::BroadcastSafe { .. }
+            | crate::EffectRenderOp::HdrToneMapping { .. }
+            | crate::EffectRenderOp::Choker { .. }
+            | crate::EffectRenderOp::TestSignals { .. }
+            | crate::EffectRenderOp::FourColorGradient { .. }
+            | crate::EffectRenderOp::Checkerboard { .. }
+            | crate::EffectRenderOp::CellPattern { .. }
+            | crate::EffectRenderOp::Fractal { .. }
+            | crate::EffectRenderOp::RemoveColorMatting { .. }
+            | crate::EffectRenderOp::PhotoFilter { .. }
+            | crate::EffectRenderOp::Equalize { .. }
+            | crate::EffectRenderOp::AutoCorrect { .. }
+            | crate::EffectRenderOp::AutoCorrectTemporal { .. }
+            | crate::EffectRenderOp::PaintBucket { .. }
+            | crate::EffectRenderOp::PixelBurst { .. }
+            | crate::EffectRenderOp::SphereGrid { .. }
+            | crate::EffectRenderOp::Plasma { .. }
+            | crate::EffectRenderOp::ContourLights { .. }
+            | crate::EffectRenderOp::JpegDamage { .. }
+            | crate::EffectRenderOp::PaletteMap { .. }
+            | crate::EffectRenderOp::KeyCleaner { .. }
+            | crate::EffectRenderOp::SmartBlur { .. }
+            | crate::EffectRenderOp::SpatialGrain { .. }
+            | crate::EffectRenderOp::BilateralBlur { .. }
+            | crate::EffectRenderOp::ChromaticAberrationRemoval { .. }
+            | crate::EffectRenderOp::Basic3D { .. }
+            | crate::EffectRenderOp::CameraView { .. }
+            | crate::EffectRenderOp::BlankingFill { .. }
+            | crate::EffectRenderOp::Deinterlace { .. }
+            | crate::EffectRenderOp::Watercolor { .. }
+            | crate::EffectRenderOp::Scanlines { .. }
+            | crate::EffectRenderOp::Abstraction { .. }
+            | crate::EffectRenderOp::Cartoon { .. }
+            | crate::EffectRenderOp::RadialShadow { .. }
+            | crate::EffectRenderOp::FilmLook { .. }
+            | crate::EffectRenderOp::ZoomBlur { .. }
+            | crate::EffectRenderOp::PageTurn { .. }
+            | crate::EffectRenderOp::LightLeak { .. }
+            | crate::EffectRenderOp::ColorDifferenceKey { .. }
+            | crate::EffectRenderOp::CineonConverter { .. }
+            | crate::EffectRenderOp::ChromaticAdaptation { .. }
+            | crate::EffectRenderOp::StarBurst { .. }
+            | crate::EffectRenderOp::ColorSpaceTransform { .. }
+            | crate::EffectRenderOp::OcioColorSpaceTransform { .. }
+            | crate::EffectRenderOp::AcesTransform { .. }
+            | crate::EffectRenderOp::LightSweep { .. }
+            | crate::EffectRenderOp::Beam { .. }
+            | crate::EffectRenderOp::Strobe { .. }
+            | crate::EffectRenderOp::Highlight { .. }
+            | crate::EffectRenderOp::VrConverter { .. }
+            | crate::EffectRenderOp::GrowBounds { .. }
+            | crate::EffectRenderOp::Smear { .. }
+            | crate::EffectRenderOp::Reshape { .. }
+            | crate::EffectRenderOp::DetailPreservingUpscale { .. }
+            | crate::EffectRenderOp::Glass { .. }
+            | crate::EffectRenderOp::VectorBlur { .. }
+            | crate::EffectRenderOp::LightRays { .. }
+            | crate::EffectRenderOp::CameraLensBlur { .. }
+            | crate::EffectRenderOp::DepthBlur { .. }
+            | crate::EffectRenderOp::AdvancedLightning { .. }
+            | crate::EffectRenderOp::Paint { .. }
+            | crate::EffectRenderOp::Liquify { .. }
+            | crate::EffectRenderOp::DeadPixelFixer { .. }
+            | crate::EffectRenderOp::FilmDamage { .. }
+            | crate::EffectRenderOp::EnvironmentMap { .. }
+            | crate::EffectRenderOp::SurfaceMap { .. }
+            | crate::EffectRenderOp::LightingEffects { .. }
+            | crate::EffectRenderOp::DisplacementMap { .. }
+            | crate::EffectRenderOp::DifferenceMatte { .. }
+            | crate::EffectRenderOp::Blend { .. }
+            | crate::EffectRenderOp::CompoundArithmetic { .. }
+            | crate::EffectRenderOp::Calculations { .. }
+            | crate::EffectRenderOp::SetChannels { .. }
+            | crate::EffectRenderOp::AnaglyphStereo { .. }
+            | crate::EffectRenderOp::CleanPlate { .. }
+            | crate::EffectRenderOp::MultiIdMatte { .. }
+            | crate::EffectRenderOp::DataMatte { .. }
+            | crate::EffectRenderOp::ChannelExtract { .. }
+            | crate::EffectRenderOp::AmbientOcclusion { .. }
+            | crate::EffectRenderOp::FieldDepth { .. }
+            | crate::EffectRenderOp::CompoundBlur { .. }
+            | crate::EffectRenderOp::Texturize { .. }
+            | crate::EffectRenderOp::PictureInPicture { .. }
+            | crate::EffectRenderOp::InnerOuterKey { .. }
+            | crate::EffectRenderOp::Shape { .. }
+            | crate::EffectRenderOp::SolidComposite { .. }
+            | crate::EffectRenderOp::ChannelCombiner { .. }
+            | crate::EffectRenderOp::SetMatte { .. }
+            | crate::EffectRenderOp::Grid { .. }
+            | crate::EffectRenderOp::CircleEllipse { .. }
+            | crate::EffectRenderOp::CircleEllipseV2 { .. }
+            | crate::EffectRenderOp::MaskPathStroke { .. }
+            | crate::EffectRenderOp::ParticleSystem { .. }
+            | crate::EffectRenderOp::PointTrails { .. }
+            | crate::EffectRenderOp::MotionWarp { .. }
+            | crate::EffectRenderOp::Stroke { .. }
+            | crate::EffectRenderOp::Fill { .. }
+            | crate::EffectRenderOp::ColorBalance { .. }
+            | crate::EffectRenderOp::Minimax { .. }
+            | crate::EffectRenderOp::SpillSuppressor { .. }
+            | crate::EffectRenderOp::ChannelBlur { .. }
+            | crate::EffectRenderOp::ColorOffset { .. }
+            | crate::EffectRenderOp::Convolution { .. }
+            | crate::EffectRenderOp::Offset { .. }
+            | crate::EffectRenderOp::Twirl { .. }
+            | crate::EffectRenderOp::Noise { .. }
+            | crate::EffectRenderOp::Spherize { .. }
+            | crate::EffectRenderOp::Magnify { .. }
+            | crate::EffectRenderOp::Dent { .. }
+            | crate::EffectRenderOp::Warp { .. }
+            | crate::EffectRenderOp::GridWarp { .. }
+            | crate::EffectRenderOp::BezierWarp { .. }
+            | crate::EffectRenderOp::VrRotateSphere { .. }
+            | crate::EffectRenderOp::VrSphereToPlane { .. }
+            | crate::EffectRenderOp::VrProject2D { .. }
+            | crate::EffectRenderOp::WireRemoval { .. }
+            | crate::EffectRenderOp::SimpleWireRemoval { .. }
+            | crate::EffectRenderOp::RoughenEdges { .. }
+            | crate::EffectRenderOp::EyedropperFill { .. }
+            | crate::EffectRenderOp::Median { .. }
+            | crate::EffectRenderOp::DustScratches { .. }
+            | crate::EffectRenderOp::SelectiveColor { .. }
+            | crate::EffectRenderOp::BrushStrokes { .. }
+            | crate::EffectRenderOp::ColorEmboss { .. }
+            | crate::EffectRenderOp::Emboss { .. }
             | crate::EffectRenderOp::Crop { .. }
+            | crate::EffectRenderOp::CropControlled { .. }
+            | crate::EffectRenderOp::VignetteControlled { .. }
             | crate::EffectRenderOp::Lut3D { .. }
+            | crate::EffectRenderOp::ColorProfileConverter { .. }
             | crate::EffectRenderOp::Custom { processor: Some(_), .. } => {
                 Ok(render_op_f32_scratch_frames(op))
             }
             crate::EffectRenderOp::TemporalFrameBlend { .. }
+            | crate::EffectRenderOp::TemporalFrameResample { .. }
+            | crate::EffectRenderOp::TemporalGrain { .. }
+            | crate::EffectRenderOp::MotionBlur { .. }
+            | crate::EffectRenderOp::MotionDeblur { .. }
+            | crate::EffectRenderOp::MotionInterpolate { .. }
+            | crate::EffectRenderOp::Deflicker { .. }
+            | crate::EffectRenderOp::VideoCollage { .. }
+            | crate::EffectRenderOp::Caustics { .. }
+            | crate::EffectRenderOp::CardField { .. }
+            | crate::EffectRenderOp::Shatter { .. }
+            | crate::EffectRenderOp::Foam { .. }
+            | crate::EffectRenderOp::TimeDisplacement { .. }
+            | crate::EffectRenderOp::WaveWorld { .. }
+            | crate::EffectRenderOp::Fog3D { .. }
             | crate::EffectRenderOp::Custom { processor: None, .. } => {
                 Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })
             }
@@ -5165,15 +6582,29 @@ fn cpu_node_scratch_frames(
         | EffectGraphNodeKind::Mask { .. }
         | EffectGraphNodeKind::MaskSource { .. }
         | EffectGraphNodeKind::MaskCombine { .. }
-        | EffectGraphNodeKind::MatteMix { .. } => Ok(0),
+        | EffectGraphNodeKind::MatteMix { .. }
+        | EffectGraphNodeKind::PreviewWindow { .. }
+        | EffectGraphNodeKind::GrainSampleBoxes { .. } => Ok(0),
+        EffectGraphNodeKind::ExternalInput { .. } => Ok(0),
+        EffectGraphNodeKind::AuxiliaryEffect { op, .. } => {
+            Ok(crate::adjustment::render_op_f32_scratch_frames(op)
+                + crate::render_op_auxiliary_scratch_frames(op))
+        }
         EffectGraphNodeKind::MultiInput { inputs, .. } if !inputs.is_empty() => Ok(0),
         EffectGraphNodeKind::Source
         | EffectGraphNodeKind::CustomSource { .. }
+        | EffectGraphNodeKind::MultiSource { .. }
         | EffectGraphNodeKind::MultiInput { .. } => {
             Err(PreparedHeterogeneousEffectWorkError::UnsupportedCpuOperation { node: node.id })
         }
     }
 }
+
+#[cfg(test)]
+use crate as tracer_effects;
+#[cfg(test)]
+#[path = "../tests/support/heterogeneous_tracer.rs"]
+pub(crate) mod tracer;
 
 #[cfg(test)]
 mod tests {
@@ -5184,11 +6615,10 @@ mod tests {
         mask::{MaskOp, MaskShape},
         register_effect_definition, EffectColorDomainContract, EffectDefinition,
         EffectExecutionContract, EffectExecutionSessionConfig, EffectExecutionTransfer,
-        EffectGraphBuilder, EffectGraphBuilderState, EffectGraphPreparer, EffectNodeExt,
-        EffectRenderOp, PreparedEffectEvaluator, PreparedEffectProgram,
+        EffectGraphBuilder, EffectGraphBuilderState, EffectGraphPreparer, EffectRenderOp,
+        PreparedEffectEvaluator, PreparedEffectProgram,
     };
     use mondrian_core::{
-        automation::PropertyValue,
         effect_data::{EffectNode, EffectType},
         types::BlendMode,
         TimelineTime, WorkingColorSpace,
@@ -5258,33 +6688,7 @@ mod tests {
     }
 
     fn tracer_graph() -> Arc<CompiledEffectGraph> {
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .set_static_value_by_parameter(
-                &EffectType::BasicCorrection
-                    .parameter_id("exposure")
-                    .expect("built-in exposure parameter"),
-                PropertyValue::Float(0.25),
-            )
-            .expect("enable Basic Correction tracer operation");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        grain
-            .set_static_value_by_parameter(
-                &EffectType::Grain
-                    .parameter_id("amount")
-                    .expect("built-in grain amount parameter"),
-                PropertyValue::Float(0.2),
-            )
-            .expect("enable Grain tracer operation");
-        let effects = [
-            EffectNode::with_defaults(EffectType::GaussianBlur),
-            correction,
-            grain,
-        ];
-        PreparedEffectProgram::prepare(&effects, &[], WorkingColorSpace::LinearRec2020)
-            .expect("prepared tracer effects")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compiled tracer graph")
+        tracer::blur_exposure_grain(0.2)
     }
 
     fn cpu_dag_to_gpu_tail_graph() -> Arc<CompiledEffectGraph> {
@@ -5676,7 +7080,7 @@ mod tests {
                 _ => 0,
             },
             2,
-            "BasicCorrection and Grain form the exact GPU tail"
+            "Exposure and seeded grain form the exact GPU tail"
         );
         let semantic_steps = work
             .plan()
@@ -5800,31 +7204,36 @@ mod tests {
     }
 
     #[test]
-    fn working_budget_keeps_sharpen_original_blur_and_scratch_alive() {
-        let mut sharpen = EffectNode::with_defaults(EffectType::Sharpen);
-        sharpen
-            .set_static_value_by_parameter(
-                &EffectType::Sharpen
-                    .parameter_id("amount")
-                    .expect("built-in sharpen amount parameter"),
-                PropertyValue::Float(0.75),
-            )
-            .expect("enable Sharpen tracer operation");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        grain
-            .set_static_value_by_parameter(
-                &EffectType::Grain
-                    .parameter_id("amount")
-                    .expect("built-in grain amount parameter"),
-                PropertyValue::Float(0.2),
-            )
-            .expect("enable Grain tracer operation");
-        let effects = [sharpen, grain];
-        let compiled =
-            PreparedEffectProgram::prepare(&effects, &[], WorkingColorSpace::LinearRec2020)
-                .expect("prepared sharpen tracer effects")
-                .evaluate(TimelineTime::ZERO)
-                .expect("compiled sharpen tracer graph");
+    fn spatial_dispatch_only_constrains_the_executable_cpu_to_gpu_partition() {
+        let mut builder = EffectGraphBuilderState::new();
+        let first = builder.add_unary_from(
+            builder.source(),
+            EffectRenderOp::Vignette { intensity: 0.25, feather: 0.5 },
+        );
+        let spatial = builder.add_unary_from(first, EffectRenderOp::Sharpen { amount: 0.75 });
+        let last = builder.add_unary_from(spatial, EffectRenderOp::Grain { amount: 0.2 });
+        builder.set_current_output(last);
+        let compiled = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = crate::lower_effect_graph_to_gpu_pipeline(&compiled).unwrap();
+        assert_eq!(pipeline.spatial_stage_count(), 1);
+        let environment = test_environment();
+        let request = request(EffectFrameExtent::new(8, 8));
+        let full = compiled.plan_heterogeneous_execution(&environment, request).unwrap();
+        assert!(full.steps().iter().any(|step| matches!(step,
+            EffectGraphExecutionStep::Dispatch { node, backend: EffectProcessingBackend::Gpu, .. } if *node == spatial
+        )));
+        let work =
+            PreparedHeterogeneousEffectWork::prepare(compiled, &environment, request).unwrap();
+        assert_eq!(work.cpu_nodes(), [first, spatial]);
+        assert_eq!(work.gpu_suffix().node_ids(), [last]);
+    }
+
+    #[test]
+    fn working_budget_keeps_sharpen_original_and_horizontal_plane_alive() {
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::Sharpen { amount: 0.75 / 100. });
+        builder.append_unary(EffectRenderOp::Grain { amount: 0.2 });
+        let compiled = compile_reference_render_graph(builder.finish()).unwrap();
         let extent = EffectFrameExtent::new(3, 2);
         let work = PreparedHeterogeneousEffectWork::prepare(
             compiled,
@@ -5836,7 +7245,7 @@ mod tests {
         assert_eq!(work.cpu_nodes().len(), 1);
         assert_eq!(
             work.cpu_required_working_bytes(),
-            288 + 2 * crate::EffectProcessorFeedbackBatch::storage_bytes()
+            192 + 2 * crate::EffectProcessorFeedbackBatch::storage_bytes()
         );
     }
 
@@ -5926,9 +7335,10 @@ mod tests {
     fn fanout_reuses_one_uploaded_materialization_and_releases_after_last_use() {
         let mut builder = EffectGraphBuilderState::new();
         let source = builder.source();
-        let blur = builder.add_unary_from(source, EffectRenderOp::GaussianBlur { radius: 2.0 });
+        // Exercise an actual CPU-only producer in the general cost planner.
+        let producer = builder.add_unary_from(source, crate::graph::cpu_only_test_processor());
         let correction = builder.add_unary_from(
-            blur,
+            producer,
             EffectRenderOp::ColorAdjust {
                 exposure: 0.25,
                 contrast: 1.1,
@@ -5936,7 +7346,7 @@ mod tests {
                 working_color_space: WorkingColorSpace::LinearRec2020,
             },
         );
-        let grain = builder.add_unary_from(blur, EffectRenderOp::Grain { amount: 0.2 });
+        let grain = builder.add_unary_from(producer, EffectRenderOp::Grain { amount: 0.2 });
         let output = builder.add_blend(correction, grain, BlendMode::Normal, 0.5);
         builder.set_current_output(output);
         let compiled = compile_reference_render_graph(builder.finish()).expect("fanout graph");
@@ -5957,7 +7367,7 @@ mod tests {
             ),
         )
         .expect("fanout plan");
-        let blur_uploads = plan
+        let producer_uploads = plan
             .steps()
             .iter()
             .filter(|step| {
@@ -5968,20 +7378,20 @@ mod tests {
                         from,
                         to,
                         ..
-                    } if *value == blur
+                    } if *value == producer
                         && from.lane() == CPU_LANE
                         && to.lane() == GPU_LANE
                 )
             })
             .count();
-        assert_eq!(blur_uploads, 1, "both GPU branches share one upload");
+        assert_eq!(producer_uploads, 1, "both GPU branches share one upload");
 
         let upload_output = plan
             .steps()
             .iter()
             .find_map(|step| match step {
                 EffectGraphExecutionStep::Transfer { value, output, to, .. }
-                    if *value == blur && to.lane() == GPU_LANE =>
+                    if *value == producer && to.lane() == GPU_LANE =>
                 {
                     Some(*output)
                 }

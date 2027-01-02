@@ -12,8 +12,16 @@ mod published_clap_reprepare;
 mod published_vst3_static;
 mod transition_sources;
 
+mod clean_plate_export;
+mod clip_mask_export;
+mod data_planes;
 mod encoding;
+mod fixed_media_calibration;
+mod motion_admission;
 mod output_pixels;
+mod simulation;
+mod spatial_effect_export;
+mod title_export;
 
 #[test]
 fn smart_render_unclosed_probe_cannot_request_pixel_fallback() {
@@ -614,8 +622,8 @@ fn heterogeneous_tracer_graph(middle: mondrian_effects::EffectType) -> Arc<Compi
         mondrian_effects::EffectNode::with_defaults(mondrian_effects::EffectType::GaussianBlur);
     let mut middle_node = mondrian_effects::EffectNode::with_defaults(middle.clone());
     let middle_property = match &middle {
-        mondrian_effects::EffectType::BasicCorrection => Some(("exposure", 0.25)),
-        mondrian_effects::EffectType::Vignette => Some(("intensity", 0.45)),
+        mondrian_effects::EffectType::BasicCorrection => Some(("master_exposure", 0.25)),
+        mondrian_effects::EffectType::Vignette => Some(("amount", 45.0)),
         _ => None,
     };
     if let Some((property, value)) = middle_property {
@@ -630,7 +638,7 @@ fn heterogeneous_tracer_graph(middle: mondrian_effects::EffectType) -> Arc<Compi
         mondrian_effects::EffectNode::with_defaults(mondrian_effects::EffectType::Grain);
     grain
         .apply_property_mutation(PropertyMutation::SetStaticValue {
-            path: mondrian_effects::EffectType::Grain.property_path("amount"),
+            path: mondrian_effects::EffectType::Grain.property_path("intensity"),
             value: PropertyValue::Float(0.1),
         })
         .expect("configure heterogeneous Export Grain");
@@ -2275,6 +2283,7 @@ fn ffmpeg_executor_smart_renders_full_identity_video_with_packet_proof() {
     let fingerprint = MediaFileFingerprint::capture(&source);
     assert!(fingerprint.authorizes_reuse());
     let dependency = crate::preset::ExportMediaDependency {
+        source_asset_name: None,
         path: source.clone(),
         source_fingerprint: fingerprint,
         source_container: probe.container.clone(),
@@ -2290,6 +2299,7 @@ fn ffmpeg_executor_smart_renders_full_identity_video_with_packet_proof() {
         color_diagnostic: Some(mondrian_media::VideoColorDiagnostic::from_stream(&stream)),
     };
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::from([(asset_id, dependency)]),
@@ -2525,6 +2535,7 @@ fn resident_visual_preflight_requires_gpu_admission_for_the_entire_selected_rang
         sequence.video_tracks[0].add_clip(clip).unwrap();
     }
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -2821,6 +2832,7 @@ fn qualify_resident_video_frames(
         media.insert(
             asset_id,
             crate::preset::ExportMediaDependency {
+                source_asset_name: None,
                 source_fingerprint: MediaFileFingerprint::capture(&path),
                 path,
                 source_container: probe.container,
@@ -2849,6 +2861,7 @@ fn qualify_resident_video_frames(
     };
     sequence.video_tracks[0].add_clip(clip).expect("selected source placement");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media,
@@ -3370,6 +3383,7 @@ fn timeline_input_with_output_color(output_color_space: ColorSpace) -> TimelineE
         .install_title_fonts(mondrian_renderer::PreparedBasicTitleFontSet::default())
         .expect("seal empty test title-font closure");
     TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -3416,7 +3430,7 @@ fn refresh_test_execution_snapshot_with_audio_selection(
     timeline.install_prepared_execution(execution);
 }
 
-fn captured_visual_session_for_test(
+pub(super) fn captured_visual_session_for_test(
     timeline: &mut TimelineExportSnapshot,
 ) -> ExportVisualRenderSession {
     let resource_policy = service::ExportExecutionResourcePolicy::default();
@@ -3464,7 +3478,7 @@ fn exact_test_cicp_tag(
     }
 }
 
-fn test_media_dependency(
+pub(super) fn test_media_dependency(
     path: PathBuf,
     executable_color_space: Option<ColorSpace>,
     interpretation: AssetMediaInterpretation,
@@ -3509,6 +3523,7 @@ fn test_media_dependency(
         })
     });
     crate::preset::ExportMediaDependency {
+        source_asset_name: None,
         source_fingerprint: MediaFileFingerprint::capture(path.as_path()),
         path,
         source_container: String::new(),
@@ -4037,6 +4052,7 @@ fn unit_media_export_decodes_original_odd_grid_before_small_canvas() {
     });
     let asset = AssetId::new();
     let media = TimelineMediaPlan {
+        analysis: None,
         placement: mondrian_core::timeline_data::TimelineClipExecutionRef {
             sequence_id: mondrian_core::SequenceId::new(),
             sequence_revision: mondrian_core::SequenceRevision::INITIAL,
@@ -4315,15 +4331,18 @@ fn export_decode_cache_does_not_cross_root_and_nested_color_contracts() {
         )
         .into();
         ExportDecodeCacheKey::new(
-            asset_id,
-            &dependency,
-            mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
-            source_contract,
-            preparation_intent,
-            AlphaInterpretation::Straight,
-            decode_resolution,
-            source_resolution,
-            square_picture_geometry(source_resolution),
+            &ExportVideoLayerDecodeRequest {
+                asset_id,
+                dependency: &dependency,
+                source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+                source_color: source_contract,
+                preparation_intent,
+                alpha_interpretation: AlphaInterpretation::Straight,
+                decode_resolution,
+                source_resolution,
+                picture_geometry: square_picture_geometry(source_resolution),
+            },
+            ExportDecodedSourceRoute::CpuWorking,
         )
         .expect("complete cache identity")
     };
@@ -4607,18 +4626,24 @@ fn export_decode_cache_identity_covers_physical_decode_inputs() {
     )
     .into();
     let original = ExportDecodeCacheKey::new(
-        asset_id,
-        &dependency,
-        mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
-        source_contract,
-        preparation_intent,
-        AlphaInterpretation::Straight,
-        Resolution { width: 1_920, height: 1_080 },
-        Resolution { width: 3_840, height: 2_160 },
-        square_picture_geometry(Resolution { width: 3_840, height: 2_160 }),
+        &ExportVideoLayerDecodeRequest {
+            asset_id,
+            dependency: &dependency,
+            source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+            source_color: source_contract,
+            preparation_intent,
+            alpha_interpretation: AlphaInterpretation::Straight,
+            decode_resolution: Resolution { width: 1_920, height: 1_080 },
+            source_resolution: Resolution { width: 3_840, height: 2_160 },
+            picture_geometry: square_picture_geometry(Resolution { width: 3_840, height: 2_160 }),
+        },
+        ExportDecodedSourceRoute::CpuWorking,
     )
     .expect("complete cache identity");
 
+    let mut changed = original.clone();
+    changed.route = ExportDecodedSourceRoute::GpuInput;
+    assert_ne!(original, changed);
     let mut changed = original.clone();
     changed.asset_id = AssetId::new();
     assert_ne!(original, changed);
@@ -4705,15 +4730,18 @@ fn export_picture_dependency_without_physical_stream_fails_closed() {
     .into();
 
     let error = ExportDecodeCacheKey::new(
-        asset_id,
-        &dependency,
-        mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
-        source_contract,
-        preparation_intent,
-        AlphaInterpretation::Straight,
-        Resolution { width: 1, height: 1 },
-        Resolution { width: 1, height: 1 },
-        square_picture_geometry(Resolution { width: 1, height: 1 }),
+        &ExportVideoLayerDecodeRequest {
+            asset_id,
+            dependency: &dependency,
+            source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+            source_color: source_contract,
+            preparation_intent,
+            alpha_interpretation: AlphaInterpretation::Straight,
+            decode_resolution: Resolution { width: 1, height: 1 },
+            source_resolution: Resolution { width: 1, height: 1 },
+            picture_geometry: square_picture_geometry(Resolution { width: 1, height: 1 }),
+        },
+        ExportDecodedSourceRoute::CpuWorking,
     )
     .expect_err("picture dependency without exact stream must be rejected");
     assert!(error.contains("physical video stream"));
@@ -5511,6 +5539,7 @@ fn high_bit_export_fails_closed_when_float_helper_is_unavailable() {
         )
         .expect("add solid clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5695,6 +5724,7 @@ fn export_real_render_with_engine_output_intent_records_no_transform_issue() {
         )
         .expect("add solid clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5783,6 +5813,7 @@ fn export_executes_cross_dissolve_through_shared_working_compositor() {
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5835,26 +5866,52 @@ fn export_executes_cross_dissolve_through_shared_working_compositor() {
 
 #[test]
 fn export_executes_basic_title_through_shared_working_compositor() {
+    render_basic_title_centroid("Mondrian", None);
+}
+
+#[test]
+fn export_vector_motion_offsets_coverage_in_author_pixels() {
+    // Both samples use the same outline rasterizer. Font-specific hinting
+    // on the legacy identity path should not influence the displacement.
+    let original = render_basic_title_centroid("A", Some(0.46875));
+    let moved = render_basic_title_centroid("A", Some(0.53125));
+    // The group moves by exactly 1/16 of the 320 pixel author canvas.
+    assert!(
+        (moved - original - 20.0).abs() < 0.1,
+        "{original} -> {moved}"
+    );
+}
+
+fn render_basic_title_centroid(text: &str, position: Option<f32>) -> f64 {
+    use mondrian_effects::{instantiate_effect_node, EffectType};
     let mut sequence = Sequence::new("export Basic Title");
     sequence.settings.resolution = mondrian_core::Resolution { width: 320, height: 180 };
     let time_base = sequence.time_base();
-    sequence.video_tracks[0]
-        .add_clip(
-            Clip::new_basic_title(
-                "Mondrian",
-                mondrian_core::default_basic_title_font_family(),
-                tt(0, time_base),
-                tt(24, time_base),
-            )
-            .expect("Basic Title"),
-        )
-        .expect("title placement");
+    let mut clip = Clip::new_basic_title(
+        text,
+        mondrian_core::default_basic_title_font_family(),
+        tt(0, time_base),
+        tt(24, time_base),
+    )
+    .expect("Basic Title");
+    if let Some(x) = position {
+        let mut motion = instantiate_effect_node(EffectType::VectorMotion).unwrap();
+        motion
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::VectorMotion.property_path("position"),
+                value: PropertyValue::Vec2([x, 0.5].into()),
+            })
+            .unwrap();
+        clip.add_effect_node(motion);
+    }
+    sequence.video_tracks[0].add_clip(clip).expect("title placement");
     sequence.validate_author_identities().expect("valid author graph");
     let color_context = sequence
         .settings
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -5900,6 +5957,14 @@ fn export_executes_basic_title_through_shared_working_compositor() {
     assert!(frame.rgba_f32().data.iter().any(|pixel| pixel[3] > 0.0));
     assert_eq!(composite_diagnostics.float_linear_composites, 1);
     assert_eq!(composite_diagnostics.legacy_rgba8_composites, 0);
+    let pixels = &frame.rgba_f32().data;
+    let mass: f64 = pixels.iter().map(|p| f64::from(p[3])).sum();
+    pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i % 320) as f64 * f64::from(p[3]))
+        .sum::<f64>()
+        / mass
 }
 
 #[test]
@@ -5940,6 +6005,7 @@ fn nested_basic_title_preserves_child_canvas_and_shared_visual_session() {
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![child],
         media: HashMap::new(),
@@ -6014,6 +6080,7 @@ fn export_gpu_visual_path_keeps_nested_output_resident_until_final_readback() {
         .root_program_color_context(&color_environment)
         .expect("GPU nested color context");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![child],
         media: HashMap::new(),
@@ -6111,6 +6178,7 @@ fn export_rejects_missing_basic_title_font_instead_of_substituting() {
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .expect("valid test context");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6333,6 +6401,7 @@ fn export_media_diagnostic_set_scopes_to_referenced_assets_only() {
         })
         .collect();
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: vec![nested],
         media,
@@ -6441,6 +6510,7 @@ fn export_media_diagnostics_exclude_hidden_muted_and_out_of_range_dependencies()
         .expect("add nested outside Clip");
 
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: vec![nested],
         media: HashMap::new(),
@@ -6840,6 +6910,7 @@ fn timeline_render_range_respects_marked_in_out() {
     seq.out_point = Some(tt(99, tb));
 
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6863,6 +6934,7 @@ fn timeline_render_range_can_export_entire_sequence() {
     seq.out_point = Some(tt(99, tb));
 
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6884,6 +6956,7 @@ fn timeline_render_range_converts_cadence_without_duration_drift() {
     let clip = Clip::new(AssetId::new(), tt(0, tb), tt(24, tb)).expect("one second clip");
     seq.video_tracks[0].add_clip(clip).expect("add clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6923,6 +6996,7 @@ fn timeline_render_range_preserves_marked_source_offset_across_cadences() {
     seq.in_point = Some(tt(40, tb));
     seq.out_point = Some(tt(99, tb));
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -6989,6 +7063,7 @@ fn export_visual_preflight_follows_only_selected_nested_frame_closure() {
         )
         .expect("add nested Clip");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![child],
         media: HashMap::new(),
@@ -7072,6 +7147,7 @@ fn export_visual_preflight_ignores_unavailable_transition_outside_range() {
     sequence.video_transitions.push(transition);
 
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7175,6 +7251,7 @@ fn export_visual_preflight_does_not_prepare_unrelated_sequence() {
     unrelated.video_tracks[0].add_clip(unrelated_clip).expect("add unrelated solid");
 
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: root,
         sequences: vec![unrelated],
         media: HashMap::new(),
@@ -7335,6 +7412,7 @@ fn admitted_visual_snapshot_survives_live_definition_replacement() {
         .install_title_fonts(mondrian_renderer::PreparedBasicTitleFontSet::default())
         .expect("seal empty title-font closure");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: vec![child],
         media: HashMap::new(),
@@ -7420,6 +7498,7 @@ fn export_visual_preflight_rejects_dynamic_identity_execution_before_rendering()
     blocked.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(blocked).expect("add blocked Clip");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7506,6 +7585,7 @@ fn ten_bit_export_preflight_rejects_u8_only_working_composite() {
     clip.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(clip).expect("add solid Clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7581,6 +7661,7 @@ fn export_visual_preflight_evaluates_animated_builders_before_audio_or_encoder_w
     clip.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(clip).expect("add dynamic Clip");
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         media: HashMap::new(),
@@ -7684,6 +7765,7 @@ fn export_render_readmits_dynamic_plan_before_media_resolution() {
     clip.add_effect_node(EffectNode::new(effect_type));
     sequence.video_tracks[0].add_clip(clip).expect("add media Clip");
     let timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence,
         sequences: Vec::new(),
         // Deliberately absent: reaching media resolution would fail with a
@@ -7774,6 +7856,7 @@ fn export_input_color_resolution_counts_for_frame_tracks_media_sources() {
     }
 
     let mut timeline = TimelineExportSnapshot {
+        sound_timecodes: Default::default(),
         sequence: seq,
         sequences: Vec::new(),
         media: HashMap::new(),

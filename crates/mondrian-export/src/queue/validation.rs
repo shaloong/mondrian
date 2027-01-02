@@ -244,6 +244,7 @@ fn render_frozen_working_frame(
         color_context,
         intent,
         None,
+        None,
     )?;
     let semantic_trace = prepared_visual_execution_semantic_trace(&closure)?;
     let materialization_bytes = closure
@@ -276,12 +277,17 @@ fn render_frozen_working_frame(
     };
     let mut adapter = ExportPreparedVisualAdapter {
         context: &mut context,
+        timeline,
         root_target: Some(SequenceRenderTarget::Working(&mut working_frame)),
         mode: ExportPreparedVisualMode::Cpu,
     };
-    match execute_prepared_visual_closure(&closure, &mut adapter) {
+    match adapter.execute(&closure) {
         Ok(PreparedExportVisualOutput::Root) => {}
-        Ok(PreparedExportVisualOutput::NestedCpu(_) | PreparedExportVisualOutput::NestedGpu(_)) => {
+        Ok(
+            PreparedExportVisualOutput::NestedCpu(_)
+            | PreparedExportVisualOutput::NestedGpu(_)
+            | PreparedExportVisualOutput::EffectInputGpu(..),
+        ) => {
             return Err(
                 "prepared Export validation returned a nested frame for the root".to_owned(),
             );
@@ -291,7 +297,7 @@ fn render_frozen_working_frame(
                 "prepared Export validation execution failed closed: {error}"
             ));
         }
-        Err(PreparedVisualExecutionError::Adapter(error)) => return Err(error),
+        Err(PreparedVisualExecutionError::Adapter(error)) => return Err(error.to_string()),
     }
     let working_frame = working_frame
         .ok_or_else(|| "Export visual frame did not produce a root working composite".to_owned())?;

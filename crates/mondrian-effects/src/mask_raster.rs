@@ -6,6 +6,7 @@
 
 mod path;
 
+pub(crate) use self::path::cubic_bezier;
 use self::path::PreparedPath;
 use super::mask::{MaskShape, MAX_MASK_PATH_POINTS};
 use crate::{
@@ -17,8 +18,24 @@ use std::{collections::HashMap, sync::Arc};
 
 const MASK_RASTER_CHECKPOINT_PIXELS: usize = 4_096;
 
+/// The same coverage algebra applies to current graph mattes and to
+/// historical foreground samples evaluated before temporal reprojection.
+pub(crate) fn combine_mask_coverage(a: f32, b: f32, mask_op: crate::MaskCombineMode) -> f32 {
+    use crate::{mask::MaskOp, MaskCombineMode};
+    let a = a.clamp(0.0, 1.0);
+    let b = b.clamp(0.0, 1.0);
+    match mask_op {
+        MaskCombineMode::Coverage(MaskOp::Add) => a.max(b),
+        MaskCombineMode::Coverage(MaskOp::Subtract) => a * (1.0 - b),
+        MaskCombineMode::Coverage(MaskOp::Intersect) => a.min(b),
+        MaskCombineMode::Coverage(MaskOp::Difference) => (a - b).abs(),
+        MaskCombineMode::Screen => a + (1.0 - a) * b,
+        MaskCombineMode::Multiply => a * b,
+    }
+}
+
 /// Typed failure from Mask geometry preparation or raster execution.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MaskRasterError {
     /// The generation or owner canceled preparation/raster work.
     #[error("mask rasterization was canceled")]
@@ -264,6 +281,31 @@ fn mask_set_base_retained_bytes(mask_count: usize) -> Result<usize, MaskRasterEr
 }
 
 impl PreparedMaskRaster {
+    /// Upper bound when a single interpolated shape and its prepared raster
+    /// are live together. Pixel storage is charged by the requesting band.
+    pub(crate) fn working_bytes_for_shape(shape: &MaskShape) -> Result<usize, MaskRasterError> {
+        let mut bytes = std::mem::size_of::<Self>();
+        if let MaskShape::Path { points, closed } = shape {
+            if points.len() > MAX_MASK_PATH_POINTS {
+                return Err(MaskRasterError::PathPointLimitExceeded {
+                    actual: points.len(),
+                    limit: MAX_MASK_PATH_POINTS,
+                });
+            }
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(points.as_slice()))
+                .saturating_add(PreparedPath::required_retained_bytes(
+                    points.len(),
+                    *closed,
+                )?)
+                .saturating_add(PreparedPath::required_max_row_scratch_bytes(
+                    points.len(),
+                    *closed,
+                )?);
+        }
+        Ok(bytes)
+    }
+
     /// Validate and prepare one Mask for an immutable output extent.
     pub fn prepare(
         shape: &MaskShape,
@@ -391,6 +433,14 @@ impl PreparedMaskRaster {
             rgba.extend_from_slice(&[255, 255, 255, value]);
         }
         Ok(rgba)
+    }
+
+    pub(crate) fn rasterize_alpha_controlled<E>(
+        &self,
+        region: EffectPixelRoi,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<f32>, ControlledMaskRasterError<E>> {
+        self.rasterize_region_controlled(region, checkpoint, |alpha| alpha)
     }
 
     fn rasterize_region_controlled<T, E>(

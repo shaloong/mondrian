@@ -11,6 +11,7 @@ pub(super) fn temporal_scalar_required_bytes(
     temporal_program: &PreparedTemporalValueProgram,
     demand: &EffectExecutionDemand,
     mask_rasters: &HashMap<usize, Arc<PreparedMaskRasterSet>>,
+    auxiliary_bytes: &HashMap<TemporalValueAddress, usize>,
     parallelism: std::num::NonZeroUsize,
 ) -> Result<TemporalScalarFootprint, EffectTemporalExecutionError> {
     let frame_bytes = checked_pixel_count(demand.input_roi().region())
@@ -37,6 +38,9 @@ pub(super) fn temporal_scalar_required_bytes(
         let mut processor_charge = 0usize;
         match *address {
             TemporalValueAddress::Source(_) => working.reserve_frame()?,
+            TemporalValueAddress::Auxiliary { .. } => {
+                working.reserve_bytes(auxiliary_bytes[address])?;
+            }
             TemporalValueAddress::Graph { context, node_id } => {
                 let context_ref = temporal_program.context(context)?;
                 let node = context_ref.graph.graph().node(node_id).ok_or(
@@ -53,6 +57,113 @@ pub(super) fn temporal_scalar_required_bytes(
                         )
                         .map_err(EffectTemporalExecutionError::CustomProcessor)?;
                     }
+                    EffectGraphNodeKind::ExternalInput { .. } => {
+                        return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
+                            reason: "external input was not normalized in the time-expanded plan",
+                        })
+                    }
+                    EffectGraphNodeKind::AuxiliaryEffect { input, auxiliary, op, .. } => {
+                        let input = temporal_program.address_for_input(context, *input)?;
+                        let auxiliary = temporal_program.address_for_input(context, *auxiliary)?;
+                        plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
+                        let bytes = auxiliary_bytes[&auxiliary];
+                        plan_take_sized_value(
+                            auxiliary,
+                            &mut live,
+                            &mut remaining_uses,
+                            &mut working,
+                            bytes,
+                        )?;
+                        match op {
+                            crate::EffectRenderOp::FieldDepth { grade } => {
+                                working
+                                    .ensure_transient(frame_bytes.saturating_add(
+                                        grade.scratch_bytes(demand.frame_extent()),
+                                    ))?;
+                            }
+                            crate::EffectRenderOp::AmbientOcclusion { .. }
+                            | crate::EffectRenderOp::MultiIdMatte { .. }
+                            | crate::EffectRenderOp::DataMatte { .. } => {
+                                let region = demand.input_roi().region();
+                                working.ensure_transient(
+                                    crate::adjustment::render_op_tile_scratch_bytes(
+                                        op,
+                                        region.width(),
+                                        region.height(),
+                                    ),
+                                )?;
+                            }
+                            crate::EffectRenderOp::VectorBlur { grade } => {
+                                working
+                                    .ensure_transient(frame_bytes.saturating_add(
+                                        grade.scratch_bytes(demand.frame_extent()),
+                                    ))?;
+                            }
+                            crate::EffectRenderOp::CameraLensBlur { grade }
+                            | crate::EffectRenderOp::DepthBlur {
+                                grade: crate::DepthBlurGrade { kernel: grade, .. },
+                            } => {
+                                working
+                                    .ensure_transient(frame_bytes.saturating_add(
+                                        grade.scratch_bytes(demand.frame_extent()),
+                                    ))?;
+                            }
+                            crate::EffectRenderOp::EnvironmentMap { .. }
+                            | crate::EffectRenderOp::SurfaceMap { .. }
+                            | crate::EffectRenderOp::LightingEffects { .. } => {
+                                working.ensure_transient(frame_bytes)?;
+                            }
+                            _ => {}
+                        }
+                        working.release_bytes(bytes)?;
+                    }
+                    kind if let Some(grade) = kind.motion_grade() => {
+                        let filter = grade.filter();
+                        let inputs = temporal_program
+                            .temporal_reads(*address)
+                            .and_then(|r| r.motion_frames(filter.input_count()))
+                            .ok_or(EffectTemporalExecutionError::InvalidGraphLiveness {
+                                reason: "motion window missing from the temporal schedule",
+                            })?;
+                        for &sample in inputs.iter() {
+                            if auxiliary_bytes.get(&sample).is_some_and(|size| *size != frame_bytes)
+                            {
+                                return Err(
+                                    EffectTemporalExecutionError::InvalidTemporalOperation {
+                                        reason: "motion layers require the primary image grid",
+                                    },
+                                );
+                            }
+                            plan_take_value(sample, &mut live, &mut remaining_uses, &mut working)?;
+                        }
+                        let roi = demand.input_roi().region();
+                        working.reserve_motion(filter, [roi.width(), roi.height()])?;
+                        for _ in 1..inputs.len() {
+                            working.release_frame()?;
+                        }
+                    }
+                    EffectGraphNodeKind::MultiSource { input, sources, effect } => {
+                        let input = temporal_program.address_for_input(context, *input)?;
+                        plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
+                        let mut auxiliary_inputs = HashSet::new();
+                        for &source in sources.iter().flatten() {
+                            let source = temporal_program.address_for_input(context, source)?;
+                            if auxiliary_inputs.insert(source) {
+                                plan_take_sized_value(
+                                    source,
+                                    &mut live,
+                                    &mut remaining_uses,
+                                    &mut working,
+                                    auxiliary_bytes[&source],
+                                )?;
+                            }
+                        }
+                        working.reserve_multi_source(effect, demand.frame_extent(), sources)?;
+                        for source in auxiliary_inputs {
+                            working.release_bytes(auxiliary_bytes[&source])?;
+                        }
+                        working.release_frame()?;
+                    }
                     EffectGraphNodeKind::Source => {
                         return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
                             reason: "source node was not normalized in the time-expanded plan",
@@ -60,16 +171,67 @@ pub(super) fn temporal_scalar_required_bytes(
                     }
                     EffectGraphNodeKind::UnaryEffect { input, op }
                     | EffectGraphNodeKind::DomainEffect { input, op, .. } => {
-                        let input = temporal_program.address_for_input(context, *input)?;
-                        plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
-                        if matches!(op, crate::EffectRenderOp::TemporalFrameBlend { .. }) {
-                            let sample = temporal_program.temporal_sample(*address).ok_or(
+                        let resample = op.samples_entire_input();
+                        if !resample {
+                            let input = temporal_program.address_for_input(context, *input)?;
+                            plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
+                        }
+                        if matches!(
+                            op,
+                            crate::EffectRenderOp::TemporalFrameBlend { .. }
+                                | crate::EffectRenderOp::TemporalFrameResample { .. }
+                                | crate::EffectRenderOp::TemporalGrain { .. }
+                                | crate::EffectRenderOp::Deflicker { .. }
+                                | crate::EffectRenderOp::SimpleWireRemoval {
+                                    frame_shift: Some(_),
+                                    ..
+                                }
+                                | crate::EffectRenderOp::AutoCorrectTemporal { .. }
+                                | crate::EffectRenderOp::ShadowHighlightTemporal { .. }
+                        ) {
+                            let reads = temporal_program.temporal_reads(*address).ok_or(
                                 EffectTemporalExecutionError::InvalidGraphLiveness {
-                                    reason: "temporal value has no planned sample edge",
+                                    reason: "temporal value has no planned sample bindings",
                                 },
                             )?;
-                            plan_take_value(sample, &mut live, &mut remaining_uses, &mut working)?;
-                            working.release_frame()?;
+                            for sample in reads.values() {
+                                plan_take_value(
+                                    sample,
+                                    &mut live,
+                                    &mut remaining_uses,
+                                    &mut working,
+                                )?;
+                            }
+                            // Deflicker assembles its output from a complete
+                            // current/reference pair, so the caller's budget
+                            // model charges the output/assembly plane while the
+                            // reference is still live (current + reference +
+                            // output). The first frame has no reference and
+                            // therefore needs only current + output.
+                            if matches!(op, crate::EffectRenderOp::Deflicker { .. }) {
+                                working.ensure_transient(output_bytes)?;
+                            }
+                            // Stage-B Shadow/Highlight reuses the five-plane
+                            // current-frame mapping core (two declared frame
+                            // equivalents) while the current and all contributing
+                            // neighbour rasters are still resident. Charge that
+                            // scratch before the neighbour releases so the peak
+                            // is honest: scalar (N + 2)F, plus the provider's
+                            // retained N frames where reported.
+                            if matches!(op, crate::EffectRenderOp::ShadowHighlightTemporal { .. }) {
+                                let scratch_bytes = render_op_f32_scratch_frames(op)
+                                    .checked_mul(frame_bytes)
+                                    .ok_or(
+                                        EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                                            required_bytes: usize::MAX,
+                                            budget_bytes: usize::MAX,
+                                        },
+                                    )?;
+                                working.ensure_transient(scratch_bytes)?;
+                            }
+                            for _ in reads.values().skip(usize::from(resample)) {
+                                working.release_frame()?;
+                            }
                         } else {
                             let scratch_bytes = render_op_f32_scratch_frames(op)
                                 .checked_mul(frame_bytes)
@@ -77,7 +239,14 @@ pub(super) fn temporal_scalar_required_bytes(
                                     required_bytes: usize::MAX,
                                     budget_bytes: usize::MAX,
                                 })?;
-                            working.ensure_transient(scratch_bytes)?;
+                            let roi = demand.input_roi().region();
+                            working.ensure_transient(scratch_bytes.saturating_add(
+                                crate::adjustment::render_op_tile_scratch_bytes(
+                                    op,
+                                    roi.width(),
+                                    roi.height(),
+                                ),
+                            ))?;
                             processor_charge = crate::processor_residency::frame_processor_charge(
                                 op,
                                 demand.input_roi().region().width(),
@@ -122,13 +291,31 @@ pub(super) fn temporal_scalar_required_bytes(
                         plan_take_value(right, &mut live, &mut remaining_uses, &mut working)?;
                         working.release_frame()?;
                     }
-                    EffectGraphNodeKind::MatteMix { base, graded, matte } => {
+                    EffectGraphNodeKind::MatteMix { base, graded, matte, .. } => {
                         for input in [*base, *graded, *matte] {
                             let input = temporal_program.address_for_input(context, input)?;
                             plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
                         }
                         working.release_frame()?;
                         working.release_frame()?;
+                    }
+                    EffectGraphNodeKind::PreviewWindow { original, processed, .. } => {
+                        for input in [*original, *processed] {
+                            let input = temporal_program.address_for_input(context, input)?;
+                            plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
+                        }
+                        working.release_frame()?;
+                    }
+                    EffectGraphNodeKind::GrainSampleBoxes { input, .. } => {
+                        let input = temporal_program.address_for_input(context, *input)?;
+                        if let Some(bytes) = auxiliary_bytes.get(&input)
+                            && *bytes != frame_bytes
+                        {
+                            return Err(EffectTemporalExecutionError::InvalidRoiProjection {
+                                reason: "sample boxes require a complete native-grid input",
+                            });
+                        }
+                        plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
                     }
                     EffectGraphNodeKind::MaskSource { .. } => {
                         working.reserve_frame()?;
@@ -181,6 +368,16 @@ fn plan_take_value(
     remaining_uses: &mut HashMap<TemporalValueAddress, usize>,
     working: &mut ScalarWorkingSet,
 ) -> Result<(), EffectTemporalExecutionError> {
+    plan_take_sized_value(address, live, remaining_uses, working, working.frame_bytes)
+}
+
+fn plan_take_sized_value(
+    address: TemporalValueAddress,
+    live: &mut HashSet<TemporalValueAddress>,
+    remaining_uses: &mut HashMap<TemporalValueAddress, usize>,
+    working: &mut ScalarWorkingSet,
+    bytes: usize,
+) -> Result<(), EffectTemporalExecutionError> {
     if !live.contains(&address) {
         return Err(missing_temporal_value(address));
     }
@@ -198,7 +395,7 @@ fn plan_take_value(
     if *remaining == 0 {
         live.remove(&address);
     } else {
-        working.reserve_frame()?;
+        working.reserve_bytes(bytes)?;
     }
     Ok(())
 }
@@ -213,6 +410,7 @@ pub(super) fn plan_temporal_tiles(
     tile_budget: usize,
     total_budget: usize,
     mask_rasters: &HashMap<usize, Arc<PreparedMaskRasterSet>>,
+    auxiliary_bytes: &HashMap<TemporalValueAddress, usize>,
     parallelism: std::num::NonZeroUsize,
 ) -> Result<Vec<EffectPixelRoi>, EffectTemporalExecutionError> {
     let mut pending = vec![output_roi];
@@ -234,8 +432,13 @@ pub(super) fn plan_temporal_tiles(
             tile_request.frame_extent,
             tile_request.output_roi,
         )?;
-        let required =
-            temporal_scalar_required_bytes(temporal_program, &demand, mask_rasters, parallelism)?;
+        let required = temporal_scalar_required_bytes(
+            temporal_program,
+            &demand,
+            mask_rasters,
+            auxiliary_bytes,
+            parallelism,
+        )?;
         if required.required_bytes <= tile_budget {
             tiles.push(candidate);
             if tiles.len() > MAX_TEMPORAL_SCALAR_TILES {

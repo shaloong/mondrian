@@ -2040,20 +2040,28 @@ mod tests {
             )
             .unwrap();
         let mut session = OpenFxFilterSession::prepare_selected_for_render(
-            &product,
-            &inspection,
-            plugin,
-            width,
-            height,
-            format,
-            EffectProjectGeometry::new(width, height, mondrian_core::SampleAspectRatio::SQUARE)
+            crate::openfx_host::OpenFxSessionRequest {
+                helper: &product,
+                inspection: &inspection,
+                plugin,
+                width,
+                height,
+                input_format: format,
+                project_geometry: EffectProjectGeometry::new(
+                    width,
+                    height,
+                    mondrian_core::SampleAspectRatio::SQUARE,
+                )
                 .unwrap(),
-            OpenFxContext::Filter,
-            OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
-            OpenFxRenderMode::Independent,
-            OpenFxFrameTransport::Viewport,
-            backend,
-            crate::openfx_host::OpenFxOverlayMode::Disabled,
+                context: OpenFxContext::Filter,
+                input_layout: OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                OpenFxRenderMode::Independent,
+                OpenFxFrameTransport::Viewport,
+                backend,
+                crate::openfx_host::OpenFxOverlayMode::Disabled,
+            ),
             None,
             &mut || Ok(()),
         )
@@ -2483,19 +2491,23 @@ mod tests {
         )
         .unwrap();
         let mut session = OpenFxFilterSession::prepare_selected_for_render(
-            &product,
-            &inspection,
-            plugin,
-            width,
-            height,
-            format,
-            geometry,
-            OpenFxContext::Filter,
-            OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
-            OpenFxRenderMode::Independent,
-            OpenFxFrameTransport::Viewport,
-            OpenFxRenderBackend::MetalBuffers,
-            crate::openfx_host::OpenFxOverlayMode::Disabled,
+            crate::openfx_host::OpenFxSessionRequest {
+                helper: &product,
+                inspection: &inspection,
+                plugin,
+                width,
+                height,
+                input_format: format,
+                project_geometry: geometry,
+                context: OpenFxContext::Filter,
+                input_layout: OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                OpenFxRenderMode::Independent,
+                OpenFxFrameTransport::Viewport,
+                OpenFxRenderBackend::MetalBuffers,
+                crate::openfx_host::OpenFxOverlayMode::Disabled,
+            ),
             None,
             &mut || Ok(()),
         )
@@ -3158,27 +3170,35 @@ mod tests {
         });
         let launch = || {
             let pending = OpenFxFilterSession::launch_selected_for_render(
-                &product,
-                &inspection,
-                plugin,
-                width,
-                height,
-                format,
-                EffectProjectGeometry::new(width, height, mondrian_core::SampleAspectRatio::SQUARE)
+                crate::openfx_host::OpenFxSessionRequest {
+                    helper: &product,
+                    inspection: &inspection,
+                    plugin,
+                    width,
+                    height,
+                    input_format: format,
+                    project_geometry: EffectProjectGeometry::new(
+                        width,
+                        height,
+                        mondrian_core::SampleAspectRatio::SQUARE,
+                    )
                     .unwrap(),
-                OpenFxContext::Filter,
-                OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
-                OpenFxRenderMode::Independent,
-                if device {
-                    OpenFxFrameTransport::Viewport
-                } else {
-                    OpenFxFrameTransport::CompleteImage
+                    context: OpenFxContext::Filter,
+                    input_layout: OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
                 },
-                backend,
-                crate::openfx_host::OpenFxOverlayMode::Disabled,
-                1,
-                crate::openfx_host::OpenFxBytesSupport::Disabled,
-                opencl_device,
+                crate::openfx_host::OpenFxExecutionProfile {
+                    render_mode: OpenFxRenderMode::Independent,
+                    transport: if device {
+                        OpenFxFrameTransport::Viewport
+                    } else {
+                        OpenFxFrameTransport::CompleteImage
+                    },
+                    backend,
+                    viewer_overlay: crate::openfx_host::OpenFxOverlayMode::Disabled,
+                    callback_workers: 1,
+                    parameter_bytes_support: crate::openfx_host::OpenFxBytesSupport::Disabled,
+                    opencl_device,
+                },
                 None,
                 &mut || Ok(()),
             )
@@ -3675,19 +3695,23 @@ mod tests {
             mondrian_core::ColorFrameAlpha::PremultipliedFloat,
         );
         let mut session = OpenFxFilterSession::prepare_selected_for_render(
-            &product,
-            &inspection,
-            plugin,
-            3,
-            2,
-            format,
-            EffectProjectGeometry::new(3, 2, par).unwrap(),
-            OpenFxContext::Generator,
-            OpenFxInputLayout::for_context(OpenFxContext::Generator).unwrap(),
-            OpenFxRenderMode::Independent,
-            OpenFxFrameTransport::CompleteImage,
-            OpenFxRenderBackend::Cpu,
-            crate::openfx_host::OpenFxOverlayMode::Disabled,
+            crate::openfx_host::OpenFxSessionRequest {
+                helper: &product,
+                inspection: &inspection,
+                plugin,
+                width: 3,
+                height: 2,
+                input_format: format,
+                project_geometry: EffectProjectGeometry::new(3, 2, par).unwrap(),
+                context: OpenFxContext::Generator,
+                input_layout: OpenFxInputLayout::for_context(OpenFxContext::Generator).unwrap(),
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                OpenFxRenderMode::Independent,
+                OpenFxFrameTransport::CompleteImage,
+                OpenFxRenderBackend::Cpu,
+                crate::openfx_host::OpenFxOverlayMode::Disabled,
+            ),
             None,
             &mut || Ok(()),
         )

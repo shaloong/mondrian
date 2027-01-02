@@ -389,33 +389,12 @@ fn fixture() -> NestedFixture {
         .add_effect_to_clip(clip, mondrian_effects::EffectType::BasicCorrection)
         .unwrap();
     let node = effect(&state, clip, correction);
-    for name in ["contrast", "saturation"] {
-        let parameter = node
-            .properties
-            .unique_address_for_parameter_id(
-                &mondrian_effects::EffectType::BasicCorrection.parameter_id(name).unwrap(),
-            )
-            .unwrap();
-        let value = PropertyValue::Float(1.);
-        if node.properties.property_by_address(&parameter).unwrap().1.static_value() != &value {
-            state
-                .dispatch_action(
-                    ProductAction::VisualEffect(VisualEffectProductAction::SetParameterValue(
-                        Box::new(VisualEffectSetParameterValuePayload {
-                            clip_id: clip,
-                            effect_id: correction,
-                            write: ParameterValueWrite::Value { parameter, value },
-                        }),
-                    ))
-                    .into_external_action(),
-                )
-                .unwrap();
-        }
-    }
     let exposure = node
         .properties
         .unique_address_for_parameter_id(
-            &mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap(),
+            &mondrian_effects::EffectType::BasicCorrection
+                .parameter_id("master_exposure")
+                .unwrap(),
         )
         .unwrap();
     for (frame, value) in [(0, 0.), (EXPOSURE_END, 1.)] {

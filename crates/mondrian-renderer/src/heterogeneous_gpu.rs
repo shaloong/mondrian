@@ -1043,6 +1043,12 @@ pub fn record_heterogeneous_gpu_continuation(
     completion: PreparedHeterogeneousCpuCompletion,
 ) -> Result<HeterogeneousGpuRecordedContinuation, HeterogeneousGpuContinuationError> {
     validate_completion(request, &completion)?;
+    let sampling = completion
+        .boundary_values()
+        .first()
+        .and_then(|value| value.cpu_frame().map(|frame| frame.sampling()))
+        .ok_or(HeterogeneousGpuContinuationError::InvalidPlan { reason: "gpu_frontier_missing" })?;
+    validate_gpu_readback_sampling(&completion, sampling)?;
     let batch_id = allocate_heterogeneous_gpu_batch_id()?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let inline = resources.inline_device_frontier.is_some()
@@ -1212,6 +1218,7 @@ pub fn record_heterogeneous_gpu_continuation(
         uploaded_handles,
         binding.frame_seed(),
         binding.working_color_space(),
+        sampling,
     )?;
     Ok(HeterogeneousGpuRecordedContinuation {
         output,
@@ -1254,6 +1261,7 @@ fn record_gpu_suffix(
     >,
     frame_seed: i64,
     working_color_space: WorkingColorSpace,
+    sampling: mondrian_core::ImageSampling,
 ) -> Result<
     (
         crate::GpuColorFrameHandle,
@@ -1292,6 +1300,32 @@ fn record_gpu_suffix(
                     }
                 }
                 PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::KeyMatte { input, output, producer, .. },
+                ) => {
+                    let input_handle = handles.get(input).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_key_matte_input_not_materialized",
+                        },
+                    )?;
+                    let selection = resources.compositor.record_key_selection_pass(
+                        resources.device,
+                        resources.encoder,
+                        resources.ids,
+                        resources.table,
+                        resources.resource_pool.map(Arc::as_ref),
+                        crate::gpu_compositor::KeySelectionInput::new(
+                            input_handle,
+                            producer,
+                            working_color_space,
+                        )?,
+                    )?;
+                    if handles.insert(*output, selection).is_some() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_dispatch_replaced_materialization",
+                        });
+                    }
+                }
+                PreparedHeterogeneousGpuStep::Dispatch(
                     PreparedHeterogeneousGpuDispatch::Qualifier {
                         input, output, qualifier, ..
                     },
@@ -1311,6 +1345,32 @@ fn record_gpu_suffix(
                         input_handle,
                         qualifier,
                         working_color_space,
+                    )?;
+                    retained.extend(record.scratch);
+                    if handles.insert(*output, record.output).is_some() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_dispatch_replaced_materialization",
+                        });
+                    }
+                }
+                PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::MatteFeather {
+                        input, output, kernel, ..
+                    },
+                ) => {
+                    let input_handle = handles.get(input).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_matte_feather_input_not_materialized",
+                        },
+                    )?;
+                    let record = resources.compositor.record_matte_feather_pass(
+                        resources.device,
+                        resources.encoder,
+                        resources.ids,
+                        resources.table,
+                        resources.resource_pool.map(Arc::as_ref),
+                        input_handle,
+                        *kernel,
                     )?;
                     retained.extend(record.scratch);
                     if handles.insert(*output, record.output).is_some() {
@@ -1475,6 +1535,103 @@ fn record_gpu_suffix(
                     }
                 }
                 PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::FillMatte {
+                        input, mask, output, pass, ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::SetMatte {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::DisplacementMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::GlassMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::VectorBlurMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::DataPlane {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::SurfaceProjection {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
+                    },
+                ) => {
+                    let input_handle = handles.get(input).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_auxiliary_primary_not_materialized",
+                        },
+                    )?;
+                    let mask_handle = handles.get(mask).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_auxiliary_source_not_materialized",
+                        },
+                    )?;
+                    let output_handle = resources.compositor.record_graph_auxiliary_pass(
+                        resources.device,
+                        resources.encoder,
+                        resources.ids,
+                        resources.table,
+                        resources.resource_pool.map(Arc::as_ref),
+                        input_handle,
+                        mask_handle,
+                        pass,
+                        working_color_space,
+                        sampling,
+                        sampling,
+                    )?;
+                    if handles.insert(*output, output_handle).is_some() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_dispatch_replaced_materialization",
+                        });
+                    }
+                }
+                PreparedHeterogeneousGpuStep::Dispatch(
                     PreparedHeterogeneousGpuDispatch::MaskCombine {
                         left,
                         right,
@@ -1493,7 +1650,7 @@ fn record_gpu_suffix(
                             reason: "gpu_mask_combine_right_not_materialized",
                         },
                     )?;
-                    let record = resources.compositor.record_alpha_mask_combine_pass(
+                    let record = resources.compositor.record_alpha_mask_combine_with_mode(
                         resources.device,
                         resources.queue,
                         resources.encoder,
@@ -1512,7 +1669,12 @@ fn record_gpu_suffix(
                 }
                 PreparedHeterogeneousGpuStep::Dispatch(
                     PreparedHeterogeneousGpuDispatch::MatteMix {
-                        base, graded, matte, output, ..
+                        base,
+                        graded,
+                        matte,
+                        amount,
+                        output,
+                        ..
                     },
                 ) => {
                     let base_handle = handles.get(base).ok_or(
@@ -1530,7 +1692,7 @@ fn record_gpu_suffix(
                             reason: "gpu_matte_mix_matte_not_materialized",
                         },
                     )?;
-                    let record = resources.compositor.record_matte_mix_pass(
+                    let record = resources.compositor.record_weighted_matte_mix_pass(
                         resources.device,
                         resources.encoder,
                         resources.ids,
@@ -1539,6 +1701,33 @@ fn record_gpu_suffix(
                         base_handle,
                         graded_handle,
                         matte_handle,
+                        *amount,
+                        working_color_space,
+                    )?;
+                    if handles.insert(*output, record.output).is_some() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_dispatch_replaced_materialization",
+                        });
+                    }
+                }
+                PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::GrainSampleBoxes {
+                        input, boxes, output, ..
+                    },
+                ) => {
+                    let input = handles.get(input).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_grain_sample_source_not_materialized",
+                        },
+                    )?;
+                    let record = resources.compositor.record_grain_sample_boxes_pass(
+                        resources.device,
+                        resources.encoder,
+                        resources.ids,
+                        resources.table,
+                        resources.resource_pool.map(Arc::as_ref),
+                        input,
+                        boxes,
                         working_color_space,
                     )?;
                     if handles.insert(*output, record.output).is_some() {
@@ -1558,6 +1747,38 @@ fn record_gpu_suffix(
                         .take(&handle)
                         .map_err(HeterogeneousGpuContinuationError::ResourceTable)?;
                     retained.push(resource);
+                }
+                PreparedHeterogeneousGpuStep::Dispatch(
+                    PreparedHeterogeneousGpuDispatch::PreviewWindow {
+                        original,
+                        processed,
+                        window,
+                        output,
+                        ..
+                    },
+                ) => {
+                    let get = |id| {
+                        handles.get(id).ok_or(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_preview_window_source_not_materialized",
+                        })
+                    };
+                    let record = resources.compositor.record_preview_window_pass(
+                        resources.device,
+                        resources.encoder,
+                        resources.ids,
+                        resources.table,
+                        resources.resource_pool.map(Arc::as_ref),
+                        get(original)?,
+                        get(processed)?,
+                        *window,
+                        sampling,
+                        working_color_space,
+                    )?;
+                    if handles.insert(*output, record.output).is_some() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_dispatch_replaced_materialization",
+                        });
+                    }
                 }
             }
         }
@@ -1786,6 +2007,49 @@ impl HeterogeneousGpuContinuationRuntime {
     /// evidence. A poisoned runtime rejects every later frame.
     pub const fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Execute one frozen temporal schedule on this runtime's device.
+    ///
+    /// This shares the allocator, resource table and texture pool with every
+    /// other pass this runtime records, so a time-expanded graph and the ordinary
+    /// continuation path can never disagree about resource ownership.
+    pub fn execute_temporal_schedule(
+        &mut self,
+        schedule: &mondrian_effects::PreparedEffectTemporalGpuExecution,
+        frames: &mut dyn mondrian_effects::EffectTemporalFrameProvider,
+        auxiliary: &mut dyn mondrian_effects::EffectTemporalAuxiliaryProvider,
+        working_color_space: WorkingColorSpace,
+        deadline: Instant,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<
+        crate::temporal_gpu::TemporalGpuExecution,
+        crate::temporal_gpu::TemporalGpuExecutionError,
+    > {
+        if self.poisoned {
+            return Err(crate::temporal_gpu::TemporalGpuExecutionError::RuntimePoisoned);
+        }
+        crate::temporal_gpu::execute_temporal_schedule(
+            self.temporal_gpu_device(),
+            schedule,
+            frames,
+            auxiliary,
+            working_color_space,
+            deadline,
+            cancellation,
+        )
+    }
+
+    /// Borrow this runtime's device state for one temporal schedule.
+    pub(crate) fn temporal_gpu_device(&mut self) -> crate::temporal_gpu::TemporalGpuDevice<'_> {
+        crate::temporal_gpu::TemporalGpuDevice {
+            device: &self.context.device,
+            queue: &self.context.queue,
+            compositor: &self.compositor,
+            ids: &mut self.ids,
+            table: &mut self.table,
+            resource_pool: &self.resource_pool,
+        }
     }
 
     /// Execute upload plus exact GPU suffix, wait for that submission, and
@@ -2041,7 +2305,8 @@ impl HeterogeneousGpuContinuationRuntime {
             height: extent.height(),
             color_space: binding.working_color_space(),
             data: pixels,
-        });
+        })
+        .into_evaluated_layer();
         let evidence = completed.evidence.clone();
         self.release_output(completed.output.id());
         drop(completed);
@@ -2244,16 +2509,53 @@ fn gpu_recording_device_demand(
                     }
                 })?
             }
+            PreparedHeterogeneousGpuDispatch::KeyMatte { producer, .. } => {
+                // The typed matte owns one output texture. Internal reduction
+                // dispatches share private scalar buffers within this node.
+                let extent = plan.frame_extent();
+                let size = [extent.width(), extent.height()];
+                if let mondrian_effects::GpuMatteSelection::QualifierKeyer(keyer) = producer
+                    && !crate::spatial_pass_gpu::qualifier_keyer::fits(
+                        keyer,
+                        size,
+                        &wgpu::Limits::default(),
+                    )
+                {
+                    return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_keyer_storage_binding_limit",
+                    });
+                }
+                let scratch = producer.scratch_bytes(u64::from(size[0]) * u64::from(size[1]));
+                bytes = bytes.checked_add(scratch).ok_or(
+                    HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_recording_byte_count_overflow",
+                    },
+                )?;
+                1
+            }
             PreparedHeterogeneousGpuDispatch::Qualifier { qualifier, .. } => {
                 u64::from(qualifier.gpu_pass_count())
             }
+            PreparedHeterogeneousGpuDispatch::MatteFeather { .. } => 2,
             PreparedHeterogeneousGpuDispatch::PointChain { .. }
             | PreparedHeterogeneousGpuDispatch::MattePreview { .. }
             | PreparedHeterogeneousGpuDispatch::Copy { .. }
             | PreparedHeterogeneousGpuDispatch::Blend { .. }
             | PreparedHeterogeneousGpuDispatch::Mask { .. }
+            | PreparedHeterogeneousGpuDispatch::FillMatte { .. }
+            | PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer { .. }
+            | PreparedHeterogeneousGpuDispatch::SetMatte { .. }
+            | PreparedHeterogeneousGpuDispatch::DisplacementMap { .. }
+            | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
+            | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
+            | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+            | PreparedHeterogeneousGpuDispatch::DataPlane { .. }
+            | PreparedHeterogeneousGpuDispatch::SurfaceProjection { .. }
+            | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
             | PreparedHeterogeneousGpuDispatch::MaskCombine { .. }
-            | PreparedHeterogeneousGpuDispatch::MatteMix { .. } => 1,
+            | PreparedHeterogeneousGpuDispatch::MatteMix { .. }
+            | PreparedHeterogeneousGpuDispatch::PreviewWindow { .. }
+            | PreparedHeterogeneousGpuDispatch::GrainSampleBoxes { .. } => 1,
         };
         let physical_bytes = materialization.bytes().checked_mul(physical_outputs).ok_or(
             HeterogeneousGpuContinuationError::InvalidPlan {
@@ -2270,6 +2572,67 @@ fn gpu_recording_device_demand(
                 reason: "gpu_recording_materialization_count_overflow",
             },
         )?;
+        if let PreparedHeterogeneousGpuDispatch::GlassMap { pass, .. } = dispatch {
+            let mondrian_effects::EffectGpuSpatialPass::Glass { grade, lighting, .. } = pass else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_glass_dispatch_pass_mismatch",
+                });
+            };
+            let light_count = if grade.uses_composition_lights() {
+                lighting.as_ref().map_or(0, |lights| lights.light_count())
+            } else {
+                1
+            };
+            let (scratch, planes) =
+                crate::glass_gpu::GlassGpuPlan::recording_bound(plan.frame_extent(), light_count);
+            bytes = bytes.saturating_add(scratch);
+            materializations = materializations.saturating_add(planes);
+        }
+        if let PreparedHeterogeneousGpuDispatch::VectorBlurMap { pass, .. } = dispatch {
+            let mondrian_effects::EffectGpuSpatialPass::VectorBlur { grade, .. } = pass else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_vector_blur_dispatch_pass_mismatch",
+                });
+            };
+            let (scratch, planes) =
+                crate::glass_gpu::VectorBlurGpuPlan::recording_bound(plan.frame_extent(), *grade);
+            bytes = bytes.saturating_add(scratch);
+            materializations = materializations.saturating_add(planes);
+        }
+        if let PreparedHeterogeneousGpuDispatch::DataPlane { pass, .. } = dispatch {
+            let Some((grade, _)) = pass.data_plane() else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_data_plane_dispatch_pass_mismatch",
+                });
+            };
+            let budget =
+                crate::data_plane_gpu::plan(grade, plan.frame_extent()).map_err(|error| {
+                    GpuCompositeError::SpatialChainFailed {
+                        pass: pass.name(),
+                        detail: error.to_string(),
+                    }
+                })?;
+            bytes = bytes.saturating_add(budget.scratch_bytes);
+            materializations = materializations.saturating_add(u64::from(budget.private_textures));
+        }
+        if let PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { pass, .. } = dispatch {
+            let mondrian_effects::EffectGpuSpatialPass::CameraLensBlur { grade, .. } = pass else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_camera_lens_blur_dispatch_pass_mismatch",
+                });
+            };
+            let budget = crate::camera_lens_blur_gpu::LensBlurGpuBudget::for_grade(
+                **grade,
+                plan.frame_extent(),
+                &wgpu::Limits::default(),
+            )
+            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                pass: pass.name(),
+                detail: error.to_string(),
+            })?;
+            bytes = bytes.saturating_add(budget.scratch_bytes);
+            materializations = materializations.saturating_add(1);
+        }
     }
     Ok(GpuRecordingDeviceDemand { bytes, materializations })
 }
@@ -2488,6 +2851,14 @@ fn validate_gpu_suffix_schedule(
                     waits,
                     signal,
                     ..
+                }
+                | PreparedHeterogeneousGpuDispatch::KeyMatte {
+                    node,
+                    input,
+                    output,
+                    waits,
+                    signal,
+                    ..
                 },
             ) => {
                 require_plan(live.contains(input), "gpu_qualifier_input_not_live")?;
@@ -2535,21 +2906,29 @@ fn validate_gpu_suffix_schedule(
                     waits,
                     signal,
                     ..
+                }
+                | PreparedHeterogeneousGpuDispatch::MatteFeather {
+                    node,
+                    input,
+                    output,
+                    waits,
+                    signal,
+                    ..
                 },
             ) => {
-                require_plan(live.contains(input), "gpu_matte_preview_input_not_live")?;
+                require_plan(live.contains(input), "gpu_matte_input_not_live")?;
                 require_plan(
                     waits.len() == 1 && completed.contains(&waits[0]),
-                    "gpu_matte_preview_wait_not_completed",
+                    "gpu_matte_wait_not_completed",
                 )?;
                 let input_value = plan.materialization(*input).ok_or(
                     HeterogeneousGpuContinuationError::InvalidPlan {
-                        reason: "gpu_matte_preview_input_materialization_missing",
+                        reason: "gpu_matte_input_materialization_missing",
                     },
                 )?;
                 let output_value = plan.materialization(*output).ok_or(
                     HeterogeneousGpuContinuationError::InvalidPlan {
-                        reason: "gpu_matte_preview_output_materialization_missing",
+                        reason: "gpu_matte_output_materialization_missing",
                     },
                 )?;
                 let scene_linear = EffectValueFormat::new(
@@ -2562,19 +2941,26 @@ fn validate_gpu_suffix_schedule(
                     EffectColorDomain::AlphaMask,
                     mondrian_core::ColorFrameAlpha::StraightCoverage,
                 );
+                let output_format = if matches!(
+                    step,
+                    PreparedHeterogeneousGpuStep::Dispatch(
+                        PreparedHeterogeneousGpuDispatch::MatteFeather { .. }
+                    )
+                ) {
+                    alpha_mask
+                } else {
+                    scene_linear
+                };
                 require_plan(
                     input_value.completion() == waits[0]
                         && output_value.completion() == *signal
                         && output_value.value() == *node
                         && input_value.residency().format().exact_format() == Some(alpha_mask)
-                        && output_value.residency().format().exact_format() == Some(scene_linear),
-                    "gpu_matte_preview_value_domain_or_token_mismatch",
+                        && output_value.residency().format().exact_format() == Some(output_format),
+                    "gpu_matte_value_domain_or_token_mismatch",
                 )?;
-                require_plan(
-                    live.insert(*output),
-                    "gpu_matte_preview_output_already_live",
-                )?;
-                require_plan(completed.insert(*signal), "gpu_matte_preview_signal_reused")?;
+                require_plan(live.insert(*output), "gpu_matte_output_already_live")?;
+                require_plan(completed.insert(*signal), "gpu_matte_signal_reused")?;
                 nodes.push(*node);
             }
             PreparedHeterogeneousGpuStep::Dispatch(PreparedHeterogeneousGpuDispatch::Copy {
@@ -2659,7 +3045,99 @@ fn validate_gpu_suffix_schedule(
                 waits,
                 signal,
                 ..
-            }) => {
+            })
+            | PreparedHeterogeneousGpuStep::Dispatch(
+                PreparedHeterogeneousGpuDispatch::FillMatte {
+                    node,
+                    input,
+                    mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::SetMatte {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::DisplacementMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::GlassMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::VectorBlurMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::DataPlane {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::SurfaceProjection {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                }
+                | PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                },
+            ) => {
                 require_plan(
                     live.contains(input) && live.contains(mask),
                     "gpu_mask_input_not_live",
@@ -2688,19 +3166,57 @@ fn validate_gpu_suffix_schedule(
                     EffectColorDomain::SceneLinearRgb,
                     mondrian_core::ColorFrameAlpha::StraightCoverage,
                 );
-                let alpha_mask = EffectValueFormat::new(
+                let auxiliary_domain = if matches!(
+                    step,
+                    PreparedHeterogeneousGpuStep::Dispatch(
+                        PreparedHeterogeneousGpuDispatch::ChannelCombinerLayer { .. }
+                            | PreparedHeterogeneousGpuDispatch::SetMatte { .. }
+                            | PreparedHeterogeneousGpuDispatch::DisplacementMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::DataPlane { .. }
+                            | PreparedHeterogeneousGpuDispatch::SurfaceProjection { .. }
+                            | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
+                    )
+                ) {
+                    EffectColorDomain::SceneLinearRgb
+                } else {
+                    EffectColorDomain::AlphaMask
+                };
+                let auxiliary_format = EffectValueFormat::new(
                     EffectWorkingPrecision::Float32,
-                    EffectColorDomain::AlphaMask,
+                    auxiliary_domain,
                     mondrian_core::ColorFrameAlpha::StraightCoverage,
                 );
+                let output_format = if matches!(
+                    step,
+                    PreparedHeterogeneousGpuStep::Dispatch(
+                        PreparedHeterogeneousGpuDispatch::SetMatte {
+                            pass: mondrian_effects::EffectGpuSpatialPass::SetMatte {
+                                output_matte: true,
+                                ..
+                            },
+                            ..
+                        }
+                    )
+                ) {
+                    EffectValueFormat::new(
+                        EffectWorkingPrecision::Float32,
+                        EffectColorDomain::AlphaMask,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    )
+                } else {
+                    scene_linear
+                };
                 require_plan(
                     input_value.completion() == waits[0]
                         && mask_value.completion() == waits[1]
                         && output_value.completion() == *signal
                         && output_value.value() == *node
                         && input_value.residency().format().exact_format() == Some(scene_linear)
-                        && mask_value.residency().format().exact_format() == Some(alpha_mask)
-                        && output_value.residency().format().exact_format() == Some(scene_linear),
+                        && mask_value.residency().format().exact_format() == Some(auxiliary_format)
+                        && output_value.residency().format().exact_format() == Some(output_format),
                     "gpu_mask_value_domain_or_token_mismatch",
                 )?;
                 require_plan(live.insert(*output), "gpu_mask_output_already_live")?;
@@ -2766,6 +3282,7 @@ fn validate_gpu_suffix_schedule(
                     base,
                     graded,
                     matte,
+                    amount: _,
                     output,
                     waits,
                     signal,
@@ -2821,6 +3338,106 @@ fn validate_gpu_suffix_schedule(
                 )?;
                 require_plan(live.insert(*output), "gpu_matte_mix_output_already_live")?;
                 require_plan(completed.insert(*signal), "gpu_matte_mix_signal_reused")?;
+                nodes.push(*node);
+            }
+            PreparedHeterogeneousGpuStep::Dispatch(
+                PreparedHeterogeneousGpuDispatch::PreviewWindow {
+                    node,
+                    original,
+                    processed,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                },
+            ) => {
+                require_plan(
+                    live.contains(original) && live.contains(processed),
+                    "gpu_preview_window_input_not_live",
+                )?;
+                require_plan(
+                    waits.len() == if original == processed { 1 } else { 2 }
+                        && waits.iter().all(|wait| completed.contains(wait)),
+                    "gpu_preview_window_wait_not_completed",
+                )?;
+                let scene_linear = EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                );
+                for input in [original, processed] {
+                    let value = plan.materialization(*input).ok_or(
+                        HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "gpu_preview_window_input_materialization_missing",
+                        },
+                    )?;
+                    require_plan(
+                        waits.contains(&value.completion())
+                            && value.residency().format().exact_format() == Some(scene_linear),
+                        "gpu_preview_window_input_domain_or_token_mismatch",
+                    )?;
+                }
+                let value = plan.materialization(*output).ok_or(
+                    HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_preview_window_output_materialization_missing",
+                    },
+                )?;
+                require_plan(
+                    value.value() == *node
+                        && value.completion() == *signal
+                        && value.residency().format().exact_format() == Some(scene_linear),
+                    "gpu_preview_window_output_domain_or_token_mismatch",
+                )?;
+                require_plan(
+                    live.insert(*output),
+                    "gpu_preview_window_output_already_live",
+                )?;
+                require_plan(
+                    completed.insert(*signal),
+                    "gpu_preview_window_signal_reused",
+                )?;
+                nodes.push(*node);
+            }
+            PreparedHeterogeneousGpuStep::Dispatch(
+                PreparedHeterogeneousGpuDispatch::GrainSampleBoxes {
+                    node,
+                    input,
+                    output,
+                    waits,
+                    signal,
+                    ..
+                },
+            ) => {
+                require_plan(live.contains(input), "gpu_grain_sample_input_not_live")?;
+                let scene_linear = EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                );
+                let source = plan.materialization(*input).ok_or(
+                    HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_grain_sample_input_materialization_missing",
+                    },
+                )?;
+                require_plan(
+                    waits.as_ref() == [source.completion()]
+                        && completed.contains(&source.completion())
+                        && source.residency().format().exact_format() == Some(scene_linear),
+                    "gpu_grain_sample_input_domain_or_token_mismatch",
+                )?;
+                let value = plan.materialization(*output).ok_or(
+                    HeterogeneousGpuContinuationError::InvalidPlan {
+                        reason: "gpu_grain_sample_output_materialization_missing",
+                    },
+                )?;
+                require_plan(
+                    value.value() == *node
+                        && value.completion() == *signal
+                        && value.residency().format().exact_format() == Some(scene_linear),
+                    "gpu_grain_sample_output_domain_or_token_mismatch",
+                )?;
+                require_plan(live.insert(*output), "gpu_grain_sample_output_already_live")?;
+                require_plan(completed.insert(*signal), "gpu_grain_sample_signal_reused")?;
                 nodes.push(*node);
             }
             PreparedHeterogeneousGpuStep::Dispatch(
@@ -2994,6 +3611,12 @@ fn admit_gpu_readback_frame(
 }
 
 #[cfg(test)]
+use mondrian_effects as tracer_effects;
+#[cfg(test)]
+#[path = "../../mondrian-effects/tests/support/heterogeneous_tracer.rs"]
+pub(crate) mod tracer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mondrian_core::automation::{
@@ -3035,26 +3658,7 @@ mod tests {
     }
 
     fn tracer_graph() -> Arc<CompiledEffectGraph> {
-        let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("exposure"),
-                value: PropertyValue::Float(0.25),
-            })
-            .expect("set Basic Correction exposure");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        grain
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Grain.property_path("amount"),
-                value: PropertyValue::Float(0.1),
-            })
-            .expect("set Grain amount");
-        let effects = [blur, correction, grain];
-        PreparedEffectProgram::prepare(&effects, &[], WORKING_SPACE)
-            .expect("prepare heterogeneous test program")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile heterogeneous test graph")
+        tracer::blur_exposure_grain(0.1)
     }
 
     fn gpu_dag_graph() -> Arc<CompiledEffectGraph> {
@@ -3149,7 +3753,7 @@ mod tests {
         correction
             .set_static_value_by_parameter(
                 &EffectType::BasicCorrection
-                    .parameter_id("exposure")
+                    .parameter_id("master_exposure")
                     .expect("exposure parameter ID"),
                 PropertyValue::Float(0.75),
             )
@@ -3190,43 +3794,135 @@ mod tests {
     }
 
     fn qualifier_graph(
-        mode: &str,
+        mode: mondrian_effects::QualifierMode,
         matte_preview: bool,
         invert: bool,
-        denoise_radius: i64,
+        denoise_radius: u32,
         blur_radius: f32,
+        feather_radius: f32,
     ) -> Arc<CompiledEffectGraph> {
-        let mut qualifier = EffectNode::with_defaults(EffectType::Qualifier);
+        // Exercise the shared matte primitive used by colour range and
+        // grain selection, independently of the HSL Keyer authoring schema.
+        use mondrian_effects::{
+            EffectColorDomainContract, EffectGraphBuilderState, EffectRenderOp, PreparedQualifier,
+            QualifierAuthoring, QualifierMode,
+        };
         let samples = QualifierSampleSet::new(vec![
             QualifierSample::new([0.0, 1.0, 0.0], QualifierSampleOperation::Include),
             QualifierSample::new([1.0, 0.0, 0.0], QualifierSampleOperation::Exclude),
             QualifierSample::new([0.1, 0.8, 0.2], QualifierSampleOperation::Include),
         ])
         .expect("valid qualifier samples");
-        for (parameter, value) in [
-            ("mode", PropertyValue::Enum(mode.to_owned())),
-            ("samples", PropertyValue::QualifierSamples(samples)),
-            ("three_d_tolerance", PropertyValue::Float(0.2)),
-            ("three_d_softness", PropertyValue::Float(0.15)),
-            ("denoise_radius", PropertyValue::Int(denoise_radius)),
-            ("blur_radius", PropertyValue::Float(blur_radius)),
-            ("clean_black", PropertyValue::Float(0.08)),
-            ("clean_white", PropertyValue::Float(0.12)),
-            ("invert", PropertyValue::Bool(invert)),
-            ("matte_preview", PropertyValue::Bool(matte_preview)),
-        ] {
-            qualifier
-                .set_static_value_by_parameter(
-                    &EffectType::Qualifier.parameter_id(parameter).expect("qualifier parameter ID"),
-                    value,
-                )
-                .expect("set qualifier parameter");
+        let qualifier = PreparedQualifier::new(
+            QualifierAuthoring {
+                mode,
+                hue_center_degrees: 120.,
+                hue_width_degrees: 80.,
+                hue_softness_degrees: 20.,
+                saturation_low: 0.2,
+                saturation_high: 1.,
+                saturation_softness: 0.1,
+                luminance_low: 0.,
+                luminance_high: 1.,
+                luminance_softness: 0.1,
+                samples: (mode == QualifierMode::ThreeDimensional).then_some(&samples),
+                three_d_tolerance: 0.2,
+                three_d_softness: 0.15,
+                denoise_radius,
+                blur_radius,
+                clean_black: 0.08,
+                clean_white: 0.12,
+            },
+            WORKING_SPACE,
+        )
+        .unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        let source = builder.append_unary(EffectRenderOp::GaussianBlur { radius: 2. });
+        builder.append_unary_in_domain(
+            EffectRenderOp::Qualifier { qualifier: Arc::new(qualifier) },
+            EffectColorDomainContract {
+                input: EffectColorDomain::SceneLinearRgb,
+                output: EffectColorDomain::AlphaMask,
+            },
+        );
+        if feather_radius > 0. {
+            builder.append_matte_feather(feather_radius).unwrap();
         }
-        let cpu_frontier = EffectNode::with_defaults(EffectType::GaussianBlur);
-        PreparedEffectProgram::prepare(&[cpu_frontier, qualifier], &[], WORKING_SPACE)
-            .expect("prepare qualifier program")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile qualifier graph")
+        if matte_preview {
+            builder.append_unary_in_domain(
+                EffectRenderOp::MattePreview { invert },
+                EffectColorDomainContract {
+                    input: EffectColorDomain::AlphaMask,
+                    output: EffectColorDomain::SceneLinearRgb,
+                },
+            );
+        } else {
+            let matte = builder.current_output();
+            let output = builder.add_mask(source, matte, invert, mondrian_effects::MaskOp::Add);
+            builder.set_current_output(output);
+        }
+        mondrian_effects::compile_reference_render_graph(builder.finish())
+            .expect("compile qualifier primitive")
+    }
+
+    #[test]
+    fn full_hsl_keyer_routes_to_the_typed_device_suffix_and_rejects_partial_controls() {
+        let fresh = EffectNode::with_defaults(EffectType::Qualifier);
+        let filters = ["pre_filter", "post_filter"]
+            .map(|name| EffectType::Qualifier.parameter_id(name).unwrap());
+        let mut stage_a = fresh.clone();
+        stage_a.properties = Default::default();
+        for (_, property) in fresh.properties.iter() {
+            if !filters.contains(property.descriptor.parameter_id()) {
+                stage_a.properties.upsert(property.clone());
+            }
+        }
+        assert_eq!(fresh.properties.iter().count(), 41);
+        assert_eq!(stage_a.properties.iter().count(), 39);
+        assert!(mondrian_effects::compile_clip_effect_graph(
+            &[stage_a],
+            &[],
+            TimelineTime::ZERO,
+            WORKING_SPACE
+        )
+        .is_err());
+        let compiled = mondrian_effects::compile_clip_effect_graph(
+            &[EffectNode::with_defaults(EffectType::GaussianBlur), fresh],
+            &[],
+            TimelineTime::ZERO,
+            WORKING_SPACE,
+        )
+        .expect("compile fresh HSL Keyer");
+        assert!(
+            mondrian_effects::compiled_effect_graph_supports_rgba_f32(&compiled),
+            "fresh HSL Keyer must execute on the CPU Float32 path"
+        );
+        let capability =
+            HeterogeneousGpuExecutionCapability::scene_linear_f32().expect("renderer capability");
+        let prepared = PreparedHeterogeneousEffectWork::prepare(
+            compiled,
+            capability.environment(),
+            capability.request(EXTENT, generous_graph_budget()),
+        )
+        .expect("fresh HSL Keyer plans after a single CPU blur");
+        assert_eq!(prepared.cpu_nodes().len(), 1);
+        let suffix = prepared.gpu_suffix();
+        assert_eq!(suffix.node_ids().len(), 2);
+        assert!(suffix.steps().iter().any(|step| matches!(
+            step,
+            PreparedHeterogeneousGpuStep::Dispatch(PreparedHeterogeneousGpuDispatch::KeyMatte {
+                producer: mondrian_effects::GpuMatteSelection::QualifierKeyer(_),
+                ..
+            })
+        )));
+        assert_eq!(
+            prepared.plan().output_materialization(),
+            suffix.output_materialization()
+        );
+        let demand = gpu_recording_device_demand(prepared.plan(), suffix).unwrap();
+        let image = u64::from(EXTENT.width()) * u64::from(EXTENT.height()) * 16;
+        assert_eq!(demand.materializations, 3);
+        assert_eq!(demand.bytes, 3 * image + 512);
     }
 
     fn test_input() -> Vec<[f32; 4]> {
@@ -4196,6 +4892,358 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_wgpu_channel_combiner_layer_joins_two_graph_values() {
+        use mondrian_effects::{AuxiliaryRole, ChannelCombinerChannel, ChannelCombinerGrade};
+
+        let grade = ChannelCombinerGrade::new(
+            ChannelCombinerChannel::Green,
+            ChannelCombinerChannel::Red,
+            false,
+            0.0,
+            WORKING_SPACE.luminance_coefficients(),
+        )
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter"),
+            EffectRenderOp::ChannelCombiner { grade },
+            AuxiliaryRole::Layer,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_set_matte_joins_two_graph_values() {
+        use mondrian_effects::{AuxiliaryRole, SetMatteChannel, SetMatteGrade};
+        let grade = SetMatteGrade {
+            channel: SetMatteChannel::Luminance,
+            invert: true,
+            combine: false,
+            ..Default::default()
+        };
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter"),
+            EffectRenderOp::SetMatte { grade },
+            AuxiliaryRole::Layer,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_displacement_map_joins_two_graph_values() {
+        use mondrian_effects::{
+            AuxiliaryRole, DisplacementMapBehavior, DisplacementMapChannel, DisplacementMapGrade,
+        };
+        let grade = DisplacementMapGrade::new(
+            [1.25, -0.75],
+            [
+                DisplacementMapChannel::Luminance,
+                DisplacementMapChannel::Alpha,
+            ],
+            DisplacementMapBehavior::Stretch,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter"),
+            EffectRenderOp::DisplacementMap { grade },
+            AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_glass_joins_two_graph_values() {
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter"),
+            EffectRenderOp::Glass {
+                grade: Default::default(),
+                lighting: None,
+                projection: None,
+            },
+            mondrian_effects::AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_vector_blur_joins_two_graph_values() {
+        use mondrian_effects::{
+            AuxiliaryRole, VectorBlurGrade, VectorBlurProperty, VectorBlurType,
+        };
+        let grade = VectorBlurGrade::new(
+            VectorBlurType::DirectionFading,
+            8.0,
+            30.0,
+            1.0,
+            VectorBlurProperty::Red,
+            2.5,
+            WORKING_SPACE.luminance_coefficients(),
+        )
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Vector Blur parity"),
+            EffectRenderOp::VectorBlur { grade },
+            AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_camera_lens_blur_joins_two_graph_values() {
+        use mondrian_effects::{AuxiliaryRole, CameraLensBlurGrade, CameraLensBlurParameters};
+        let grade = CameraLensBlurGrade::new(CameraLensBlurParameters {
+            radius: 9.0,
+            rotation: 28.0,
+            fringe: 125.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Camera Lens Blur parity"),
+            EffectRenderOp::CameraLensBlur { grade: Arc::new(grade) },
+            AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_surface_map_joins_two_graph_values() {
+        use mondrian_effects::surface_map::{SurfaceMapGrade, SurfaceParameters};
+        let grade = SurfaceMapGrade::new(SurfaceParameters {
+            offset: [EXTENT.width() as f32 * 0.5, EXTENT.height() as f32 * 0.5],
+            radius: EXTENT.height() as f32 * 0.45,
+            reflective: 65.,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Surface Map parity"),
+            EffectRenderOp::SurfaceMap { grade: Arc::new(grade) },
+            mondrian_effects::AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_lighting_effects_joins_two_graph_values() {
+        use mondrian_effects::lighting_effects::{
+            BumpChannel, LightType, LightingGrade, LightingParameters,
+        };
+        use mondrian_effects::AuxiliaryRole;
+
+        let mut parameters = LightingParameters::default();
+        parameters.lights[0].enabled = true;
+        parameters.lights[0].kind = LightType::Directional;
+        parameters.surface.bump_height = -43.0;
+        parameters.bump_channel = BumpChannel::Blue;
+        let grade = LightingGrade::new(parameters).unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Lighting Effects parity"),
+            EffectRenderOp::LightingEffects { grade: Arc::new(grade) },
+            AuxiliaryRole::Map,
+        );
+    }
+
+    fn assert_graph_local_auxiliary_parity(
+        context: Arc<GpuContext>,
+        operation: EffectRenderOp,
+        role: mondrian_effects::AuxiliaryRole,
+    ) {
+        let mut builder = EffectGraphBuilderState::new();
+        let source = builder.source();
+        let auxiliary =
+            builder.add_unary_from(source, EffectRenderOp::GaussianBlur { radius: 1.0 });
+        let sampling = match &operation {
+            EffectRenderOp::SetMatte { grade } => grade.sampling(),
+            EffectRenderOp::CameraLensBlur { grade } => grade.auxiliary_sampling(),
+            _ => role.default_sampling(),
+        };
+        let output = builder.add_auxiliary_effect(source, auxiliary, operation, role, sampling);
+        builder.set_current_output(output);
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let pixels = test_input();
+        let view = mondrian_effects::EffectFloatFrameView::new(
+            EXTENT,
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &pixels,
+        );
+        let expected = apply_compiled_effect_graph_rgba_f32(view, &graph, FRAME_SEED).unwrap();
+        assert_ne!(expected.pixels(), &pixels);
+        let completion = cpu_completion_with_gpu_node_count(Arc::clone(&graph), &pixels, 1);
+        assert_eq!(completion.boundary_values().len(), 2);
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let actual = runtime
+            .execute_to_cpu(
+                request(&graph, generous_gpu_grant()),
+                completion,
+                &ExecutionCancellationToken::new(),
+                gpu_test_deadline(),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+            )
+            .unwrap();
+        let max_error = actual
+            .frame()
+            .rgba_f32()
+            .data
+            .iter()
+            .flatten()
+            .zip(expected.pixels().iter().flatten())
+            .map(|(actual, expected)| {
+                assert!(actual.is_finite() && expected.is_finite());
+                (actual - expected).abs()
+            })
+            .fold(0.0f32, f32::max);
+        eprintln!("graph-local {role:?} maximum absolute error = {max_error:.9e}");
+        assert!(max_error <= 1.0e-4);
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_authored_fill_matte_matches_cpu() {
+        let Ok(context) = GpuContext::new().await else {
+            eprintln!("skipping authored Fill matte test: no GPU adapter available");
+            return;
+        };
+        let pixels = test_input();
+        let input = mondrian_effects::EffectFloatFrameView::new(
+            EXTENT,
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &pixels,
+        );
+        let masks = [
+            MaskComponent::new(
+                "Outer".to_owned(),
+                MaskEvaluation {
+                    shape: MaskShape::Rectangle {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.8,
+                        height: 1.0,
+                        corner_radius: 0.0,
+                    },
+                    opacity: 0.75,
+                    ..MaskEvaluation::default()
+                },
+            ),
+            MaskComponent::new(
+                "Cutout".to_owned(),
+                MaskEvaluation {
+                    shape: MaskShape::Ellipse {
+                        center: glam::Vec2::new(0.5, 0.5),
+                        radii: glam::Vec2::new(0.25, 0.35),
+                    },
+                    feather: 0.5,
+                    mask_op: MaskOp::Subtract,
+                    ..MaskEvaluation::default()
+                },
+            ),
+        ];
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .expect("heterogeneous GPU runtime");
+        for all_masks in [false, true] {
+            let mut effect = mondrian_effects::instantiate_effect_node(EffectType::Fill).unwrap();
+            for (parameter, value) in [
+                ("fill_mask", PropertyValue::Float(1.0)),
+                (
+                    "all_masks",
+                    PropertyValue::Float(f32::from(u8::from(all_masks))),
+                ),
+                ("invert", PropertyValue::Bool(all_masks)),
+                ("feather_x", PropertyValue::Float(1.25)),
+                ("feather_y", PropertyValue::Float(0.5)),
+                ("opacity", PropertyValue::Float(0.7)),
+            ] {
+                effect
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: EffectType::Fill.property_path(parameter),
+                        value,
+                    })
+                    .unwrap();
+            }
+            effect.instantiate_for_clip("Fill".to_owned());
+            let graph = PreparedEffectProgram::prepare(&[effect], &masks, WORKING_SPACE)
+                .unwrap()
+                .evaluate(TimelineTime::ZERO)
+                .unwrap();
+            let expected = apply_compiled_effect_graph_rgba_f32(input, &graph, FRAME_SEED)
+                .expect("authored Fill CPU reference");
+            assert_ne!(expected.pixels(), &pixels);
+            let route = crate::PreparedHeterogeneousEffectRoute::prepare(
+                Arc::clone(&graph),
+                EXTENT,
+                generous_graph_budget(),
+            )
+            .expect("prepare authored Fill GPU continuation");
+            let prepared = route.prepared_work();
+            assert!(!prepared.cpu_nodes().is_empty());
+            assert!(prepared.cpu_nodes().iter().all(|id| matches!(
+                graph.graph().node(*id).unwrap().kind,
+                mondrian_effects::EffectGraphNodeKind::MaskSource { .. }
+            )));
+            assert_eq!(
+                prepared
+                    .gpu_suffix()
+                    .steps()
+                    .iter()
+                    .filter(|step| matches!(
+                        step,
+                        PreparedHeterogeneousGpuStep::Dispatch(
+                            PreparedHeterogeneousGpuDispatch::FillMatte { .. }
+                        )
+                    ))
+                    .count(),
+                1
+            );
+            let mut session = EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(
+                8 * 1024 * 1024,
+            ));
+            session.bind_generation(GENERATION);
+            let completion = prepared
+                .execute_cpu_prefix_uncancelled(
+                    &mut session,
+                    GENERATION,
+                    input,
+                    FRAME_SEED,
+                    WORKING_SPACE,
+                )
+                .expect("rasterize authored Fill mask frontier");
+            let completed = runtime
+                .execute_to_cpu(
+                    request(&graph, generous_gpu_grant()),
+                    completion,
+                    &ExecutionCancellationToken::new(),
+                    gpu_test_deadline(),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                )
+                .expect("execute authored Fill GPU continuation");
+            let error = completed
+                .frame()
+                .rgba_f32()
+                .data
+                .iter()
+                .flatten()
+                .zip(expected.pixels().iter().flatten())
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f32, f32::max);
+            eprintln!(
+                "authored Fill matte all_masks={all_masks}, max absolute error = {error:.9e}"
+            );
+            assert!(error <= 1.0e-4);
+            assert!(runtime.table.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn real_wgpu_cpu_mask_source_frontier_matches_all_gpu_mask_operations() {
         let Ok(context) = GpuContext::new().await else {
             eprintln!("skipping heterogeneous GPU Mask test: no GPU adapter available");
@@ -4372,7 +5420,7 @@ mod tests {
                 PreparedHeterogeneousGpuDispatch::MaskCombine {
                     output,
                     signal,
-                    mask_op: MaskOp::Difference,
+                    mask_op: mondrian_effects::MaskCombineMode::Coverage(MaskOp::Difference),
                     ..
                 } => Some((*output, *signal)),
                 _ => None,
@@ -4526,6 +5574,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_wgpu_grain_color_match_agrees_with_cpu_for_every_criterion() {
+        use mondrian_effects::{
+            EffectColorDomainContract, EffectFloatFrameView, EffectGraphBuilderState,
+            EffectRenderOp, GrainColorMatchMode, PreparedQualifier,
+        };
+        let Ok(context) = GpuContext::new().await else {
+            eprintln!("skipping grain color match test: no GPU adapter available");
+            return;
+        };
+        let input = test_input();
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .expect("heterogeneous GPU runtime");
+        let mut max_error = 0.0_f32;
+        let mut intermediate = 0;
+        for mode in GrainColorMatchMode::ALL {
+            for invert in [false, true] {
+                let Some(qualifier) = PreparedQualifier::new_color_match(
+                    mode,
+                    [0.35, 0.65, 0.48],
+                    0.04,
+                    0.35,
+                    invert,
+                    WORKING_SPACE,
+                )
+                .unwrap() else {
+                    continue;
+                };
+                let mut builder = EffectGraphBuilderState::new();
+                builder.append_unary(EffectRenderOp::GaussianBlur { radius: 1.0 });
+                builder.append_unary_in_domain(
+                    EffectRenderOp::Qualifier { qualifier: Arc::new(qualifier) },
+                    EffectColorDomainContract {
+                        input: EffectColorDomain::SceneLinearRgb,
+                        output: EffectColorDomain::AlphaMask,
+                    },
+                );
+                builder.append_unary_in_domain(
+                    EffectRenderOp::MattePreview { invert: false },
+                    EffectColorDomainContract {
+                        input: EffectColorDomain::AlphaMask,
+                        output: EffectColorDomain::SceneLinearRgb,
+                    },
+                );
+                let graph =
+                    mondrian_effects::compile_reference_render_graph(builder.finish()).unwrap();
+                let source = EffectFloatFrameView::new(
+                    EXTENT,
+                    EffectValueFormat::new(
+                        EffectWorkingPrecision::Float32,
+                        EffectColorDomain::SceneLinearRgb,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    ),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    &input,
+                );
+                let expected =
+                    apply_compiled_effect_graph_rgba_f32(source, &graph, FRAME_SEED).unwrap();
+                let completed = runtime
+                    .execute_to_cpu(
+                        request(&graph, generous_gpu_grant()),
+                        cpu_completion(Arc::clone(&graph), &input),
+                        &ExecutionCancellationToken::new(),
+                        gpu_test_deadline(),
+                        mondrian_core::ImageSampling::UNIT_SQUARE,
+                    )
+                    .unwrap();
+                for (actual, expected) in
+                    completed.frame().rgba_f32().data.iter().zip(expected.pixels())
+                {
+                    intermediate += usize::from(expected[0] > 0.0 && expected[0] < 1.0);
+                    for (x, y) in actual.iter().zip(expected) {
+                        let error = (x - y).abs();
+                        assert!(error <= 1.0e-4, "{mode:?} {invert}: {x} != {y}");
+                        max_error = max_error.max(error);
+                    }
+                }
+            }
+        }
+        assert!(intermediate > 0);
+        eprintln!(
+            "All grain color match projections and inversions: maximum error {max_error:.9e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_chroma_key_retains_alpha_mask_edges_in_a_mixed_graph() {
+        use mondrian_effects::{
+            EffectColorDomainContract, EffectFloatFrameView, EffectGraphBuilderState,
+            EffectRenderOp, PreparedChromaKeyWorkbook,
+        };
+        let context = GpuContext::new().await.expect("GPU required for chroma key");
+        crate::context::assert_effect_test_adapter(&context.adapter.get_info());
+        let input = test_input();
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        for level in ["none", "high"] {
+            let mut builder = EffectGraphBuilderState::new();
+            let colour = builder.append_unary(EffectRenderOp::GaussianBlur { radius: 1. });
+            let keyer = PreparedChromaKeyWorkbook::new(
+                mondrian_core::Color::from_hex(0x808080),
+                0.15,
+                0.3,
+                51.,
+                0.,
+                level,
+            )
+            .unwrap();
+            builder.append_unary_in_domain(
+                EffectRenderOp::ChromaKeyWorkbook { keyer },
+                EffectColorDomainContract {
+                    input: EffectColorDomain::SceneLinearRgb,
+                    output: EffectColorDomain::AlphaMask,
+                },
+            );
+            let mask = builder.append_matte_feather(keyer.smoothing_feather_radius()).unwrap();
+            let output = builder.add_mask(colour, mask, true, mondrian_effects::MaskOp::Add);
+            builder.set_current_output(output);
+            let graph = mondrian_effects::compile_reference_render_graph(builder.finish()).unwrap();
+            let source = EffectFloatFrameView::new(
+                EXTENT,
+                EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                &input,
+            );
+            let expected =
+                apply_compiled_effect_graph_rgba_f32(source, &graph, FRAME_SEED).unwrap();
+            assert!(expected.pixels().iter().any(|p| p[3] > 0. && p[3] < 1.));
+            let nodes = if level == "none" { 2 } else { 3 };
+            let completed = runtime
+                .execute_to_cpu(
+                    request(&graph, generous_gpu_grant()),
+                    cpu_completion_with_gpu_node_count(Arc::clone(&graph), &input, nodes),
+                    &ExecutionCancellationToken::new(),
+                    gpu_test_deadline(),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                )
+                .unwrap();
+            let actual = &completed.frame().rgba_f32().data;
+            assert_eq!(actual.len(), expected.pixels().len());
+            for (a, b) in actual.iter().zip(expected.pixels()) {
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() <= 1e-4, "{level}: {a:?} != {b:?}");
+                }
+            }
+            assert!(runtime.table.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn real_wgpu_qualifier_matches_cpu_for_hsl_3d_refinement_mask_and_preview() {
         let Ok(context) = GpuContext::new().await else {
             eprintln!("skipping heterogeneous GPU Qualifier test: no GPU adapter available");
@@ -4538,13 +5745,62 @@ mod tests {
         )
         .expect("heterogeneous GPU runtime");
         let cases = [
-            ("hsl", false, false, 0, 0.0, 1_u64),
-            ("three_dimensional", false, true, 1, 1.0, 4_u64),
-            ("three_dimensional", true, true, 1, 1.0, 4_u64),
+            (
+                mondrian_effects::QualifierMode::Hsl,
+                false,
+                false,
+                0,
+                0.0,
+                1_u64,
+                0.0,
+            ),
+            (
+                mondrian_effects::QualifierMode::ThreeDimensional,
+                false,
+                true,
+                1,
+                1.0,
+                4_u64,
+                0.0,
+            ),
+            (
+                mondrian_effects::QualifierMode::ThreeDimensional,
+                true,
+                true,
+                1,
+                1.0,
+                4_u64,
+                0.0,
+            ),
+            (
+                mondrian_effects::QualifierMode::ThreeDimensional,
+                true,
+                false,
+                0,
+                0.0,
+                1_u64,
+                100.0,
+            ),
         ];
 
-        for (mode, matte_preview, invert, denoise_radius, blur_radius, qualifier_passes) in cases {
-            let graph = qualifier_graph(mode, matte_preview, invert, denoise_radius, blur_radius);
+        for (
+            mode,
+            matte_preview,
+            invert,
+            denoise_radius,
+            blur_radius,
+            qualifier_passes,
+            feather_radius,
+        ) in cases
+        {
+            let graph = qualifier_graph(
+                mode,
+                matte_preview,
+                invert,
+                denoise_radius,
+                blur_radius,
+                feather_radius,
+            );
             let expected = apply_compiled_effect_graph_rgba_f32(
                 mondrian_effects::EffectFloatFrameView::new(
                     mondrian_effects::EffectFrameExtent::new(EXTENT.width(), EXTENT.height()),
@@ -4569,7 +5825,10 @@ mod tests {
             )
             .expect("prepare GPU Qualifier route");
             assert_eq!(prepared.cpu_nodes().len(), 1);
-            assert_eq!(prepared.gpu_suffix().node_ids().len(), 2);
+            assert_eq!(
+                prepared.gpu_suffix().node_ids().len(),
+                2 + usize::from(feather_radius > 0.0)
+            );
             let qualifier_dispatch = prepared
                 .gpu_suffix()
                 .steps()
@@ -4602,15 +5861,37 @@ mod tests {
                 prepared.gpu_suffix(),
             )
             .expect("Qualifier recording requirements");
+            let physical_outputs = qualifier_passes + 2 + 2 * u64::from(feather_radius > 0.0);
             assert_eq!(
                 requirements.device_materializations(),
-                qualifier_passes + 2,
-                "physical admission must include upload, every private Qualifier pass texture, and final Mask/preview output"
+                physical_outputs,
+                "admission must include upload, qualifier, feather output and scratch, and final mask or preview output"
             );
-            assert_eq!(
-                requirements.device_bytes(),
-                frame_bytes * (qualifier_passes + 2)
-            );
+            assert_eq!(requirements.device_bytes(), frame_bytes * physical_outputs);
+            if feather_radius > 0.0 {
+                let extent = EffectFrameExtent::new(4096, 2160);
+                let dci = PreparedHeterogeneousEffectWork::prepare(
+                    Arc::clone(&graph),
+                    capability.environment(),
+                    capability.request(
+                        extent,
+                        EffectGraphExecutionBudget::new(2 << 30, 2 << 30, 2 << 30, 32, 64),
+                    ),
+                )
+                .expect("DCI 4K footprint plan");
+                let footprint = HeterogeneousGpuRecordingRequirements::from_prepared(
+                    dci.plan(),
+                    dci.gpu_suffix(),
+                )
+                .expect("DCI 4K footprint evidence");
+                assert_eq!(footprint.device_materializations(), physical_outputs);
+                let frame_bytes = 4096 * 2160 * 16;
+                let feather_bytes = footprint.device_bytes() - frame_bytes * (qualifier_passes + 2);
+                assert_eq!(feather_bytes, 283_115_520);
+                eprintln!(
+                    "Final matte feather DCI 4K output plus private scratch: {feather_bytes} bytes"
+                );
+            }
             assert!(matches!(
                 requirements.validate(HeterogeneousGpuResourceGrant::new(
                     requirements.upload_bytes(),
@@ -4668,7 +5949,7 @@ mod tests {
                 for channel in 0..4 {
                     assert!(
                         (actual[channel] - expected[channel]).abs() <= 1.0e-4,
-                        "mode={mode} preview={matte_preview} invert={invert} channel {channel}: actual={} expected={}",
+                        "mode={mode:?} preview={matte_preview} invert={invert} channel {channel}: actual={} expected={}",
                         actual[channel],
                         expected[channel]
                     );

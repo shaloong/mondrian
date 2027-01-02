@@ -373,6 +373,7 @@ pub(super) fn spawn(
     launch: &NativeLaunch<'_>,
     input: PipeReader,
     output: PipeWriter,
+    launcher: super::super::WorkerLauncher,
 ) -> io::Result<Child> {
     let profile = Profile::new(launch.instance)?;
     profile.restrict_storage(launch)?;
@@ -383,5 +384,5 @@ pub(super) fn spawn(
         env: environment()?,
         browser: false,
     };
-    platform::spawn_native(&launch, input, output, profile)
+    launcher.create(move || platform::spawn_native(&launch, input, output, profile))
 }

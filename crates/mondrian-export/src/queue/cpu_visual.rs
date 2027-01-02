@@ -16,6 +16,13 @@ pub(super) fn render_prepared_visual_node_into(
     let resolution = node.execution_resolution();
     let color_context = node.color_context().clone();
     let Resolution { width, height } = resolution;
+    if node.clip_effect_input().is_some() {
+        let SequenceRenderTarget::Working(output) = &mut target else {
+            return Err("historical Clip input needs a working raster target".into());
+        };
+        **output = Some(render_export_clip_effect_input(context, inputs)?);
+        return Ok(());
+    }
     let media_dependencies = context.media;
 
     let frame_contract = context.delivery_pixels.frame;
@@ -39,7 +46,7 @@ pub(super) fn render_prepared_visual_node_into(
         return Ok(());
     }
     let temporal_batches = node.evaluation().temporal_batches();
-    let heterogeneous = node.evaluation().payload();
+    let heterogeneous = &node.evaluation().payload().heterogeneous;
     let decode_limit = context.visual_session.cpu_media_decode_limit(resolution);
 
     let mut decode_cache = HashMap::<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>::with_capacity(
@@ -516,6 +523,27 @@ pub(super) fn render_prepared_visual_node_into(
     {
         control.bind_sequential_scope(scope);
     }
+    let sampling = materialization.image_sampling(resolution).map_err(|error| error.to_string())?;
+    let auxiliary_rasters = auxiliary::prepare_rasters(
+        inputs,
+        &composite_elements,
+        (EffectFrameExtent::new(width, height), sampling),
+        context,
+        &mut decode_cache,
+        &mut control,
+    )?;
+    let auxiliary_inputs = auxiliary_rasters
+        .iter()
+        .map(auxiliary::RegisteredInputs::inputs)
+        .collect::<Vec<_>>();
+    let auxiliary_sets = auxiliary_rasters
+        .iter()
+        .zip(&auxiliary_inputs)
+        .map(|(set, inputs)| {
+            mondrian_renderer::TimelineAuxiliaryInputs::new(&set.graph, set.primary, inputs)
+                .for_occurrence(set.index, set.side)
+        })
+        .collect::<Vec<_>>();
     let rendered = {
         let cpu = context.visual_session.composite_scratch.cpu_visual_execution_lease();
         let mut sources = ExportProcessorSources::new(
@@ -550,8 +578,9 @@ pub(super) fn render_prepared_visual_node_into(
             TimelineEffectColorRuntime::new(
                 color_context.engine(),
                 color_context.working_color_space(),
-                materialization.image_sampling(resolution).map_err(|error| error.to_string())?,
-            ),
+                sampling,
+            )
+            .with_auxiliary_inputs(&auxiliary_sets),
             &mut context.visual_session.composite_scratch,
             &mut control,
             Some(&mut inputs),
@@ -764,4 +793,187 @@ fn finish_cpu_visual_output(
     }
     *output_target = final_bytes;
     Ok(())
+}
+
+fn render_export_clip_effect_input(
+    context: &mut ExportFrameRenderContext<'_>,
+    inputs: &ExportNodeInputs<'_>,
+) -> Result<CpuColorFrame, String> {
+    let node = inputs.node();
+    let resolution = node.execution_resolution();
+    let materialization = node.materialization_contract();
+    let author = materialization.author_resolution();
+    let color = node.color_context();
+    let sampling = materialization.image_sampling(resolution).map_err(|error| error.to_string())?;
+    let [element] = node.evaluation().plan().elements.as_slice() else {
+        return Err("historical Clip input requires one source layer".into());
+    };
+    let mut cache = HashMap::new();
+    let batches = node.evaluation().temporal_batches();
+    if let [batch] = batches
+        && let TimelineRenderPlanElement::Media(media) = element
+        && batch.placement() == media.placement
+    {
+        return resolve_export_temporal_batches(context, inputs, batches, &mut cache)?
+            .remove(&media.placement)
+            .map(|layer| layer.frame)
+            .ok_or_else(|| "historical Clip input did not produce its temporal source".into());
+    }
+    if !batches.is_empty() {
+        return Err("historical Clip input has inconsistent temporal ownership".into());
+    }
+    let mut checkpoint = || {
+        context
+            .cancellation
+            .is_canceled()
+            .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
+    };
+    let mut control = EffectProcessorControl::new(&mut checkpoint);
+    let (frame, effect, seed, transform) = match element {
+        TimelineRenderPlanElement::Media(media) => {
+            let decode_limit = context.visual_session.cpu_media_decode_limit(resolution);
+            let decoded = decode_export_media_plan(
+                context.media,
+                media,
+                export_cpu_media_limit(node, 0, decode_limit),
+                color,
+                &mut cache,
+                context.input_color_counts.as_deref_mut(),
+                context.stage_diagnostics.as_deref_mut(),
+                context.visual_session,
+                context.cancellation,
+                ExportDecodedSourceRoute::CpuWorking,
+            )?;
+            let transform = project_export_picture_affine(
+                media.transform,
+                decoded.picture_geometry.source_to_display_affine(),
+                decoded.source_resolution,
+                decoded.extent(),
+                author,
+                resolution,
+                "historical media",
+            )?;
+            (
+                decoded.cpu_frame()?.clone(),
+                &media.effect_graph,
+                media.frame_seed,
+                transform,
+            )
+        }
+        TimelineRenderPlanElement::BasicTitle(title) => {
+            let rendered = render_export_basic_title_plan(
+                context.visual_session,
+                materialization,
+                title,
+                resolution.width,
+                resolution.height,
+                color.working_color_space(),
+            )?;
+            (
+                rendered.frame,
+                &title.effect_graph,
+                title.frame_seed,
+                rendered.transform,
+            )
+        }
+        TimelineRenderPlanElement::SolidColor(solid) => {
+            let frame = context
+                .visual_session
+                .composite_scratch
+                .materialize_effect_input_solid(
+                    resolution,
+                    sampling,
+                    solid.color,
+                    color.working_color_space(),
+                    &mut control,
+                )
+                .map_err(|error| error.to_string())?;
+            let transform = project_export_affine(
+                solid.transform,
+                author,
+                resolution,
+                author,
+                resolution,
+                "historical solid",
+            )?;
+            (frame, &solid.effect_graph, solid.frame_seed, transform)
+        }
+        TimelineRenderPlanElement::NestedSequence(nested) => {
+            let frame = prepared_export_nested_output(
+                inputs,
+                nested.placement,
+                PreparedVisualNestedSample::Current,
+            )?
+            .clone();
+            let child = export_nested_child(
+                inputs.closure(),
+                node.id(),
+                nested.placement,
+                PreparedVisualNestedSample::Current,
+            )?;
+            let source = export_visual_node(inputs.closure(), child)?.author_resolution();
+            let transform = project_export_affine(
+                nested.transform,
+                source,
+                decoded_frame_resolution(&frame),
+                author,
+                resolution,
+                "historical nested Sequence",
+            )?;
+            (frame, &nested.effect_graph, nested.frame_seed, transform)
+        }
+        _ => return Err("historical Clip input requires an independent picture".into()),
+    };
+    let raster =
+        timeline_effect_input_rasters(context, inputs, &frame, effect, &mut cache, &mut control)?;
+    let bindings = raster.iter().map(auxiliary::RegisteredInputs::inputs).collect::<Vec<_>>();
+    let sets = raster
+        .iter()
+        .zip(&bindings)
+        .map(|(set, values)| {
+            mondrian_renderer::TimelineAuxiliaryInputs::new(&set.graph, set.primary, values)
+        })
+        .collect::<Vec<_>>();
+    context
+        .visual_session
+        .composite_scratch
+        .execute_clip_effect_input(
+            &frame,
+            effect,
+            seed,
+            transform,
+            TimelineEffectColorRuntime::new(color.engine(), color.working_color_space(), sampling)
+                .with_auxiliary_inputs(&sets),
+            &mut control,
+        )
+        .map_err(|error| format!("historical Clip input failed: {error:?}"))
+}
+
+fn timeline_effect_input_rasters(
+    context: &mut ExportFrameRenderContext<'_>,
+    inputs: &ExportNodeInputs<'_>,
+    frame: &CpuColorFrame,
+    effect: &Arc<mondrian_effects::CompiledEffectGraph>,
+    cache: &mut HashMap<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>,
+    control: &mut EffectProcessorControl<'_>,
+) -> Result<Vec<auxiliary::RegisteredInputs>, String> {
+    let sample = inputs.node().clip_effect_input().ok_or("missing historical Clip input")?;
+    let element = TimelineCompositeElement::Media(TimelineMediaLayer {
+        frame,
+        opacity: 1.0,
+        blend_mode: mondrian_core::BlendMode::Normal,
+        transform: mondrian_effects::IDENTITY_AFFINE,
+        effect_graph: Arc::clone(effect),
+        frame_seed: sample.frame_seed(),
+        processor_input_plan: None,
+    });
+    let domain = mondrian_renderer::timeline_auxiliary_frame_view(frame);
+    auxiliary::prepare_rasters(
+        inputs,
+        &[element],
+        (domain.extent(), domain.sampling()),
+        context,
+        cache,
+        control,
+    )
 }

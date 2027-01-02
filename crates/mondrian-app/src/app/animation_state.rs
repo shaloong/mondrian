@@ -602,7 +602,14 @@ impl AppState {
         effect_type: EffectType,
     ) -> mondrian_core::Result<EffectId> {
         let sequence = active_sequence_for_visual_effect(self, "add_effect_to_clip")?;
-        authorable_visual_effect_clip(sequence, clip_id, "add_effect_to_clip")?;
+        let clip = authorable_visual_effect_clip(sequence, clip_id, "add_effect_to_clip")?;
+        if effect_type.requires_clip_media() && clip.media_asset_id().is_none() {
+            return Err(mondrian_core::MondrianError::WorkflowStepFailed {
+                step_id: "add_effect_to_clip".to_owned(),
+                reason: "Clip analysis requires a file-backed video Clip".to_owned(),
+            });
+        }
+        let insertion = clip.effect_insertion_index(&effect_type)?;
         let mut effect =
             self.instantiate_effect_for_active_sequence(effect_type.clone(), "add_effect_to_clip")?;
         self.resolve_effect_resources(&mut effect)?;
@@ -612,7 +619,7 @@ impl AppState {
                 let clip = seq.find_clip_mut(clip_id).ok_or_else(|| {
                     mondrian_core::MondrianError::ClipNotFound { clip_id: clip_id.to_string() }
                 })?;
-                let effect_id = clip.add_effect_node(effect);
+                let effect_id = clip.insert_effect_node_at(insertion, effect);
                 Ok((seq.id, effect_id))
             })?;
         Ok(effect_id)

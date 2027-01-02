@@ -18,6 +18,14 @@ mod temporal;
 use temporal::*;
 mod transition_inputs;
 use transition_inputs::*;
+mod auxiliary;
+mod clean_plate;
+mod data_planes;
+mod displacement;
+mod grain_calibration;
+mod probe;
+mod stage_input;
+pub use probe::{render_probe_input, OfflinePictureSources};
 
 mod audio_delivery;
 mod audio_pcm;
@@ -83,8 +91,8 @@ use mondrian_core::{
 };
 use mondrian_effects::{
     identity_compiled_effect_graph, EffectExecutionContinuity, EffectExecutionSessionConfig,
-    EffectFrameExtent, EffectFrameTileF32, EffectProcessingBackend, EffectTemporalSourceIdentity,
-    EffectWorkingPrecision, PreparedTemporalFrameSet,
+    EffectFrameExtent, EffectFrameTileF32, EffectProcessingBackend, EffectProcessorControl,
+    EffectTemporalSourceIdentity, EffectWorkingPrecision, PreparedTemporalFrameSet,
 };
 #[cfg(target_os = "linux")]
 use mondrian_media::CudaResidentHevcEncoderSession;
@@ -106,34 +114,38 @@ use mondrian_media::{
 };
 use mondrian_media::{AudioSourceCache, AudioSourceCacheConfig, AudioSourceCacheShutdownEvidence};
 use mondrian_renderer::{
+    choose_spatial_chain_for_plan,
     color::{
         GpuColorBackendContext, GpuColorExecutionSession, GpuProgramInput, GpuProgramOutputError,
         ProgramOutputBoundary, ProgramOutputModule, ProgramOutputRole, RenderColorStageDiagnostics,
         RenderColorStageGpuBlockerBreakdown, SourceColorModule, WorkingColorModule,
     },
-    color_report_vocab, execute_prepared_visual_closure, prepare_decoded_cpu_source_frame,
-    prepare_visual_frame_closure, project_affine_to_sampled_extents, project_basic_title_transform,
-    BasicTitleRasterizer, ColorFrameResidency, CpuColorFrame, GpuColorFrameHandle,
-    GpuColorFrameReadbackPlan, GpuColorFrameTextureFormat, GpuColorFrameWgpuResourcePool,
-    GpuColorFrameWgpuResourcePoolOptions, GpuContext, GpuResidentEncoderInputLease,
+    color_report_vocab, execute_prepared_visual_closure, prepare_bound_clip_effect_input_closure,
+    prepare_bound_visual_frame_closure_for_targets, prepare_decoded_cpu_source_frame,
+    project_affine_to_sampled_extents, project_basic_title_transform, BasicTitleRasterizer,
+    ColorFrameResidency, CpuColorFrame, GpuColorFrameHandle, GpuColorFrameReadbackPlan,
+    GpuColorFrameTextureFormat, GpuColorFrameWgpuResourcePool,
+    GpuColorFrameWgpuResourcePoolOptions, GpuContext, GpuResidentEncoderInputLease, GpuRoute,
     GpuVisualFrameElement, GpuVisualFrameExecutionResourceGrant, GpuVisualFrameExecutor,
     GpuVisualFrameRecord, GpuVisualFrameRequest, GpuVisualFrameSource, GpuVisualSourceLayer,
-    GpuVisualTransitionInput, GpuWorkingFloatDecision, HeterogeneousCpuPrefixSource,
-    HeterogeneousGpuCompletedEvidence, HeterogeneousGpuCompletedFrame,
-    HeterogeneousGpuContinuationError, HeterogeneousGpuContinuationRequest,
-    HeterogeneousGpuContinuationRuntime, PreparedSourceFrame, PreparedVisualChildCanvasPolicy,
+    GpuVisualSpatialPlan, GpuVisualTransitionInput, GpuWorkingFloatDecision,
+    HeterogeneousCpuPrefixSource, HeterogeneousGpuCompletedEvidence,
+    HeterogeneousGpuCompletedFrame, HeterogeneousGpuContinuationError,
+    HeterogeneousGpuContinuationRequest, HeterogeneousGpuContinuationRuntime,
+    PreparedClipEffectInputSample, PreparedSourceFrame, PreparedVisualChildCanvasPolicy,
     PreparedVisualExecutionAdapter, PreparedVisualExecutionError,
     PreparedVisualExecutionNodeInputs, PreparedVisualFrameClosure,
-    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation, PreparedVisualFrameNode,
-    PreparedVisualFrameNodeId, PreparedVisualMaterializationContract, PreparedVisualNestedSample,
-    PreparedVisualProgram, RenderColorTransformGpuOptions, RenderGpuOutputExecutionResourceGrant,
-    SourceFramePreparationIntent, TimelineAdjustmentLayer, TimelineBasicTitlePlan,
-    TimelineCompositeColorPathSummary, TimelineCompositeDiagnostics,
-    TimelineCompositeDomainBlockerBreakdown, TimelineCompositeElement,
-    TimelineCompositeLegacyBreakdown, TimelineCompositeOptions, TimelineCompositeScratch,
-    TimelineCpuCompositePrecision, TimelineCrossDissolveLayer, TimelineEffectColorRuntime,
-    TimelineEvaluationRequest, TimelineFrameExecutionRequest, TimelineMediaLayer,
-    TimelineMediaPlan, TimelineRenderPlanElement, TimelineSolidColorLayer,
+    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation,
+    PreparedVisualFrameInvocation, PreparedVisualFrameNode, PreparedVisualFrameNodeId,
+    PreparedVisualFrameTarget, PreparedVisualMaterializationContract, PreparedVisualNestedSample,
+    PreparedVisualProgram, PreparedVisualProgramBinding, RenderColorTransformGpuOptions,
+    RenderGpuOutputExecutionResourceGrant, SourceFramePreparationIntent, SpatialChainChoiceReason,
+    TimelineAdjustmentLayer, TimelineBasicTitlePlan, TimelineCompositeColorPathSummary,
+    TimelineCompositeDiagnostics, TimelineCompositeDomainBlockerBreakdown,
+    TimelineCompositeElement, TimelineCompositeLegacyBreakdown, TimelineCompositeOptions,
+    TimelineCompositeScratch, TimelineCpuCompositePrecision, TimelineCrossDissolveLayer,
+    TimelineEffectColorRuntime, TimelineEvaluationRequest, TimelineFrameExecutionRequest,
+    TimelineMediaLayer, TimelineMediaPlan, TimelineRenderPlanElement, TimelineSolidColorLayer,
     TimelineTemporalDemandBatch, TimelineTemporalSource, TimelineTransitionInput,
     TimelineTransitionInputPlan,
 };
@@ -328,6 +340,8 @@ struct ExportGpuOutputBackend {
     visual: Option<GpuVisualFrameExecutor>,
     heterogeneous_runtime: HeterogeneousGpuContinuationRuntime,
     native_import: Option<mondrian_renderer::NativeVideoImportRuntime>,
+    clean_plate: Option<Arc<mondrian_renderer::clean_plate::CleanPlateGpu>>,
+    displacement: Option<Arc<mondrian_renderer::time_displacement_gpu::TimeDisplacementGpu>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1189,7 +1203,7 @@ struct DecodedVideoLayer {
     stage_diagnostics: RenderColorStageDiagnostics,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ExportDecodedSourceRoute {
     CpuWorking,
     GpuInput,
@@ -1214,6 +1228,16 @@ enum DecodedVideoLayerPixels {
 }
 
 impl DecodedVideoLayer {
+    fn image_sampling(&self) -> Option<mondrian_core::ImageSampling> {
+        match &self.pixels {
+            DecodedVideoLayerPixels::CpuWorking { frame, .. } => Some(frame.rgba_f32().sampling),
+            DecodedVideoLayerPixels::GpuInput(source) => Some(source.sampling()),
+            DecodedVideoLayerPixels::GpuNative { .. } | DecodedVideoLayerPixels::GpuYuv { .. } => {
+                self.picture_geometry.image_sampling(self.extent()).ok()
+            }
+        }
+    }
+
     fn route(&self) -> ExportDecodedSourceRoute {
         match self.pixels {
             DecodedVideoLayerPixels::CpuWorking { .. } => ExportDecodedSourceRoute::CpuWorking,
@@ -2447,32 +2471,40 @@ pub fn check_ancillary_export_selection(
 
 fn validate_snapshot_media_revisions(timeline: &TimelineExportSnapshot) -> Result<(), String> {
     for (asset_id, dependency) in &timeline.media {
-        if !dependency.source_fingerprint.authorizes_reuse() {
-            return Err(format!(
+        validate_snapshot_media_revision(*asset_id, dependency)?;
+    }
+    Ok(())
+}
+
+fn validate_snapshot_media_revision(
+    asset_id: AssetId,
+    dependency: &crate::preset::ExportMediaDependency,
+) -> Result<(), String> {
+    if !dependency.source_fingerprint.authorizes_reuse() {
+        return Err(format!(
                 "export source revision evidence admitted for the snapshot is incomplete: asset={} path={} admitted={:?}",
                 asset_id,
                 dependency.path.display(),
                 dependency.source_fingerprint
             ));
-        }
-        let actual = MediaFileFingerprint::capture(dependency.path.as_path());
-        if !actual.authorizes_reuse() {
-            return Err(format!(
+    }
+    let actual = MediaFileFingerprint::capture(dependency.path.as_path());
+    if !actual.authorizes_reuse() {
+        return Err(format!(
                 "export source revision evidence cannot be observed completely: asset={} path={} actual={:?}",
                 asset_id,
                 dependency.path.display(),
                 actual
             ));
-        }
-        if actual != dependency.source_fingerprint {
-            return Err(format!(
-                "export source revision changed: asset={} path={} admitted={:?} actual={:?}",
-                asset_id,
-                dependency.path.display(),
-                dependency.source_fingerprint,
-                actual
-            ));
-        }
+    }
+    if actual != dependency.source_fingerprint {
+        return Err(format!(
+            "export source revision changed: asset={} path={} admitted={:?} actual={:?}",
+            asset_id,
+            dependency.path.display(),
+            dependency.source_fingerprint,
+            actual
+        ));
     }
     Ok(())
 }
@@ -3275,6 +3307,7 @@ fn preflight_timeline_visual_range_at_resolution(
                 root_resolution,
                 root_color_context.clone(),
                 TimelineVisualExecutionIntent::Export,
+                None,
                 Some(&mut sequential),
             )
             .map_err(|reason| {
@@ -3286,12 +3319,14 @@ fn preflight_timeline_visual_range_at_resolution(
                     ))
                 }
             })?;
-            let materialization_bytes = closure
-                .conservative_cpu_materialization_active_bytes()
-                .map_err(|error| JobExecutionResult::Failed(error.to_string()))?;
+            let materialization_bytes =
+                data_planes::active_bytes(&closure).map_err(JobExecutionResult::Failed)?;
             independent_cpu_peak = independent_cpu_peak
                 .filter(|_| {
-                    closure.nodes().iter().all(|node| node.evaluation().payload().is_empty())
+                    closure
+                        .nodes()
+                        .iter()
+                        .all(|node| node.evaluation().payload().heterogeneous.is_empty())
                         && closure.permits_independent_cpu_owners()
                 })
                 .map(|peak| peak.max(materialization_bytes));
@@ -3765,27 +3800,40 @@ fn render_timeline_frames_with_sink(
             Ok(samples) => samples,
             Err(error) => return JobExecutionResult::Failed(error.to_string()),
         };
+        // Both fields belong to one delivery frame. Keep diagnostics, cancellation
+        // and the sequential visual session bound for the whole sample pair.
+        let mut render_context = ExportFrameRenderContext {
+            media: &timeline.media,
+            color_environment: &timeline.color_environment,
+            alpha_mode,
+            delivery_pixels,
+            input_color_counts: Some(&mut frame_color_counts),
+            stage_diagnostics: Some(&mut frame_stage_diagnostics),
+            composite_diagnostics: Some(&mut frame_composite_diagnostics),
+            export_diagnostics: Some(&mut diagnostics.color),
+            visual_session,
+            cancellation: cancel,
+        };
+        let mut render_sample = |position, pixels: &mut Vec<u8>| {
+            render_sequence_sample_into(
+                timeline,
+                &mut render_context,
+                &timeline.sequence,
+                position,
+                Resolution { width, height },
+                root_color_context.clone(),
+                SequenceRenderTarget::Deliverable(pixels),
+            )
+        };
         let render_result = match samples {
             mondrian_renderer::picture_sampling::ProgramPictureSamples::Progressive(_) => {
                 let timeline_frame = match range.evaluation_frame(index) {
                     Ok(frame) => frame,
                     Err(error) => return JobExecutionResult::Failed(error),
                 };
-                render_timeline_frame_into_with_session_cancellable(
-                    timeline,
-                    timeline_frame,
-                    width,
-                    height,
-                    alpha_mode,
-                    root_color_context.clone(),
-                    delivery_pixels,
+                render_sample(
+                    FramePosition::new(timeline_frame, timeline.sequence.time_base()),
                     &mut canvas,
-                    Some(&mut frame_color_counts),
-                    Some(&mut frame_stage_diagnostics),
-                    Some(&mut frame_composite_diagnostics),
-                    Some(&mut diagnostics.color),
-                    visual_session,
-                    cancel,
                 )
             }
             mondrian_renderer::picture_sampling::ProgramPictureSamples::Interlaced {
@@ -3800,41 +3848,8 @@ fn render_timeline_frames_with_sink(
                     Ok(position) => second.with_position(position),
                     Err(error) => return JobExecutionResult::Failed(error),
                 };
-                let render_first = render_timeline_sample_into_with_session_cancellable(
-                    timeline,
-                    first.position(),
-                    width,
-                    height,
-                    alpha_mode,
-                    root_color_context.clone(),
-                    delivery_pixels,
-                    &mut first_field_canvas,
-                    Some(&mut frame_color_counts),
-                    Some(&mut frame_stage_diagnostics),
-                    Some(&mut frame_composite_diagnostics),
-                    Some(&mut diagnostics.color),
-                    visual_session,
-                    cancel,
-                );
-                render_first
-                    .and_then(|()| {
-                        render_timeline_sample_into_with_session_cancellable(
-                            timeline,
-                            second.position(),
-                            width,
-                            height,
-                            alpha_mode,
-                            root_color_context.clone(),
-                            delivery_pixels,
-                            &mut second_field_canvas,
-                            Some(&mut frame_color_counts),
-                            Some(&mut frame_stage_diagnostics),
-                            Some(&mut frame_composite_diagnostics),
-                            Some(&mut diagnostics.color),
-                            visual_session,
-                            cancel,
-                        )
-                    })
+                render_sample(first.position(), &mut first_field_canvas)
+                    .and_then(|()| render_sample(second.position(), &mut second_field_canvas))
                     .and_then(|()| {
                         crate::interlaced_delivery::assemble_interlaced_program_frame(
                             frame_contract,
@@ -4126,81 +4141,6 @@ fn render_timeline_frame_into_with_session(
     export_diagnostics: Option<&mut ExportJobColorDiagnostics>,
     visual_session: &mut ExportVisualRenderSession,
 ) -> Result<(), String> {
-    render_timeline_frame_into_with_session_cancellable(
-        timeline,
-        timeline_frame,
-        width,
-        height,
-        alpha_mode,
-        color_context,
-        delivery_pixels,
-        canvas,
-        input_color_counts,
-        stage_diagnostics,
-        composite_diagnostics,
-        export_diagnostics,
-        visual_session,
-        &ExecutionCancellationToken::new(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_timeline_frame_into_with_session_cancellable(
-    timeline: &TimelineExportSnapshot,
-    timeline_frame: i64,
-    width: u32,
-    height: u32,
-    alpha_mode: ExportAlphaMode,
-    color_context: ProgramColorContext,
-    delivery_pixels: ExportDeliveryPixelContract,
-    canvas: &mut Vec<u8>,
-    input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
-    stage_diagnostics: Option<&mut RenderColorStageDiagnostics>,
-    composite_diagnostics: Option<&mut TimelineCompositeDiagnostics>,
-    export_diagnostics: Option<&mut ExportJobColorDiagnostics>,
-    visual_session: &mut ExportVisualRenderSession,
-    cancellation: &ExecutionCancellationToken,
-) -> Result<(), String> {
-    render_timeline_sample_into_with_session_cancellable(
-        timeline,
-        FramePosition::new(timeline_frame, timeline.sequence.time_base()),
-        width,
-        height,
-        alpha_mode,
-        color_context,
-        delivery_pixels,
-        canvas,
-        input_color_counts,
-        stage_diagnostics,
-        composite_diagnostics,
-        export_diagnostics,
-        visual_session,
-        cancellation,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_timeline_sample_into_with_session_cancellable(
-    timeline: &TimelineExportSnapshot,
-    timeline_position: FramePosition,
-    width: u32,
-    height: u32,
-    alpha_mode: ExportAlphaMode,
-    color_context: ProgramColorContext,
-    delivery_pixels: ExportDeliveryPixelContract,
-    canvas: &mut Vec<u8>,
-    input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
-    stage_diagnostics: Option<&mut RenderColorStageDiagnostics>,
-    composite_diagnostics: Option<&mut TimelineCompositeDiagnostics>,
-    export_diagnostics: Option<&mut ExportJobColorDiagnostics>,
-    visual_session: &mut ExportVisualRenderSession,
-    cancellation: &ExecutionCancellationToken,
-) -> Result<(), String> {
-    delivery_pixels
-        .frame
-        .prepare_canvas(canvas, width, height)
-        .map_err(|error| error.to_string())?;
-
     let mut render_context = ExportFrameRenderContext {
         media: &timeline.media,
         color_environment: &timeline.color_environment,
@@ -4211,14 +4151,13 @@ fn render_timeline_sample_into_with_session_cancellable(
         composite_diagnostics,
         export_diagnostics,
         visual_session,
-        cancellation,
+        cancellation: &ExecutionCancellationToken::new(),
     };
-
-    render_sequence_sample_into(
+    render_sequence_frame_into(
         timeline,
         &mut render_context,
         &timeline.sequence,
-        timeline_position,
+        timeline_frame,
         Resolution { width, height },
         color_context,
         SequenceRenderTarget::Deliverable(canvas),
@@ -4282,6 +4221,16 @@ enum SequenceRenderTarget<'a> {
     Resident(&'a mut Option<GpuResidentEncoderInputLease>),
 }
 
+impl SequenceRenderTarget<'_> {
+    fn reborrow(&mut self) -> SequenceRenderTarget<'_> {
+        match self {
+            Self::Working(frame) => SequenceRenderTarget::Working(frame),
+            Self::Deliverable(frame) => SequenceRenderTarget::Deliverable(frame),
+            Self::Resident(frame) => SequenceRenderTarget::Resident(frame),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PreparedExportTemporalLayer {
     frame: CpuColorFrame,
@@ -4309,8 +4258,10 @@ struct ResolvedExportTitle {
 struct ExportVisualRenderSession {
     title_rasterizer: BasicTitleRasterizer,
     decode_context: PreviewDecodeSessionContext,
+    grain_calibration: grain_calibration::ExportGrainCalibrationCache,
     temporal_working_sources: ExportTemporalWorkingSources,
     prepared_visual: PreparedTimelineVisualSnapshot,
+    title_assets: Option<Arc<mondrian_core::TitleAssetMetadata>>,
     #[cfg(test)]
     reference_visual_programs: Option<PreparedVisualProgramCache>,
     #[cfg(test)]
@@ -4323,6 +4274,13 @@ struct ExportVisualRenderSession {
     effect_execution_generation: u64,
     route_contracts_sealed: bool,
     direct_cpu_range: bool,
+    clean_plate: clean_plate::Session,
+    frozen_auxiliary: auxiliary::FrozenFrames,
+    displaced_gpu: displacement::ResidentFrames,
+    displacement_stack: Vec<displacement::Stage>,
+    // Detached stage inputs have a new instance path. Keep the scheduling
+    // constraint on their shared owner until the entire Map node returns.
+    scheduling_displacement_map: bool,
 }
 
 impl ExportVisualRenderSession {
@@ -4399,11 +4357,15 @@ impl ExportVisualRenderSession {
                 .with_worker_resources(resources)
                 .with_decoder_thread_limit(resource_policy.visual_decoder_threads_per_session)
                 .build(),
+            grain_calibration: grain_calibration::ExportGrainCalibrationCache::new(
+                resource_policy.effect_cache_entries,
+            ),
             temporal_working_sources: ExportTemporalWorkingSources {
                 max_bytes: resource_policy.temporal_working_source_bytes,
                 retained: VecDeque::new(),
             },
             prepared_visual: prepared_visual.clone(),
+            title_assets: None,
             #[cfg(test)]
             reference_visual_programs: None,
             #[cfg(test)]
@@ -4416,6 +4378,11 @@ impl ExportVisualRenderSession {
             effect_execution_generation,
             route_contracts_sealed: false,
             direct_cpu_range: false,
+            clean_plate: clean_plate::Session::default(),
+            frozen_auxiliary: auxiliary::FrozenFrames::new(),
+            displaced_gpu: displacement::ResidentFrames::new(),
+            displacement_stack: Vec::new(),
+            scheduling_displacement_map: false,
         })
     }
 
@@ -4651,6 +4618,9 @@ struct ExportFrameRenderContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExportDecodeCacheKey {
     asset_id: AssetId,
+    // A data texture can have the same interpretation on the primary GPU
+    // path and as a CPU-resolved input, but the allocations are not interchangeable.
+    route: ExportDecodedSourceRoute,
     source_path: PathBuf,
     source_fingerprint: MediaFileFingerprint,
     video_stream_index: u32,
@@ -4665,18 +4635,12 @@ struct ExportDecodeCacheKey {
 }
 
 impl ExportDecodeCacheKey {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        asset_id: AssetId,
-        dependency: &crate::preset::ExportMediaDependency,
-        source_sample: mondrian_core::SourceSampleTarget,
-        source_contract: PreviewSourceColorContract,
-        preparation_intent: SourceFramePreparationIntent,
-        alpha_interpretation: AlphaInterpretation,
-        decode_resolution: Resolution,
-        source_resolution: Resolution,
-        picture_geometry: ResolvedPictureGeometry,
+        request: &ExportVideoLayerDecodeRequest<'_>,
+        route: ExportDecodedSourceRoute,
     ) -> Result<Self, String> {
+        let asset_id = request.asset_id;
+        let dependency = request.dependency;
         if !dependency.source_fingerprint.authorizes_reuse() {
             return Err(format!(
                 "asset={} path={} cannot enter the export decode cache because its admitted source revision evidence is incomplete",
@@ -4714,13 +4678,14 @@ impl ExportDecodeCacheKey {
             source_path: dependency.path.clone(),
             source_fingerprint: dependency.source_fingerprint,
             video_stream_index,
-            source_sample,
-            source_contract,
-            alpha_interpretation,
-            preparation_intent,
-            decode_resolution,
-            source_resolution,
-            picture_geometry,
+            route,
+            source_sample: request.source_sample,
+            source_contract: request.source_color,
+            alpha_interpretation: request.alpha_interpretation,
+            preparation_intent: request.preparation_intent.clone(),
+            decode_resolution: request.decode_resolution,
+            source_resolution: request.source_resolution,
+            picture_geometry: request.picture_geometry,
             camera_raw,
         })
     }
@@ -4755,6 +4720,7 @@ pub fn export_input_color_resolution_counts_for_frame(
         timeline.sequence.settings.resolution,
         color_context,
         TimelineVisualExecutionIntent::Export,
+        None,
         None,
     )?;
     let mut counts = InputColorResolutionSourceCounts::default();
@@ -4911,13 +4877,19 @@ fn record_export_media_input_color_count(
     Ok(())
 }
 
-type PreparedExportVisualClosure =
-    PreparedVisualFrameClosure<Vec<PreparedExportHeterogeneousElement>>;
+#[derive(Debug, Clone, Default)]
+struct PreparedExportNode {
+    heterogeneous: Vec<PreparedExportHeterogeneousElement>,
+    planes: data_planes::Plan,
+}
+
+type PreparedExportVisualClosure = PreparedVisualFrameClosure<PreparedExportNode>;
 
 enum PreparedExportVisualOutput {
     Root,
     NestedCpu(CpuColorFrame),
     NestedGpu(GpuColorFrameHandle),
+    EffectInputGpu(GpuColorFrameHandle, mondrian_core::ImageSampling),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4926,28 +4898,178 @@ enum ExportPreparedVisualMode {
     Gpu,
 }
 
-type ExportNodeInputs<'a> = PreparedVisualExecutionNodeInputs<
-    'a,
-    Vec<PreparedExportHeterogeneousElement>,
-    PreparedExportVisualOutput,
->;
+#[derive(Debug, thiserror::Error)]
+enum ExportPreparedVisualError {
+    #[error("{0}")]
+    Execution(String),
+    #[error("Export GPU temporal picture refused: {0}")]
+    TemporalPictureRefused(String),
+    #[error("Export GPU spatial chain refused at {width}x{height}: {reason:?}")]
+    SpatialChainRefused {
+        width: u32,
+        height: u32,
+        reason: SpatialChainChoiceReason,
+    },
+}
+
+impl From<String> for ExportPreparedVisualError {
+    fn from(message: String) -> Self {
+        Self::Execution(message)
+    }
+}
+
+type ExportNodeInputs<'a> =
+    PreparedVisualExecutionNodeInputs<'a, PreparedExportNode, PreparedExportVisualOutput>;
 
 struct ExportPreparedVisualAdapter<'context, 'resources, 'target> {
     context: &'context mut ExportFrameRenderContext<'resources>,
+    timeline: &'context TimelineExportSnapshot,
     root_target: Option<SequenceRenderTarget<'target>>,
     mode: ExportPreparedVisualMode,
 }
 
-impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
+impl PreparedVisualExecutionAdapter<PreparedExportNode>
     for ExportPreparedVisualAdapter<'_, '_, '_>
 {
     type Output = PreparedExportVisualOutput;
-    type Error = String;
+    type Error = ExportPreparedVisualError;
 
     fn materialize_node(
         &mut self,
         inputs: ExportNodeInputs<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        // Scheduling pixels decide exact sample times. Even a CPU visual
+        // node normally permits independent temporal GPU readbacks, so an
+        // adapter mode alone cannot define this boundary.
+        let inherited = self.context.visual_session.scheduling_displacement_map;
+        if !inherited && !displacement::is_map_subtree(&inputs) {
+            return self.materialize_bound_node(inputs);
+        }
+        if !inputs.node().evaluation().payload().heterogeneous.is_empty() {
+            return Err("displacement Map requires a CPU-readable source graph".to_owned().into());
+        }
+        let saved = std::mem::replace(&mut self.mode, ExportPreparedVisualMode::Cpu);
+        self.context.visual_session.scheduling_displacement_map = true;
+        let result = self.materialize_bound_node(inputs);
+        self.context.visual_session.scheduling_displacement_map = inherited;
+        self.mode = saved;
+        result
+    }
+}
+
+impl ExportPreparedVisualAdapter<'_, '_, '_> {
+    fn materialize_bound_node(
+        &mut self,
+        inputs: ExportNodeInputs<'_>,
+    ) -> Result<PreparedExportVisualOutput, ExportPreparedVisualError> {
+        let planes = &inputs.node().evaluation().payload().planes;
+        let displaced = displacement::required(inputs.node());
+        let reduce = inputs.node().auxiliary_visual_sources().iter().any(|(_, source)| {
+            matches!(
+                source,
+                mondrian_renderer::PreparedAuxiliaryVisualSource::CleanPlate(_)
+            )
+        });
+        if !reduce && !displaced && planes.retained_bytes == 0 {
+            return self.render_node(inputs);
+        }
+        let (mut frames, plates) = if reduce {
+            clean_plate::reduce_node(self.timeline, self.context, &inputs, self.mode)?
+        } else {
+            (auxiliary::FrozenFrames::new(), 0)
+        };
+        if planes.retained_bytes > 0 {
+            let required = inputs
+                .closure()
+                .conservative_cpu_materialization_active_bytes()
+                .map_err(|error| error.to_string())?
+                .checked_add(plates)
+                .and_then(|bytes| bytes.checked_add(planes.peak_bytes))
+                .ok_or_else(|| "native plane and reduction working set overflow".to_owned())?;
+            self.context
+                .visual_session
+                .composite_scratch
+                .admit_cpu_active_working_set(required, TimelineCpuCompositePrecision::Float32)
+                .map_err(|error| format!("export native plane working set: {error}"))?;
+            planes.materialize(
+                &mut frames,
+                inputs.node().color_context().working_color_space(),
+                self.context.cancellation,
+            )?;
+        }
+        let reserved = plates
+            .checked_add(planes.retained_bytes)
+            .ok_or_else(|| "export frozen auxiliary size overflow".to_owned())?;
+        let (resident, reserved) = if displaced {
+            displacement::materialize(
+                self.timeline,
+                self.context,
+                &inputs,
+                self.mode,
+                &mut frames,
+                reserved,
+            )?
+        } else {
+            (displacement::ResidentFrames::new(), reserved)
+        };
+        let saved_gpu = std::mem::replace(&mut self.context.visual_session.displaced_gpu, resident);
+        let previous = std::mem::replace(&mut self.context.visual_session.frozen_auxiliary, frames);
+        let result = auxiliary::with_cpu_reservation(self.context, reserved, |context| {
+            let mut adapter = ExportPreparedVisualAdapter {
+                context,
+                timeline: self.timeline,
+                root_target: self.root_target.take(),
+                mode: self.mode,
+            };
+            let result = adapter.render_node(inputs);
+            self.root_target = adapter.root_target;
+            result
+        });
+        self.context.visual_session.displaced_gpu = saved_gpu;
+        self.context.visual_session.frozen_auxiliary = previous;
+        result
+    }
+
+    /// Deduct the directories once around the entire execution, including
+    /// detached children, before the normal per-node pixel reservations.
+    fn execute(
+        &mut self,
+        closure: &PreparedExportVisualClosure,
+    ) -> Result<PreparedExportVisualOutput, PreparedVisualExecutionError<ExportPreparedVisualError>>
+    {
+        let bytes = data_planes::catalog_bytes(closure).map_err(|error| {
+            PreparedVisualExecutionError::Adapter(ExportPreparedVisualError::Execution(error))
+        })?;
+        if bytes == 0 {
+            return execute_prepared_visual_closure(closure, self);
+        }
+        auxiliary::with_cpu_reservation(self.context, bytes, |context| {
+            let mut adapter = ExportPreparedVisualAdapter {
+                context,
+                timeline: self.timeline,
+                root_target: self.root_target.take(),
+                mode: self.mode,
+            };
+            let result = execute_prepared_visual_closure(closure, &mut adapter);
+            self.root_target = adapter.root_target;
+            Ok(result)
+        })
+        .map_err(PreparedVisualExecutionError::Adapter)?
+    }
+
+    fn render_node(
+        &mut self,
+        inputs: ExportNodeInputs<'_>,
+    ) -> Result<PreparedExportVisualOutput, ExportPreparedVisualError> {
+        if inputs.is_root()
+            && self.root_target.is_none()
+            && self.mode == ExportPreparedVisualMode::Gpu
+            && inputs.node().clip_effect_input().is_some()
+        {
+            let (frame, sampling) = render_prepared_visual_node_gpu(self.context, &inputs, false)?;
+            let sampling = sampling.ok_or("detached GPU stage input lost sampling".to_owned())?;
+            return Ok(PreparedExportVisualOutput::EffectInputGpu(frame, sampling));
+        }
         if inputs.is_root() {
             let target = self
                 .root_target
@@ -4964,15 +5086,28 @@ impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
             return Ok(PreparedExportVisualOutput::Root);
         }
 
-        let inbound = inputs.inbound_binding().ok_or_else(|| {
-            format!(
-                "prepared export nested node {} has no inbound binding",
-                inputs.node().id().index()
-            )
-        })?;
+        let parent_working = inputs
+            .inbound_binding()
+            .map(|binding| binding.parent_working_color_space())
+            .or_else(|| {
+                let (parent, _) = inputs.inbound_auxiliary()?;
+                inputs
+                    .closure()
+                    .node(parent)
+                    .map(|node| node.color_context().working_color_space())
+            })
+            .ok_or_else(|| {
+                format!(
+                    "prepared export nested node {} has no inbound binding",
+                    inputs.node().id().index()
+                )
+            })?;
         if self.mode == ExportPreparedVisualMode::Gpu {
-            let output = render_prepared_visual_node_gpu(self.context, &inputs, false)?;
-            let parent_working = inbound.parent_working_color_space();
+            let (output, source_sampling) =
+                render_prepared_visual_node_gpu(self.context, &inputs, false)?;
+            if let Some(sampling) = source_sampling {
+                return Ok(PreparedExportVisualOutput::EffectInputGpu(output, sampling));
+            }
             let (output, stage_diagnostics) =
                 self.context.visual_session.gpu_output.convert_gpu_working_frame(
                     &output,
@@ -4998,7 +5133,6 @@ impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
                 inputs.node().sequence_id()
             )
         })?;
-        let parent_working = inbound.parent_working_color_space();
         if frame.descriptor().color_space.working() != Some(parent_working) {
             let converted = WorkingColorModule::execute_cpu(
                 &frame,
@@ -5027,6 +5161,9 @@ fn prepared_export_nested_output<'a>(
             "prepared export child for Clip {} returned a GPU output to the CPU Adapter",
             placement.clip_id
         )),
+        Some(PreparedExportVisualOutput::EffectInputGpu(..)) => {
+            Err("ordinary nested CPU binding resolved an Effect input".into())
+        }
         Some(PreparedExportVisualOutput::Root) => Err(format!(
             "prepared export child for Clip {} returned the root output",
             placement.clip_id
@@ -5045,6 +5182,9 @@ fn prepared_export_nested_gpu_output(
 ) -> Result<GpuColorFrameHandle, String> {
     match inputs.nested_output(placement, sample) {
         Some(PreparedExportVisualOutput::NestedGpu(frame)) => Ok(frame.clone()),
+        Some(PreparedExportVisualOutput::EffectInputGpu(..)) => {
+            Err("ordinary nested GPU binding resolved an Effect input".into())
+        }
         Some(PreparedExportVisualOutput::NestedCpu(_)) => Err(format!(
             "prepared export child for Clip {} returned a CPU output to the GPU Adapter",
             placement.clip_id
@@ -5063,7 +5203,7 @@ fn prepared_export_nested_gpu_output(
 fn export_visual_node(
     closure: &PreparedExportVisualClosure,
     node_id: PreparedVisualFrameNodeId,
-) -> Result<&PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>, String> {
+) -> Result<&PreparedVisualFrameNode<PreparedExportNode>, String> {
     closure.node(node_id).ok_or_else(|| {
         format!(
             "prepared export visual closure references missing node {}",
@@ -5088,6 +5228,7 @@ fn export_nested_child(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_export_visual_frame_closure(
     timeline: &TimelineExportSnapshot,
     visual_session: &mut ExportVisualRenderSession,
@@ -5097,171 +5238,321 @@ fn prepare_export_visual_frame_closure(
     root_resolution: Resolution,
     root_color_context: ProgramColorContext,
     intent: TimelineVisualExecutionIntent,
-    mut sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
+    clip_input: Option<&PreparedClipEffectInputSample>,
+    sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
 ) -> Result<PreparedExportVisualClosure, String> {
-    let visual_session = std::cell::RefCell::new(visual_session);
-    let closure = prepare_visual_frame_closure(
-        PreparedVisualFrameClosureRequest {
-            root_sequence,
-            sequences: &timeline.sequences,
-            root_position,
-            root_resolution,
-            root_color_context,
-            child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
-        },
-        |sequence| visual_session.borrow_mut().prepare_program(sequence),
-        |program, position, resolution, _color_context, _normalized_preview_resolution_scale| {
-            if cancellation.is_canceled() {
-                return Err("export visual execution canceled".to_owned());
-            }
-            let mut visual_session = visual_session.borrow_mut();
-            let effect_execution_generation = visual_session.effect_execution_generation;
-            let extent = EffectFrameExtent::new(resolution.width, resolution.height);
-            let prepared_frame = visual_session
-                .composite_scratch
-                .prepare_timeline_frame_execution(
-                    program.as_ref(),
-                    TimelineFrameExecutionRequest::new(
-                        intent.evaluation_request(position),
-                        effect_execution_generation,
-                        EffectExecutionContinuity::Discontinuous,
-                        extent,
-                        extent.full_frame_roi(),
-                        cancellation.clone(),
-                    ),
-                )
-                .map_err(|error| error.to_string())?;
-            for batch in prepared_frame.batches() {
-                if batch.graph().image_scale_requirement()
-                    == mondrian_effects::EffectImageScaleRequirement::Unit
+    let request = PreparedVisualFrameClosureRequest {
+        root_sequence,
+        sequences: &timeline.sequences,
+        root_position,
+        root_resolution,
+        root_color_context,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
+    };
+    match prepare_export_picture(
+        timeline,
+        visual_session,
+        cancellation,
+        intent,
+        sequential,
+        ExportPictureTarget::Root(request, clip_input),
+    )? {
+        ExportPicture::Frame(closure) => Ok(closure),
+        ExportPicture::Transparent(..) => Err("export root lost its frame closure".into()),
+    }
+}
+
+enum ExportPictureTarget<'a> {
+    Root(
+        PreparedVisualFrameClosureRequest<'a>,
+        Option<&'a PreparedClipEffectInputSample>,
+    ),
+    Simulation(&'a mondrian_renderer::SimulationVisualInput<'a, PreparedExportNode>),
+}
+
+enum ExportPicture {
+    Frame(PreparedExportVisualClosure),
+    Transparent(Resolution, mondrian_core::ImageSampling),
+}
+
+/// Original frames and detached history pictures share the same evaluator,
+/// frozen media domains, title assets, grain binding and route admission.
+fn prepare_export_picture(
+    timeline: &TimelineExportSnapshot,
+    visual_session: &mut ExportVisualRenderSession,
+    cancellation: &ExecutionCancellationToken,
+    intent: TimelineVisualExecutionIntent,
+    mut sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
+    target: ExportPictureTarget<'_>,
+) -> Result<ExportPicture, String> {
+    let title_assets = Arc::clone(visual_session.title_assets.get_or_insert_with(|| {
+        let mut assets: mondrian_core::TitleAssetMetadata = timeline
+            .media
+            .iter()
+            .map(|(&id, source)| {
+                let mut names = mondrian_core::TitleAssetNames::from_source(
+                    source.source_asset_name.as_deref(),
+                    &source.path,
+                );
+                if source.picture_source_extent
+                    != Some(mondrian_timeline::PictureSourceExtent::Still)
+                    && let Some(video) = &source.source_video_stream
                 {
-                    return Err(format!(
-                        "Unit-scale temporal export source materialization is unsupported for {:?}",
-                        batch.placement()
-                    ));
+                    names.set_video_stream(video);
                 }
+                (id, names)
+            })
+            .collect();
+        for (id, timecodes) in &timeline.sound_timecodes {
+            assets
+                .entry(*id)
+                .or_insert_with(|| mondrian_core::TitleAssetNames::from_source(None, Path::new("")))
+                .sound_timecodes
+                .clone_from(timecodes);
+        }
+        Arc::new(assets)
+    }));
+    let visual_session = std::cell::RefCell::new(visual_session);
+    let bind_program = |sequence: &mondrian_timeline::sequence::Sequence| {
+        let program = visual_session.borrow_mut().prepare_program(sequence)?;
+        PreparedVisualProgramBinding::checked(sequence, program).map_err(|error| error.to_string())
+    };
+    let mut catalogs = mondrian_renderer::native_plane::NativePlaneCatalogs::default();
+    let evaluate = |program: &Arc<PreparedVisualProgram>,
+                    invocation: PreparedVisualFrameInvocation<'_>| {
+        if cancellation.is_canceled() {
+            return Err("export visual execution canceled".to_owned());
+        }
+        let mut visual_session = visual_session.borrow_mut();
+        let effect_execution_generation = visual_session.effect_execution_generation;
+        let resolution = invocation.resolution;
+        let _color_context = invocation.color_context;
+        let extent = EffectFrameExtent::new(resolution.width, resolution.height);
+        let request = TimelineFrameExecutionRequest::new(
+            intent.evaluation_request(invocation.position),
+            effect_execution_generation,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            cancellation.clone(),
+        )
+        .with_title_assets(Some(Arc::clone(&title_assets)));
+        let ExportVisualRenderSession {
+            composite_scratch: scratch,
+            grain_calibration,
+            decode_context,
+            ..
+        } = &mut **visual_session;
+        let mut source = grain_calibration::CalibrationSourceContext {
+            media_dependencies: &timeline.media,
+            color_context: _color_context,
+            decode_context,
+            cancellation,
+        };
+        let bind =
+            |media: &TimelineMediaPlan,
+             time,
+             graph,
+             color_session: &mut mondrian_renderer::RenderCpuColorExecutionSession| {
+                grain_calibration.bind_graph(
+                    program,
+                    media,
+                    time,
+                    graph,
+                    &mut source,
+                    color_session,
+                )
+            };
+        let prepared_frame = match invocation.target {
+            PreparedVisualFrameTarget::Sequence => {
+                scratch.prepare_timeline_frame_execution_with_media_binding(program, request, bind)
             }
-            // The media decoder owns aspect-preserving output sizing. Bind its
-            // selected plane before temporal demand expansion or byte admission;
-            // the source resolver still validates every actual decoded sample.
-            let prepared_frame = if prepared_frame.has_unbound_temporal_media() {
-                prepared_frame
-                    .bind_temporal_media_image_domains(|input| {
-                        export_temporal_media_image_domain(
-                            &timeline.media,
-                            input.media(),
-                            resolution,
-                            _color_context,
-                        )
-                    })
-                    .map_err(|error| error.to_string())?
-            } else {
-                prepared_frame
-            };
-            let prepared_frame = {
-                let session = &mut **visual_session;
-                let scratch = &session.composite_scratch;
-                let titles = &mut session.title_rasterizer;
-                let mut checkpoint = || {
-                    cancellation
-                        .is_canceled()
-                        .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
-                };
-                let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
-                prepared_frame
-                    .bind_temporal_title_images(_color_context.working_color_space(), |input| {
-                        processor_sources::rasterize_title_wave(
-                            titles,
-                            input,
-                            _color_context.working_color_space(),
-                            &mut |bytes| {
-                                scratch
-                                    .admit_cpu_active_working_set(
-                                        bytes as u64,
-                                        TimelineCpuCompositePrecision::Float32,
-                                    )
-                                    .map_err(|error| {
-                                        mondrian_effects::EffectExecutionError::InputUnavailable {
-                                            reason: error.to_string(),
-                                        }
-                                        .into()
-                                    })
-                            },
-                            &mut control,
-                        )
-                        .map_err(|error| {
-                            mondrian_renderer::TimelineTemporalPreparationError::SourceSampling {
-                                clip_id: input.title().placement.clip_id,
-                                reason: error.to_string(),
-                            }
-                        })
-                    })
-                    .map_err(|error| error.to_string())?
-            };
-            if prepared_frame.execution_plan().is_empty() {
-                return Ok(PreparedVisualFrameEvaluation::new(
-                    prepared_frame,
-                    Vec::new(),
+            PreparedVisualFrameTarget::AuxiliaryClip(sample) => scratch
+                .prepare_auxiliary_clip_frame_execution_with_media_binding(
+                    program, request, sample, bind,
+                ),
+            PreparedVisualFrameTarget::ClipEffectInput(input) => scratch
+                .prepare_clip_effect_input_frame_execution_with_media_binding(
+                    program, request, input, bind,
+                ),
+        }
+        .map_err(|error| error.to_string())?;
+        for batch in prepared_frame.batches() {
+            if batch.graph().image_scale_requirement()
+                == mondrian_effects::EffectImageScaleRequirement::Unit
+                && !data_planes::uses_native(batch.graph())
+            {
+                return Err(format!(
+                    "Unit-scale temporal export source materialization is unsupported for {:?}",
+                    batch.placement()
                 ));
             }
-            let temporal_source_coverage_bytes = prepared_frame.source_coverage_bytes();
-            visual_session
-                .composite_scratch
-                .admit_cpu_active_working_set(
-                    temporal_source_coverage_bytes,
-                    TimelineCpuCompositePrecision::Float32,
-                )
-                .map_err(|error| {
-                    format!(
-                        "export temporal source coverage exceeds the CPU working-set grant: {error}"
+        }
+        // The media decoder owns aspect-preserving output sizing. Bind its
+        // selected plane before temporal demand expansion or byte admission;
+        // the source resolver still validates every actual decoded sample.
+        let prepared_frame = if prepared_frame.has_unbound_temporal_media() {
+            prepared_frame
+                .bind_temporal_media_image_domains(|input| {
+                    export_temporal_media_image_domain(
+                        &timeline.media,
+                        input.media(),
+                        resolution,
+                        _color_context,
                     )
-                })?;
-            let effect_frame_plan = prepare_export_effect_frame_plan(
-                program.as_ref(),
-                prepared_frame.execution_plan(),
-                resolution,
-                &mut visual_session,
-            )
-            .map_err(|error| error.to_string())?;
-            let (render_plan, mut heterogeneous) = effect_frame_plan.into_parts();
-            for route in &mut heterogeneous {
-                let original = &prepared_frame.execution_plan().elements[route.element_index];
-                let (placement, graph) = match original {
-                    TimelineRenderPlanElement::Media(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    TimelineRenderPlanElement::BasicTitle(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    TimelineRenderPlanElement::NestedSequence(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    TimelineRenderPlanElement::SolidColor(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    _ => return Err("heterogeneous source has no original Clip placement".into()),
-                };
-                if let Some(plan) = processor_sources::clip_input_plan(
-                    program,
-                    prepared_frame.request(),
-                    placement,
-                    graph,
-                )? {
-                    route.route.bind_clip_input(plan);
-                }
-            }
-            let prepared_frame = prepared_frame
-                .try_with_execution_plan(render_plan)
-                .map_err(|error| error.to_string())?;
-            Ok(PreparedVisualFrameEvaluation::new(
+                })
+                .map_err(|error| error.to_string())?
+        } else {
+            prepared_frame
+        };
+        let prepared_frame = {
+            let session = &mut **visual_session;
+            let scratch = &session.composite_scratch;
+            let titles = &mut session.title_rasterizer;
+            let mut checkpoint = || {
+                cancellation
+                    .is_canceled()
+                    .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
+            };
+            let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+            prepared_frame
+                .bind_temporal_title_images(_color_context.working_color_space(), |input| {
+                    processor_sources::rasterize_title_wave(
+                        titles,
+                        input,
+                        _color_context.working_color_space(),
+                        &mut |bytes| {
+                            scratch
+                                .admit_cpu_active_working_set(
+                                    bytes as u64,
+                                    TimelineCpuCompositePrecision::Float32,
+                                )
+                                .map_err(|error| {
+                                    mondrian_effects::EffectExecutionError::InputUnavailable {
+                                        reason: error.to_string(),
+                                    }
+                                    .into()
+                                })
+                        },
+                        &mut control,
+                    )
+                    .map_err(|error| {
+                        mondrian_renderer::TimelineTemporalPreparationError::SourceSampling {
+                            clip_id: input.title().placement.clip_id,
+                            reason: error.to_string(),
+                        }
+                    })
+                })
+                .map_err(|error| error.to_string())?
+        };
+        if prepared_frame.execution_plan().is_empty() {
+            return Ok(PreparedVisualFrameEvaluation::new(
                 prepared_frame,
-                heterogeneous,
-            ))
-        },
-    )
-    .map_err(|error| error.to_string())?;
+                PreparedExportNode::default(),
+            ));
+        }
+        let temporal_source_coverage_bytes = prepared_frame.source_coverage_bytes();
+        visual_session
+            .composite_scratch
+            .admit_cpu_active_working_set(
+                temporal_source_coverage_bytes,
+                TimelineCpuCompositePrecision::Float32,
+            )
+            .map_err(|error| {
+                format!(
+                    "export temporal source coverage exceeds the CPU working-set grant: {error}"
+                )
+            })?;
+        let effect_frame_plan = prepare_export_effect_frame_plan(
+            program.as_ref(),
+            prepared_frame.execution_plan(),
+            resolution,
+            &mut visual_session,
+        )
+        .map_err(|error| error.to_string())?;
+        let (render_plan, mut heterogeneous) = effect_frame_plan.into_parts();
+        for route in &mut heterogeneous {
+            let original = &prepared_frame.execution_plan().elements[route.element_index];
+            let (placement, graph) = match original {
+                TimelineRenderPlanElement::Media(layer) => (layer.placement, &layer.effect_graph),
+                TimelineRenderPlanElement::BasicTitle(layer) => {
+                    (layer.placement, &layer.effect_graph)
+                }
+                TimelineRenderPlanElement::NestedSequence(layer) => {
+                    (layer.placement, &layer.effect_graph)
+                }
+                TimelineRenderPlanElement::SolidColor(layer) => {
+                    (layer.placement, &layer.effect_graph)
+                }
+                _ => return Err("heterogeneous source has no original Clip placement".into()),
+            };
+            if let Some(plan) = processor_sources::clip_input_plan(
+                program,
+                prepared_frame.request(),
+                placement,
+                graph,
+            )? {
+                route.route.bind_clip_input(plan);
+            }
+        }
+        let prepared_frame = prepared_frame
+            .try_with_execution_plan(render_plan)
+            .map_err(|error| error.to_string())?;
+        let planes = data_planes::Plan::prepare(
+            prepared_frame.execution_plan(),
+            prepared_frame.batches(),
+            &timeline.media,
+            &mut catalogs,
+            &visual_session.composite_scratch,
+        )?;
+        Ok(PreparedVisualFrameEvaluation::new(
+            prepared_frame,
+            PreparedExportNode { heterogeneous, planes },
+        ))
+    };
+    let closure = match target {
+        ExportPictureTarget::Root(request, input) => match input {
+            Some(input) => {
+                prepare_bound_clip_effect_input_closure(request, input, bind_program, evaluate)
+            }
+            None => prepare_bound_visual_frame_closure_for_targets(request, bind_program, evaluate),
+        }
+        .map_err(|error| error.to_string())?,
+        ExportPictureTarget::Simulation(input) => {
+            use mondrian_renderer::PreparedSimulationPicture;
+            let range = timeline
+                .prepared_execution()
+                .ok_or("simulation requires the frozen export source range")?
+                .visual()
+                .visual_range();
+            match input.prepare(range, PreparedVisualChildCanvasPolicy::Authored, evaluate)? {
+                PreparedSimulationPicture::Frame { closure, .. } => closure,
+                PreparedSimulationPicture::Transparent { resolution, sampling, .. } => {
+                    return Ok(ExportPicture::Transparent(resolution, sampling))
+                }
+                _ => return Err("export simulation could not prepare its visual source".into()),
+            }
+        }
+    };
+    if data_planes::catalog_bytes(&closure)? != catalogs.reserved_bytes() as u64 {
+        return Err("export native plane catalog ownership changed during preparation".into());
+    }
+    drop(catalogs);
+    auxiliary::validate_assets(&closure, &timeline.media)?;
     let visual_session = visual_session.into_inner();
     let scratch = &visual_session.composite_scratch;
+    if closure
+        .nodes()
+        .iter()
+        .any(|node| node.evaluation().payload().planes.retained_bytes != 0)
+    {
+        scratch
+            .admit_cpu_active_working_set(
+                data_planes::active_bytes(&closure)?,
+                TimelineCpuCompositePrecision::Float32,
+            )
+            .map_err(|error| format!("export native plane preflight: {error}"))?;
+    }
     for node in closure.nodes() {
         node.admit_cpu_compositing(scratch, sequential.as_deref_mut()).map_err(|error| format!(
             "Sequence {} frame {} cannot enter the current export compositor after explicit Effect route selection: {error}",
@@ -5276,7 +5567,7 @@ fn prepare_export_visual_frame_closure(
     {
         admit_ordered_export_media(&closure, &timeline.media, scratch)?;
     }
-    Ok(closure)
+    Ok(ExportPicture::Frame(closure))
 }
 
 /// Account for original-grid sources before decoding or advancing any instance
@@ -5350,13 +5641,16 @@ fn admit_ordered_export_media(
         let peak = largest
             .checked_mul(3)
             .and_then(|extra| retained.checked_add(extra))
+            .and_then(|media| media.checked_add(node.evaluation().payload().planes.retained_bytes))
             .ok_or("ordered Export source working set overflowed")?;
         source_peak = source_peak.max(peak);
     }
+    let catalogs = data_planes::catalog_bytes(closure)?;
     let active = closure
         .conservative_cpu_materialization_active_bytes()
         .map_err(|error| error.to_string())?
-        .checked_add(source_peak)
+        .checked_add(catalogs)
+        .and_then(|total| total.checked_add(source_peak))
         .ok_or("ordered Export active working set overflowed")?;
     scratch
         .admit_cpu_active_working_set(active, TimelineCpuCompositePrecision::Float32)
@@ -5382,7 +5676,6 @@ impl TimelineVisualExecutionIntent {
     }
 }
 
-#[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn render_sequence_frame_into(
     timeline: &TimelineExportSnapshot,
     context: &mut ExportFrameRenderContext<'_>,
@@ -5410,8 +5703,16 @@ fn render_sequence_sample_into(
     timeline_position: FramePosition,
     resolution: Resolution,
     color_context: ProgramColorContext,
-    target: SequenceRenderTarget<'_>,
+    mut target: SequenceRenderTarget<'_>,
 ) -> Result<(), String> {
+    // The delivery format alone defines byte geometry, for frames and fields.
+    if let SequenceRenderTarget::Deliverable(canvas) = &mut target {
+        context
+            .delivery_pixels
+            .frame
+            .prepare_canvas(canvas, resolution.width, resolution.height)
+            .map_err(|error| error.to_string())?;
+    }
     let closure = prepare_export_visual_frame_closure(
         timeline,
         context.visual_session,
@@ -5422,10 +5723,36 @@ fn render_sequence_sample_into(
         color_context,
         TimelineVisualExecutionIntent::Export,
         None,
+        None,
     )?;
-    let materialization_bytes = closure
-        .conservative_cpu_materialization_active_bytes()
-        .map_err(|error| error.to_string())?;
+    execute_export_visual_frame_closure(timeline, context, &closure, target)
+}
+
+fn execute_export_visual_frame_closure(
+    timeline: &TimelineExportSnapshot,
+    context: &mut ExportFrameRenderContext<'_>,
+    closure: &PreparedExportVisualClosure,
+    target: SequenceRenderTarget<'_>,
+) -> Result<(), String> {
+    // Bind once, before choosing a backend. A GPU refusal can retry on the
+    // CPU without replaying or changing the exact historical state.
+    let Some((bound, held)) = auxiliary::bind_simulations(timeline, closure, context)? else {
+        return execute_bound_visual_frame(timeline, context, closure, target);
+    };
+    auxiliary::with_cpu_reservation(context, held, |context| {
+        execute_bound_visual_frame(timeline, context, &bound, target)
+            .map_err(ExportPreparedVisualError::Execution)
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn execute_bound_visual_frame(
+    timeline: &TimelineExportSnapshot,
+    context: &mut ExportFrameRenderContext<'_>,
+    closure: &PreparedExportVisualClosure,
+    mut target: SequenceRenderTarget<'_>,
+) -> Result<(), String> {
+    let materialization_bytes = data_planes::active_bytes(closure)?;
     context
         .visual_session
         .composite_scratch
@@ -5443,11 +5770,11 @@ fn render_sequence_sample_into(
     );
     let gpu_supported = deliverable_or_resident
         && prepared_export_visual_closure_supports_gpu(
-            &closure,
+            closure,
             context.media,
             &mut context.visual_session.composite_scratch,
         );
-    let cpu_float_supported = prepared_export_visual_closure_supports_cpu_float(&closure);
+    let cpu_float_supported = prepared_export_visual_closure_supports_cpu_float(closure);
     if resident_required && !gpu_supported {
         return Err(
             "resident export requires a fully GPU-native prepared visual closure".to_owned(),
@@ -5461,21 +5788,70 @@ fn render_sequence_sample_into(
     if resident_required && !use_gpu {
         return Err("resident export GPU visual runtime is unavailable".to_owned());
     }
-    let mode = if use_gpu {
+    let mut mode = if use_gpu {
         ExportPreparedVisualMode::Gpu
     } else {
         ExportPreparedVisualMode::Cpu
     };
-    let mut adapter = ExportPreparedVisualAdapter { context, root_target: Some(target), mode };
-    match execute_prepared_visual_closure(&closure, &mut adapter) {
-        Ok(PreparedExportVisualOutput::Root) => Ok(()),
-        Ok(PreparedExportVisualOutput::NestedCpu(_) | PreparedExportVisualOutput::NestedGpu(_)) => {
-            Err("prepared export execution returned a nested frame for the root".to_owned())
+    loop {
+        let mut adapter = ExportPreparedVisualAdapter {
+            context,
+            timeline,
+            root_target: Some(target.reborrow()),
+            mode,
+        };
+        let result = adapter.execute(closure);
+        if mode == ExportPreparedVisualMode::Gpu && result.is_err() {
+            // Drop every provisional picture on cancellation and terminal
+            // failures too, including a partially assembled displacement.
+            context.visual_session.gpu_output.discard_visual_frame();
         }
-        Err(PreparedVisualExecutionError::Structure(error)) => Err(format!(
-            "prepared export visual execution failed closed: {error}"
-        )),
-        Err(PreparedVisualExecutionError::Adapter(error)) => Err(error),
+        match result {
+            Ok(PreparedExportVisualOutput::Root) => return Ok(()),
+            Ok(
+                PreparedExportVisualOutput::NestedCpu(_)
+                | PreparedExportVisualOutput::NestedGpu(_)
+                | PreparedExportVisualOutput::EffectInputGpu(..),
+            ) => {
+                return Err(
+                    "prepared export execution returned a nested frame for the root".to_owned(),
+                );
+            }
+            Err(PreparedVisualExecutionError::Structure(error)) => {
+                return Err(format!(
+                    "prepared export visual execution failed closed: {error}"
+                ));
+            }
+            Err(PreparedVisualExecutionError::Adapter(
+                error @ (ExportPreparedVisualError::SpatialChainRefused { .. }
+                | ExportPreparedVisualError::TemporalPictureRefused(_)),
+            )) if mode == ExportPreparedVisualMode::Gpu
+                && !resident_required
+                && cpu_float_supported =>
+            {
+                if context.cancellation.is_canceled() {
+                    return Err("export visual execution canceled".to_owned());
+                }
+                tracing::debug!(%error, "Retrying Export visual frame on CPU");
+                match error {
+                    ExportPreparedVisualError::SpatialChainRefused { .. } => {
+                        let retries = &mut context
+                            .visual_session
+                            .visual_diagnostics
+                            .gpu_visual_spatial_cpu_retries;
+                        *retries = retries.saturating_add(1);
+                    }
+                    ExportPreparedVisualError::TemporalPictureRefused(_) => {
+                        record_temporal_cpu_fallback(context)
+                    }
+                    ExportPreparedVisualError::Execution(_) => {
+                        unreachable!("only a device refusal retries the visual closure")
+                    }
+                }
+                mode = ExportPreparedVisualMode::Cpu;
+            }
+            Err(PreparedVisualExecutionError::Adapter(error)) => return Err(error.to_string()),
+        }
     }
 }
 
@@ -5541,8 +5917,7 @@ fn prepared_export_transition_input_supports_cpu_float(
 
 fn compiled_effect_graph_supports_cpu_float(graph: &mondrian_effects::CompiledEffectGraph) -> bool {
     graph
-        .execution_envelope()
-        .admit_single_frame_backend(
+        .admit_single_frame_backend_with_resolved_auxiliary(
             EffectProcessingBackend::Cpu,
             EffectWorkingPrecision::Float32,
         )
@@ -5555,10 +5930,17 @@ fn prepared_export_visual_closure_supports_gpu(
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
     closure.nodes().iter().all(|node| {
-        node.evaluation().payload().is_empty()
-            && node.evaluation().temporal_batches().is_empty()
-            && node
-                .evaluation()
+        let evaluation = node.evaluation();
+        if !evaluation.payload().heterogeneous.is_empty() {
+            return false;
+        }
+        // A history leaf returns the temporal schedule's output directly. Its
+        // prefix is already in that schedule, not a second single-frame pass.
+        if let Some((layer, _)) = resident_historical_temporal_input(node) {
+            return !export_media_may_carry_associated_alpha(layer, media);
+        }
+        resident_media_temporal_batches(node)
+            && evaluation
                 .plan()
                 .elements
                 .iter()
@@ -5566,34 +5948,100 @@ fn prepared_export_visual_closure_supports_gpu(
     })
 }
 
+fn resident_historical_temporal_input(
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
+) -> Option<(
+    &mondrian_renderer::TimelineMediaPlan,
+    &TimelineTemporalDemandBatch,
+)> {
+    node.clip_effect_input()?;
+    let [TimelineRenderPlanElement::Media(media)] = node.evaluation().plan().elements.as_slice()
+    else {
+        return None;
+    };
+    let [batch] = node.evaluation().temporal_batches() else {
+        return None;
+    };
+    (media.placement == batch.placement() && resident_media_temporal_batch(batch))
+        .then_some((media, batch))
+}
+
+fn resident_media_temporal_batches(node: &PreparedVisualFrameNode<PreparedExportNode>) -> bool {
+    node.evaluation().temporal_batches().iter().all(|batch| {
+        node.evaluation().plan().elements.iter().any(|element| {
+            matches!(element,
+            TimelineRenderPlanElement::Media(media) if media.placement == batch.placement())
+        }) && resident_media_temporal_batch(batch)
+    })
+}
+
+fn resident_media_temporal_batch(batch: &TimelineTemporalDemandBatch) -> bool {
+    use mondrian_renderer::PreparedVisualAuxiliaryAddress;
+
+    if batch.graph().requires_processor_input_service()
+        || !batch
+            .source_demands()
+            .iter()
+            .all(|demand| matches!(demand.source, TimelineTemporalSource::Media { .. }))
+    {
+        return false;
+    }
+    // These sources already materialize to exact CPU Float32 leaves. Child
+    // visuals need a resident-leaf binding rather than a readback here.
+    batch
+        .visit_auxiliary_demands(
+            |key, graph, _| match key.address {
+                PreparedVisualAuxiliaryAddress::Authored(
+                    mondrian_core::VisualSourceReference::Clip { .. }
+                    | mondrian_core::VisualSourceReference::Sequence { .. },
+                ) if graph.auxiliary_inputs().iter().any(|slot| {
+                    graph
+                        .time_displacement_binding(slot.slot())
+                        .is_some_and(|(_, _, map)| map == key.slot)
+                }) =>
+                {
+                    Ok(())
+                }
+                PreparedVisualAuxiliaryAddress::TimeDisplacement => Ok(()),
+                PreparedVisualAuxiliaryAddress::Authored(
+                    mondrian_core::VisualSourceReference::Asset { .. },
+                )
+                | PreparedVisualAuxiliaryAddress::GrainSample(_)
+                | PreparedVisualAuxiliaryAddress::DataPlane(_)
+                | PreparedVisualAuxiliaryAddress::InputHistory(_)
+                | PreparedVisualAuxiliaryAddress::CleanPlate => Ok(()),
+                _ => Err(()),
+            },
+            |_| (),
+        )
+        .is_ok()
+        && batch.execution().plan_gpu_execution().is_ok()
+}
+
 fn prepared_export_element_supports_gpu(
     element: &TimelineRenderPlanElement,
     media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
-    let graph_supported = |graph: &Arc<mondrian_effects::CompiledEffectGraph>,
-                           scratch: &mut TimelineCompositeScratch| {
-        scratch.get_or_lower_effect_gpu_plan(graph).is_ok()
-    };
     match element {
         TimelineRenderPlanElement::RegisteredTransition(_) => false,
         TimelineRenderPlanElement::Media(layer) => {
             prepared_export_media_supports_gpu(layer, media, scratch)
         }
         TimelineRenderPlanElement::BasicTitle(title) => {
-            graph_supported(&title.effect_graph, scratch)
+            prepared_export_source_supports_gpu(&title.effect_graph, scratch)
         }
         TimelineRenderPlanElement::NestedSequence(nested) => {
-            graph_supported(&nested.effect_graph, scratch)
+            prepared_export_source_supports_gpu(&nested.effect_graph, scratch)
         }
         TimelineRenderPlanElement::SolidColor(solid) => {
-            graph_supported(&solid.effect_graph, scratch)
+            prepared_export_source_supports_gpu(&solid.effect_graph, scratch)
         }
         TimelineRenderPlanElement::Adjustment(adjustment) => {
-            graph_supported(&adjustment.effect_graph, scratch)
+            scratch.get_or_lower_effect_gpu_plan(&adjustment.effect_graph).is_ok()
         }
         TimelineRenderPlanElement::TimelineGrade(grade) => {
-            graph_supported(&grade.effect_graph, scratch)
+            scratch.get_or_lower_effect_gpu_plan(&grade.effect_graph).is_ok()
         }
         TimelineRenderPlanElement::CrossDissolve(transition) => {
             prepared_export_transition_input_supports_gpu(&transition.left, media, scratch)
@@ -5607,11 +6055,19 @@ fn prepared_export_media_supports_gpu(
     media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
+    !export_media_may_carry_associated_alpha(layer, media)
+        && prepared_export_source_supports_gpu(&layer.effect_graph, scratch)
+}
+
+fn export_media_may_carry_associated_alpha(
+    layer: &mondrian_renderer::TimelineMediaPlan,
+    media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
+) -> bool {
     // The Float RGB decoder may retain an associated channel. A probe proves
     // its storage layout, while actual association is a decoded-frame fact.
     // Until the compositor consumes associated RGB, select the same prepared
     // CPU graph up front for these inputs and decode only once.
-    let may_carry_associated_alpha = matches!(
+    matches!(
         layer.alpha_interpretation,
         AlphaInterpretation::Auto | AlphaInterpretation::Premultiplied
     ) && media.get(&layer.asset_id).is_some_and(|dependency| {
@@ -5624,8 +6080,28 @@ fn prepared_export_media_supports_gpu(
                 .is_some_and(|sampling| {
                     sampling.has_alpha && sampling.pixel_format.is_planar_float_rgb()
                 })
-    });
-    !may_carry_associated_alpha && scratch.get_or_lower_effect_gpu_plan(&layer.effect_graph).is_ok()
+    })
+}
+
+fn prepared_export_source_supports_gpu(
+    graph: &Arc<mondrian_effects::CompiledEffectGraph>,
+    scratch: &mut TimelineCompositeScratch,
+) -> bool {
+    use mondrian_effects::EffectColorDomain;
+
+    match scratch.get_or_lower_effect_gpu_route(graph) {
+        Ok(GpuRoute::Point(_)) => graph.auxiliary_inputs().is_empty(),
+        Ok(GpuRoute::Spatial(pipeline)) => {
+            pipeline.processing_domain() == EffectColorDomain::SceneLinearRgb
+                && graph.auxiliary_inputs().iter().all(|input| {
+                    pipeline.stages().iter().any(|stage| {
+                        matches!(stage, mondrian_effects::EffectGpuStage::Spatial { pass, .. }
+                            if pass.external_slots().any(|slot| slot == input.slot()))
+                    })
+                })
+        }
+        Err(_) => false,
+    }
 }
 
 fn prepared_export_transition_input_supports_gpu(
@@ -5639,15 +6115,21 @@ fn prepared_export_transition_input_supports_gpu(
             prepared_export_media_supports_gpu(layer, media, scratch)
         }
         TimelineTransitionInputPlan::BasicTitle(title) => {
-            scratch.get_or_lower_effect_gpu_plan(&title.effect_graph).is_ok()
+            prepared_export_source_supports_gpu(&title.effect_graph, scratch)
         }
         TimelineTransitionInputPlan::NestedSequence(nested) => {
-            scratch.get_or_lower_effect_gpu_plan(&nested.effect_graph).is_ok()
+            prepared_export_source_supports_gpu(&nested.effect_graph, scratch)
         }
         TimelineTransitionInputPlan::SolidColor(solid) => {
-            scratch.get_or_lower_effect_gpu_plan(&solid.effect_graph).is_ok()
+            prepared_export_source_supports_gpu(&solid.effect_graph, scratch)
         }
     }
+}
+
+fn record_temporal_cpu_fallback(context: &mut ExportFrameRenderContext<'_>) {
+    let diagnostics = &mut context.visual_session.visual_diagnostics;
+    diagnostics.temporal_gpu_cpu_fallbacks =
+        diagnostics.temporal_gpu_cpu_fallbacks.saturating_add(1);
 }
 
 fn resolve_export_input_video_range(

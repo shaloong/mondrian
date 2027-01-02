@@ -39,6 +39,7 @@ pub use broadcast_artifact_qc::{
 };
 pub use capture::{
     prepare_timeline_export_dependencies,
+    prepare_timeline_export_dependencies_in_color_environment,
     prepare_timeline_export_dependencies_with_audio_selection,
     validate_timeline_export_execution_snapshot,
     validate_timeline_export_execution_snapshot_with_audio_selection,

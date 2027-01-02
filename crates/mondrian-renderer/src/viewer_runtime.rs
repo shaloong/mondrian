@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::gpu_visual_frame::{
+    prepare_visual_auxiliary_inputs, visual_auxiliary_bindings, PreparedAuxiliaryInput,
+};
 use crate::viewer_spatial::{GpuViewerSpatialRecord, GpuViewerSpatialRuntime};
 use crate::{
     estimate_viewer_gpu_active_working_set, native_source_texture_format_from_decoded,
@@ -50,7 +53,7 @@ use crate::{
 use mondrian_core::display_calibration::DisplayCalibrationLut3d;
 use mondrian_core::types::{BlendMode, Color, SequenceId};
 use mondrian_core::{ProgramScopesTap, WorkingColorSpace};
-use mondrian_effects::EffectColorDomain;
+use mondrian_effects::{CompiledEffectGpuPipeline, EffectColorDomain};
 use mondrian_media::{DecodedFrameResidency, DecodedGpuFrameHandleKind};
 
 /// Immutable renderer input for one Viewer GPU execution.
@@ -383,7 +386,7 @@ impl ViewerGpuExecutionRuntime {
             GpuDisplayCalibrationRuntime::with_resource_pool(Arc::clone(&resource_pool))?;
         let signal_monitor =
             GpuSignalMonitorRuntime::with_resource_pool(Arc::clone(&resource_pool))?;
-        let working_compositor = GpuFrameCompositor::new(device)?;
+        let working_compositor = GpuFrameCompositor::for_viewer(device)?;
         let cpu_yuv_upload = crate::cpu_yuv::CpuYuvUploadRuntime::new(device)
             .map_err(|_| ViewerGpuExecutionRuntimeCreateError::CpuYuvUploadWorker)?;
         Ok(Self {
@@ -1036,6 +1039,7 @@ impl ViewerGpuExecutionRuntime {
         let candidate_token = self.native_video_import.begin_viewer_candidate();
         let result =
             self.record_candidate_with_stage_marker(device, queue, encoder, request, stage_marker);
+        self.working_compositor.finish_viewer_spatial_recording();
         if result.is_ok() {
             self.cpu_yuv_upload.finish_candidate(encoder);
         } else {
@@ -1136,9 +1140,19 @@ impl ViewerGpuExecutionRuntime {
             queue,
             encoder,
         )?;
-        let gpu_layers = composite_layers(&prepared_layers, &prepared.gpu_input_handles);
+        let (gpu_layers, gpu_spatial_plans) =
+            composite_layers(&prepared_layers, &prepared.gpu_input_handles);
+        let auxiliary = prepared_layers
+            .iter()
+            .map(|layer| visual_auxiliary_bindings(&layer.auxiliary))
+            .collect::<Vec<_>>();
+        let auxiliary_slices = if auxiliary.iter().any(|bindings| !bindings.is_empty()) {
+            auxiliary.iter().map(Vec::as_slice).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let composite = color_output
-            .record_wgpu_composite_graph(
+            .record_wgpu_composite_graph_with_auxiliary(
                 &self.working_compositor,
                 device,
                 queue,
@@ -1149,6 +1163,8 @@ impl ViewerGpuExecutionRuntime {
                     working_color_space: request.working_color_space,
                     layers: &gpu_layers,
                 },
+                &gpu_spatial_plans,
+                &auxiliary_slices,
                 request.program_output_boundary.engine().clone(),
                 RenderColorTransformGpuOptions::default(),
             )
@@ -2159,6 +2175,8 @@ pub struct ViewerGpuExecutionResidency {
     pub gpu_input_layers: u32,
     /// Media layers uploaded from CPU working frames.
     pub cpu_upload_layers: u32,
+    /// Source-local temporal schedules recorded in this submission.
+    pub temporal_gpu_schedules: u32,
     /// Native/GPU-input attempts that fell back.
     pub gpu_input_failures: u32,
     /// Sampling and residency facts for native-video admission evidence.
@@ -2198,13 +2216,59 @@ struct PreparedComposite<'a> {
     fallback_reasons: Vec<String>,
 }
 
+/// Only the unfinished work for a layer. A spatial chain includes all point
+/// stages of its graph, so it owns the layer's sole effect binding.
 #[derive(Clone, Copy)]
+enum PreparedLayerEffects<'a> {
+    None,
+    Point(&'a mondrian_effects::CompiledEffectGpuPlan),
+    Spatial(&'a CompiledEffectGpuPipeline),
+}
+
+impl<'a> PreparedLayerEffects<'a> {
+    fn for_source(
+        point: &'a mondrian_effects::CompiledEffectGpuPlan,
+        spatial: Option<&'a crate::GpuVisualSpatialPlan>,
+    ) -> Result<Self, ViewerGpuExecutionError> {
+        // Viewer requests use a required identity point plan as a placeholder.
+        // At the compositor boundary even Some(identity) is a second binding.
+        match (spatial, point.is_identity()) {
+            (Some(plan), true) => Ok(Self::Spatial(plan.pipeline.as_ref())),
+            (Some(_), false) => Err(ViewerGpuExecutionError::Spatial(
+                "source layer has both a spatial chain and a non-identity point plan".to_owned(),
+            )),
+            (None, true) => Ok(Self::None),
+            (None, false) => Ok(Self::Point(point)),
+        }
+    }
+
+    fn point(self) -> Option<&'a mondrian_effects::CompiledEffectGpuPlan> {
+        match self {
+            Self::Point(plan) => Some(plan),
+            Self::None | Self::Spatial(_) => None,
+        }
+    }
+
+    fn spatial(self) -> Option<&'a CompiledEffectGpuPipeline> {
+        match self {
+            Self::Spatial(plan) => Some(plan),
+            Self::None | Self::Point(_) => None,
+        }
+    }
+
+    fn requires_domain_pass(self) -> bool {
+        self.point()
+            .is_some_and(|plan| plan.processing_domain() != EffectColorDomain::SceneLinearRgb)
+    }
+}
+
 struct PreparedCompositeLayer<'a> {
     source: PreparedCompositeLayerSource<'a>,
     opacity: f32,
     blend_policy: mondrian_effects::EffectPassBlendPolicy,
     transform: [f32; 6],
-    effect_plan: Option<&'a mondrian_effects::CompiledEffectGpuPlan>,
+    effects: PreparedLayerEffects<'a>,
+    auxiliary: Vec<PreparedAuxiliaryInput>,
     frame_seed: i64,
 }
 
@@ -2250,29 +2314,38 @@ fn prepare_composite<'a>(
         fallback_reasons: Vec::new(),
     };
 
+    // Normal layers and dissolve endpoints consume the same upload slots and
+    // record into this encoder. Cull before consuming any heterogeneous input.
+    let mut prepare = |source: &'a crate::ViewerGpuSourceLayer,
+                       prepared: &mut PreparedComposite<'a>| {
+        if source_layer_has_zero_contribution(source) {
+            return Ok(None);
+        }
+        prepare_source_layer(
+            source,
+            request,
+            heterogeneous_inputs,
+            prepared,
+            runtime,
+            native_runtime,
+            cpu_yuv_upload,
+            compositor,
+            resource_pool,
+            device,
+            queue,
+            encoder,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            native_frontier,
+        )
+        .map(Some)
+    };
+
     for node in request.layers {
         match node {
             ViewerGpuExecutionLayer::Source(source) => {
-                if source_layer_has_zero_contribution(source) {
-                    continue;
+                if let Some(layer) = prepare(source, &mut prepared)? {
+                    prepared.nodes.push(PreparedCompositeNode::Layer(layer));
                 }
-                let layer = prepare_source_layer(
-                    source,
-                    request,
-                    heterogeneous_inputs,
-                    &mut prepared,
-                    runtime,
-                    native_runtime,
-                    cpu_yuv_upload,
-                    compositor,
-                    resource_pool,
-                    device,
-                    queue,
-                    encoder,
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-                    native_frontier,
-                )?;
-                prepared.nodes.push(PreparedCompositeNode::Layer(layer));
             }
             ViewerGpuExecutionLayer::Adjustment {
                 effect_plan,
@@ -2290,7 +2363,8 @@ fn prepare_composite<'a>(
                     opacity: *opacity,
                     blend_policy: *blend_policy,
                     transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                    effect_plan: Some(effect_plan),
+                    effects: PreparedLayerEffects::Point(effect_plan),
+                    auxiliary: Vec::new(),
                     frame_seed: *frame_seed,
                 }));
             }
@@ -2305,40 +2379,16 @@ fn prepare_composite<'a>(
                     )));
                 }
                 let progress = progress.clamp(0.0, 1.0);
-                let left = prepare_transition_input(
-                    left,
-                    1.0 - progress,
-                    request,
-                    heterogeneous_inputs,
-                    &mut prepared,
-                    runtime,
-                    native_runtime,
-                    cpu_yuv_upload,
-                    compositor,
-                    resource_pool,
-                    device,
-                    queue,
-                    encoder,
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-                    native_frontier,
-                )?;
-                let right = prepare_transition_input(
-                    right,
-                    progress,
-                    request,
-                    heterogeneous_inputs,
-                    &mut prepared,
-                    runtime,
-                    native_runtime,
-                    cpu_yuv_upload,
-                    compositor,
-                    resource_pool,
-                    device,
-                    queue,
-                    encoder,
-                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-                    native_frontier,
-                )?;
+                let mut endpoint =
+                    |input: &'a crate::ViewerGpuTransitionInput, weight: f32| match input {
+                        crate::ViewerGpuTransitionInput::Source(source) if weight > 0.0 => {
+                            prepare(source, &mut prepared)
+                        }
+                        crate::ViewerGpuTransitionInput::Transparent
+                        | crate::ViewerGpuTransitionInput::Source(_) => Ok(None),
+                    };
+                let left = endpoint(left, 1.0 - progress)?;
+                let right = endpoint(right, progress)?;
                 if left.is_some() || right.is_some() {
                     prepared.nodes.push(PreparedCompositeNode::CrossDissolve {
                         left,
@@ -2351,54 +2401,6 @@ fn prepare_composite<'a>(
     }
 
     Ok(prepared)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_transition_input<'a>(
-    input: &'a crate::ViewerGpuTransitionInput,
-    weight: f32,
-    request: &ViewerGpuExecutionRequest<'a>,
-    heterogeneous_inputs: &mut [Option<ViewerHeterogeneousGpuInput>],
-    prepared: &mut PreparedComposite<'a>,
-    runtime: &mut RenderGpuOutputBoundaryRuntime,
-    native_runtime: &mut NativeVideoImportRuntime,
-    cpu_yuv_upload: &crate::cpu_yuv::CpuYuvUploadRuntime,
-    compositor: &GpuFrameCompositor,
-    resource_pool: &Arc<GpuColorFrameWgpuResourcePool>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    native_frontier: Option<&crate::heterogeneous_gpu::DeviceFrontierAdmission>,
-) -> Result<Option<PreparedCompositeLayer<'a>>, ViewerGpuExecutionError> {
-    if weight <= 0.0 {
-        return Ok(None);
-    }
-    match input {
-        crate::ViewerGpuTransitionInput::Transparent => Ok(None),
-        crate::ViewerGpuTransitionInput::Source(source)
-            if source_layer_has_zero_contribution(source) =>
-        {
-            Ok(None)
-        }
-        crate::ViewerGpuTransitionInput::Source(source) => prepare_source_layer(
-            source,
-            request,
-            heterogeneous_inputs,
-            prepared,
-            runtime,
-            native_runtime,
-            cpu_yuv_upload,
-            compositor,
-            resource_pool,
-            device,
-            queue,
-            encoder,
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-            native_frontier,
-        )
-        .map(Some),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2430,6 +2432,7 @@ fn prepare_source_layer<'a>(
             blend_mode,
             transform,
             effect_plan,
+            spatial_plan,
             frame_seed,
         } => {
             prepared.residency.media_layers = prepared.residency.media_layers.saturating_add(1);
@@ -2455,7 +2458,7 @@ fn prepare_source_layer<'a>(
                         reason: "heterogeneous media source is not exclusive",
                     });
                 }
-                if !effect_plan.node_ids().is_empty() {
+                if !effect_plan.node_ids().is_empty() || spatial_plan.is_some() {
                     return Err(ViewerGpuExecutionError::InvalidHeterogeneousInput {
                         reason: "heterogeneous media source retained a second Effect plan",
                     });
@@ -2506,10 +2509,12 @@ fn prepare_source_layer<'a>(
                     opacity: *opacity,
                     blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(*blend_mode),
                     transform: *transform,
-                    effect_plan: None,
+                    effects: PreparedLayerEffects::None,
+                    auxiliary: Vec::new(),
                     frame_seed: *frame_seed,
                 });
             }
+            let effects = PreparedLayerEffects::for_source(effect_plan, spatial_plan.as_ref())?;
             prepared.residency.record_source(
                 gpu_source.as_ref(),
                 native_source.as_ref(),
@@ -2640,7 +2645,7 @@ fn prepare_source_layer<'a>(
             let source = match source {
                 PreparedCompositeLayerSource::CpuFrame(frame)
                     if frame.descriptor().alpha.is_premultiplied()
-                        && effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb =>
+                        && !effects.requires_domain_pass() =>
                 {
                     let upload = runtime.upload_wgpu_working_frame(device, queue, frame).map_err(
                         |error| {
@@ -2656,10 +2661,8 @@ fn prepare_source_layer<'a>(
                 }
                 source => source,
             };
-            let (source, effect_plan) = if effect_plan.processing_domain()
-                == EffectColorDomain::SceneLinearRgb
-            {
-                (source, Some(effect_plan.as_ref()))
+            let (source, effects) = if !effects.requires_domain_pass() {
+                (source, effects)
             } else {
                 let input = match source {
                     PreparedCompositeLayerSource::GpuFrame(index) => {
@@ -2700,6 +2703,7 @@ fn prepare_source_layer<'a>(
                                     working_color_space: request.working_color_space,
                                     layers: std::slice::from_ref(&layer),
                                 },
+                                &[],
                             )
                             .map_err(|error| {
                                 ViewerGpuExecutionError::EffectDomain(format!(
@@ -2728,68 +2732,136 @@ fn prepare_source_layer<'a>(
                     queue,
                     encoder,
                 )?;
-                (PreparedCompositeLayerSource::GpuFrame(index), None)
+                (
+                    PreparedCompositeLayerSource::GpuFrame(index),
+                    PreparedLayerEffects::None,
+                )
             };
+            let auxiliary = prepare_visual_auxiliary_inputs(
+                spatial_plan.as_ref(),
+                request.working_color_space,
+                compositor,
+                runtime,
+                device,
+                queue,
+                encoder,
+                &mut prepared.input_stage_diagnostics,
+            )
+            .map_err(|error| ViewerGpuExecutionError::InputPreparation(error.to_string()))?;
             Ok(PreparedCompositeLayer {
                 source,
                 opacity: *opacity,
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(*blend_mode),
                 transform: *transform,
-                effect_plan,
+                effects,
+                auxiliary,
                 frame_seed: *frame_seed,
             })
         }
-        crate::ViewerGpuSourceLayer::SolidColor { layer, effect_plan } => {
-            prepared.residency.procedural_layers =
-                prepared.residency.procedural_layers.saturating_add(1);
-            let scene_linear = effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb;
-            if scene_linear {
-                Ok(PreparedCompositeLayer {
-                    source: PreparedCompositeLayerSource::SolidColor(layer.color),
-                    opacity: layer.opacity,
-                    blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(layer.blend_mode),
-                    transform: layer.transform,
-                    effect_plan: Some(effect_plan),
-                    frame_seed: layer.frame_seed,
-                })
-            } else {
-                let materialized = runtime
-                    .record_wgpu_solid_source(
-                        compositor,
+        crate::ViewerGpuSourceLayer::Temporal(layer) => {
+            let (table, ids) = runtime.frame_table_and_ids_mut();
+            let (frame, schedules) = layer
+                .picture
+                .record(
+                    &mut crate::temporal_gpu::TemporalGpuDevice {
                         device,
                         queue,
-                        encoder,
-                        request.width,
-                        request.height,
-                        request.working_color_space,
-                        layer.color,
-                    )
-                    .map_err(|error| {
-                        ViewerGpuExecutionError::EffectDomain(format!(
-                            "solid source materialization failed: {error:?}"
-                        ))
-                    })?;
-                let index = record_external_domain_effect(
-                    prepared,
-                    runtime,
-                    compositor,
-                    effect_plan,
-                    materialized.output,
-                    request.program_output_boundary.engine().clone(),
-                    layer.frame_seed,
-                    device,
-                    queue,
+                        compositor,
+                        ids,
+                        table,
+                        resource_pool,
+                    },
                     encoder,
-                )?;
-                Ok(PreparedCompositeLayer {
-                    source: PreparedCompositeLayerSource::GpuFrame(index),
-                    opacity: layer.opacity,
-                    blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(layer.blend_mode),
-                    transform: layer.transform,
-                    effect_plan: None,
-                    frame_seed: layer.frame_seed,
-                })
-            }
+                    request.working_color_space,
+                )
+                .map_err(|error| ViewerGpuExecutionError::InputPreparation(error.to_string()))?;
+            let index = prepared.gpu_input_handles.len();
+            prepared.gpu_input_handles.push(frame);
+            prepared.residency.media_layers = prepared.residency.media_layers.saturating_add(1);
+            prepared.residency.cpu_upload_layers =
+                prepared.residency.cpu_upload_layers.saturating_add(1);
+            prepared.residency.temporal_gpu_schedules =
+                prepared.residency.temporal_gpu_schedules.saturating_add(schedules);
+            Ok(PreparedCompositeLayer {
+                source: PreparedCompositeLayerSource::GpuFrame(index),
+                opacity: layer.opacity,
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(layer.blend_mode),
+                transform: layer.transform,
+                effects: PreparedLayerEffects::None,
+                auxiliary: Vec::new(),
+                frame_seed: layer.frame_seed,
+            })
+        }
+        crate::ViewerGpuSourceLayer::SolidColor { layer, effect_plan, spatial_plan } => {
+            prepared.residency.procedural_layers =
+                prepared.residency.procedural_layers.saturating_add(1);
+            let effects = PreparedLayerEffects::for_source(effect_plan, spatial_plan.as_ref())?;
+            let (source, effects) =
+                if !effects.requires_domain_pass() && effects.spatial().is_none() {
+                    (
+                        PreparedCompositeLayerSource::SolidColor(layer.color),
+                        effects,
+                    )
+                } else {
+                    let materialized = runtime
+                        .record_wgpu_solid_source(
+                            compositor,
+                            device,
+                            queue,
+                            encoder,
+                            request.width,
+                            request.height,
+                            request.working_color_space,
+                            layer.color,
+                        )
+                        .map_err(|error| {
+                            ViewerGpuExecutionError::EffectDomain(format!(
+                                "solid source materialization failed: {error:?}"
+                            ))
+                        })?;
+                    let (index, effects) = if effects.spatial().is_some() {
+                        let index = prepared.gpu_input_handles.len();
+                        prepared.gpu_input_handles.push(materialized.output);
+                        (index, effects)
+                    } else {
+                        (
+                            record_external_domain_effect(
+                                prepared,
+                                runtime,
+                                compositor,
+                                effect_plan,
+                                materialized.output,
+                                request.program_output_boundary.engine().clone(),
+                                layer.frame_seed,
+                                device,
+                                queue,
+                                encoder,
+                            )?,
+                            PreparedLayerEffects::None,
+                        )
+                    };
+                    (PreparedCompositeLayerSource::GpuFrame(index), effects)
+                };
+            let auxiliary = prepare_visual_auxiliary_inputs(
+                spatial_plan.as_ref(),
+                request.working_color_space,
+                compositor,
+                runtime,
+                device,
+                queue,
+                encoder,
+                &mut prepared.input_stage_diagnostics,
+            )
+            .map_err(|error| ViewerGpuExecutionError::InputPreparation(error.to_string()))?;
+            Ok(PreparedCompositeLayer {
+                source,
+                opacity: layer.opacity,
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(layer.blend_mode),
+                transform: layer.transform,
+                effects,
+                auxiliary,
+                frame_seed: layer.frame_seed,
+            })
         }
     }
 }
@@ -2797,6 +2869,7 @@ fn prepare_source_layer<'a>(
 fn source_layer_has_zero_contribution(layer: &crate::ViewerGpuSourceLayer) -> bool {
     let opacity = match layer {
         crate::ViewerGpuSourceLayer::Media { opacity, .. } => *opacity,
+        crate::ViewerGpuSourceLayer::Temporal(layer) => layer.opacity,
         crate::ViewerGpuSourceLayer::SolidColor { layer, .. } => layer.opacity,
     };
     opacity.clamp(0.0, 1.0) == 0.0
@@ -2986,8 +3059,13 @@ fn materialize_transition_source<'a>(
         return Ok(None);
     };
     let gpu_layer = composite_layer(&layer, &prepared.gpu_input_handles);
+    // The endpoint keeps its chain: materializing the endpoint is that layer's
+    // own composite, so dropping the plan here would drop the effect.
+    let spatial_plans = [layer.effects.spatial()];
+    let auxiliary = visual_auxiliary_bindings(&layer.auxiliary);
+    let auxiliary_slices = [auxiliary.as_slice()];
     let record = runtime
-        .record_wgpu_working_composite(
+        .record_wgpu_working_composite_with_auxiliary(
             compositor,
             device,
             queue,
@@ -2997,6 +3075,12 @@ fn materialize_transition_source<'a>(
                 height: request.height,
                 working_color_space: request.working_color_space,
                 layers: std::slice::from_ref(&gpu_layer),
+            },
+            &spatial_plans,
+            if auxiliary.is_empty() {
+                &[]
+            } else {
+                &auxiliary_slices
             },
         )
         .map_err(|error| ViewerGpuExecutionError::Transition(Box::new(error)))?;
@@ -3016,7 +3100,8 @@ fn push_prepared_gpu_layer<'a>(
         opacity,
         blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
         transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        effect_plan: None,
+        effects: PreparedLayerEffects::None,
+        auxiliary: Vec::new(),
         frame_seed: 0,
     }
 }
@@ -3144,11 +3229,22 @@ fn record_gpu_input_layer(
     )
 }
 
+/// Flattens prepared layers into the compositor request plus the parallel
+/// spatial-chain slice that request indexes with the same positions.
 fn composite_layers<'a>(
     layers: &'a [PreparedCompositeLayer<'a>],
     gpu_input_handles: &'a [GpuColorFrameHandle],
-) -> Vec<GpuCompositeLayer<'a>> {
-    layers.iter().map(|layer| composite_layer(layer, gpu_input_handles)).collect()
+) -> (
+    Vec<GpuCompositeLayer<'a>>,
+    Vec<Option<&'a CompiledEffectGpuPipeline>>,
+) {
+    let mut gpu_layers = Vec::with_capacity(layers.len());
+    let mut spatial_plans = Vec::with_capacity(layers.len());
+    for layer in layers {
+        gpu_layers.push(composite_layer(layer, gpu_input_handles));
+        spatial_plans.push(layer.effects.spatial());
+    }
+    (gpu_layers, spatial_plans)
 }
 
 fn composite_layer<'a>(
@@ -3174,7 +3270,7 @@ fn composite_layer<'a>(
         opacity: layer.opacity,
         blend_policy: layer.blend_policy,
         transform: layer.transform,
-        effect_plan: layer.effect_plan,
+        effect_plan: layer.effects.point(),
         frame_seed: layer.frame_seed,
     }
 }
@@ -3283,21 +3379,18 @@ mod tests {
         HeterogeneousGpuContinuationRequest, HeterogeneousGpuResourceGrant,
         PreparedHeterogeneousEffectRoute, RenderInputTransform, TimelineSolidColorLayer,
     };
-    use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
     use mondrian_core::display_calibration::{
         IccProfileFingerprint, DEFAULT_DISPLAY_CALIBRATION_LUT_EDGE,
     };
     use mondrian_core::{
-        effect_data::{EffectNode, EffectType},
-        ensure_mondrian_default_ocio_loaded, ColorEngine, ColorSpace, TimelineTime, WaveformMode,
+        ensure_mondrian_default_ocio_loaded, ColorEngine, ColorSpace, WaveformMode,
         WorkingRgbaF32Frame,
     };
     use mondrian_effects::{
         compile_reference_effect_graph_in_domain, compile_reference_render_graph,
         lower_effect_graph_to_gpu_plan, EffectColorDomain, EffectColorDomainContract,
         EffectExecutionSessionConfig, EffectFrameExtent, EffectGraphBuilderState,
-        EffectGraphExecutionBudget, EffectNodeExt, EffectRenderOp, EffectRenderPlan,
-        PreparedEffectProgram,
+        EffectGraphExecutionBudget, EffectRenderOp, EffectRenderPlan,
     };
     use mondrian_media::{
         DecodedGpuFrameHandleKind, DecodedVideoSampling, DecodedVideoSurfaceFormat,
@@ -3530,6 +3623,7 @@ mod tests {
                         processor_input_plan: None,
                     },
                     effect_plan: Arc::clone(&effect_plan),
+                    spatial_plan: None,
                 },
             ));
             let mut encoder =
@@ -3925,6 +4019,7 @@ mod tests {
                     blend_mode: BlendMode::Normal,
                     transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                     effect_plan: Arc::clone(&identity_plan),
+                    spatial_plan: None,
                     frame_seed: 9,
                 }))
             })
@@ -4057,6 +4152,8 @@ mod tests {
 
     #[tokio::test]
     async fn viewer_resource_grant_shrinks_the_live_idle_texture_pool() {
+        use mondrian_effects::{lower_effect_graph_to_gpu_pipeline, ScreenKeyerGrade};
+
         ensure_mondrian_default_ocio_loaded().expect("default OCIO config");
         let Ok(context) = GpuContext::new().await else {
             eprintln!("skipping Viewer resource-grant test: no GPU adapter available");
@@ -4076,12 +4173,14 @@ mod tests {
         let mut runtime =
             ViewerGpuExecutionRuntime::new(&context.adapter, &context.device, &context.queue)
                 .expect("Viewer GPU runtime");
-        let record_frame = |runtime: &mut ViewerGpuExecutionRuntime, timeline_frame| {
+        let record_frame = |runtime: &mut ViewerGpuExecutionRuntime,
+                            timeline_frame,
+                            layers: &[ViewerGpuExecutionLayer]| {
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("viewer-resource-grant-integration"),
                 });
-            runtime
+            let mut record = runtime
                 .record(
                     &context.device,
                     &context.queue,
@@ -4092,7 +4191,7 @@ mod tests {
                         width: 4,
                         height: 4,
                         working_color_space: WorkingColorSpace::LinearRec709,
-                        layers: &[],
+                        layers,
                         heterogeneous_inputs: Vec::new(),
                         program_output_boundary: &output_boundary,
                         monitor_adaptation: &monitor_adaptation,
@@ -4107,15 +4206,17 @@ mod tests {
                     },
                 )
                 .expect("Viewer GPU frame");
-            context.queue.submit(std::iter::once(encoder.finish()));
+            let submission = context.queue.submit(std::iter::once(encoder.finish()));
+            let _submitted = record.assert_adapter_submission(submission);
+            record.compositing_diagnostics.spatial_effect_passes
         };
 
-        record_frame(&mut runtime, 0);
+        record_frame(&mut runtime, 0, &[]);
         runtime.clear_frame_resources();
         let retained_before = runtime.color_output_diagnostics().resource_pool.retained_resources;
         assert!(retained_before > 0);
 
-        record_frame(&mut runtime, 1);
+        record_frame(&mut runtime, 1, &[]);
         let active_before = runtime.color_output_diagnostics();
         assert!(active_before.frame_table_entries > 0);
         let zero_idle = ViewerGpuExecutionResourceGrant::new(0, 0);
@@ -4137,6 +4238,55 @@ mod tests {
             runtime.color_output_diagnostics().resource_pool.retained_resources,
             0
         );
+
+        // A multi-plane effect previously retained a separate 512 MiB cache
+        // outside the Viewer grant. Exercise the actual compositor and table.
+        let identity =
+            compile_reference_render_graph(EffectGraphBuilderState::new().finish()).unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ScreenKeyer {
+            grade: ScreenKeyerGrade::documented_defaults().unwrap(),
+        });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap());
+        let layers = [ViewerGpuExecutionLayer::Source(Box::new(
+            crate::ViewerGpuSourceLayer::SolidColor {
+                layer: TimelineSolidColorLayer {
+                    color: Color { r: 0.25, g: 0.5, b: 0.25, a: 1.0 },
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    effect_graph: graph,
+                    frame_seed: 0,
+                    processor_input_plan: None,
+                },
+                effect_plan: Arc::new(lower_effect_graph_to_gpu_plan(&identity).unwrap()),
+                spatial_plan: Some(crate::GpuVisualSpatialPlan { pipeline, auxiliary: vec![] }),
+            },
+        ))];
+        assert_eq!(record_frame(&mut runtime, 2, &layers), 2);
+        let scratch = runtime.working_compositor.spatial_scratch_diagnostics();
+        assert_eq!(scratch.peak_textures, 3);
+        assert_eq!(scratch.retained_bytes, 0);
+        let warmed = runtime.resource_pool_diagnostics();
+        assert_eq!(record_frame(&mut runtime, 3, &layers), 2);
+        let successor = runtime.resource_pool_diagnostics();
+        assert_eq!(successor.misses, warmed.misses);
+        assert!(successor.hits >= warmed.hits + 3);
+        runtime.clear_frame_resources();
+        assert_eq!(runtime.resource_pool_diagnostics().retained_bytes, 0);
+
+        let limited = ViewerGpuExecutionResourceGrant::new(1, 4 * 4 * 16);
+        assert!(runtime.reconfigure_resource_grant(limited));
+        assert_eq!(record_frame(&mut runtime, 4, &layers), 2);
+        runtime.clear_frame_resources();
+        let idle = runtime.resource_pool_diagnostics();
+        assert!(idle.retained_bytes > 0 && idle.retained_bytes <= limited.max_idle_bytes());
+        runtime.clear_idle_resources();
+        assert_eq!(runtime.resource_pool_diagnostics().retained_bytes, 0);
+        let scratch = runtime.working_compositor.spatial_scratch_diagnostics();
+        assert_eq!(scratch.peak_textures, 3);
+        assert_eq!(scratch.retained_textures, 0);
     }
 
     #[tokio::test]
@@ -4614,6 +4764,7 @@ mod tests {
                     blend_mode: BlendMode::Normal,
                     transform: [0.5, 0.0, 1.0, 0.0, 0.5, 1.0],
                     effect_plan: Arc::clone(&effect_plan),
+                    spatial_plan: None,
                     frame_seed: timeline_frame,
                 }));
             let mut encoder =
@@ -4706,6 +4857,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_plan,
+            spatial_plan: None,
             frame_seed: 9,
         }));
         let output_boundary = RenderOutputColorBoundary::display(
@@ -4803,6 +4955,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_plan,
+            spatial_plan: None,
             frame_seed: 9,
         }));
         let output_boundary = RenderOutputColorBoundary::display(
@@ -4897,6 +5050,7 @@ mod tests {
                     processor_input_plan: None,
                 },
                 effect_plan,
+                spatial_plan: None,
             }));
         let output_boundary = RenderOutputColorBoundary::display(
             ColorSpace::Rec709,
@@ -4976,6 +5130,7 @@ mod tests {
                     processor_input_plan: None,
                 },
                 effect_plan,
+                spatial_plan: None,
             }));
         let output_boundary = RenderOutputColorBoundary::display(
             ColorSpace::Rec709,
@@ -5058,6 +5213,7 @@ mod tests {
                         processor_input_plan: None,
                     },
                     effect_plan: Arc::clone(&effect_plan),
+                    spatial_plan: None,
                 },
             ))
         };
@@ -5119,6 +5275,261 @@ mod tests {
         assert_eq!(record.stage_diagnostics.readback_stages, 0);
     }
 
+    #[test]
+    fn viewer_spatial_chain_consumes_only_an_identity_point_placeholder() {
+        let compile = |builder: EffectGraphBuilderState| {
+            compile_reference_render_graph(builder.finish()).unwrap()
+        };
+        let identity =
+            lower_effect_graph_to_gpu_plan(&compile(EffectGraphBuilderState::new())).unwrap();
+        let color = EffectRenderOp::ColorAdjust {
+            exposure: 0.25,
+            contrast: 1.0,
+            saturation: 1.0,
+            working_color_space: WorkingColorSpace::LinearRec709,
+        };
+        let mut points = EffectGraphBuilderState::new();
+        points.append_unary(color.clone());
+        let point = lower_effect_graph_to_gpu_plan(&compile(points)).unwrap();
+        assert!(!point.is_identity());
+
+        let mut mixed = EffectGraphBuilderState::new();
+        mixed.append_unary(color);
+        mixed.append_unary(EffectRenderOp::Twirl {
+            grade: mondrian_effects::TwirlGrade::new(180.0, 50.0, [8.0, 6.0]).unwrap(),
+        });
+        let spatial = crate::GpuVisualSpatialPlan {
+            pipeline: Arc::new(
+                mondrian_effects::lower_effect_graph_to_gpu_pipeline(&compile(mixed)).unwrap(),
+            ),
+            auxiliary: Vec::new(),
+        };
+        assert_eq!(spatial.pipeline.stages().len(), 2);
+        assert!(matches!(
+            PreparedLayerEffects::for_source(&point, Some(&spatial)),
+            Err(ViewerGpuExecutionError::Spatial(_))
+        ));
+
+        let media = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: 16,
+            height: 12,
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            color_space: WorkingColorSpace::LinearRec709,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: vec![[0.5, 0.25, 0.0, 1.0]; 16 * 12],
+        });
+        let layer = |effects| PreparedCompositeLayer {
+            source: PreparedCompositeLayerSource::CpuFrame(&media),
+            opacity: 1.0,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effects,
+            auxiliary: Vec::new(),
+            frame_seed: 0,
+        };
+        let layers = [
+            layer(PreparedLayerEffects::for_source(&point, None).unwrap()),
+            layer(PreparedLayerEffects::for_source(&identity, Some(&spatial)).unwrap()),
+            layer(PreparedLayerEffects::for_source(&identity, None).unwrap()),
+        ];
+        let (gpu, pipelines) = composite_layers(&layers, &[]);
+        assert_eq!((gpu.len(), pipelines.len()), (3, 3));
+        assert!(std::ptr::eq(gpu[0].effect_plan.unwrap(), &point));
+        assert!(pipelines[0].is_none());
+        assert!(gpu[1].effect_plan.is_none());
+        assert!(std::ptr::eq(
+            pipelines[1].unwrap(),
+            spatial.pipeline.as_ref()
+        ));
+        assert!(gpu[2].effect_plan.is_none() && pipelines[2].is_none());
+    }
+
+    #[tokio::test]
+    async fn viewer_spatial_auxiliary_displacement_keeps_transition_slots_separate() {
+        use crate::{GpuVisualAuxiliaryInput, GpuVisualAuxiliaryPicture, GpuVisualSpatialPlan};
+        use mondrian_effects::{
+            lower_effect_graph_to_gpu_pipeline, AuxiliaryPolicy, AuxiliaryResolution,
+            AuxiliaryRole, AuxiliarySampling, DisplacementMapBehavior, DisplacementMapChannel,
+            DisplacementMapGrade, EffectValueFormat, EffectWorkingPrecision,
+        };
+
+        ensure_mondrian_default_ocio_loaded().expect("default OCIO config");
+        let Ok(context) = GpuContext::new().await else {
+            eprintln!("skipping Viewer auxiliary test: no GPU adapter available");
+            return;
+        };
+        let identity = compile_reference_render_graph(EffectGraphBuilderState::new().finish())
+            .expect("valid scene-linear identity graph");
+        let effect_plan = Arc::new(lower_effect_graph_to_gpu_plan(&identity).unwrap());
+        let mut builder = EffectGraphBuilderState::new();
+        let primary = builder.current_output();
+        let map = builder.append_external_input(
+            0,
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                EffectColorDomain::SceneLinearRgb,
+                ColorFrameAlpha::StraightCoverage,
+            ),
+            EffectColorDomainContract::SCENE_LINEAR,
+        );
+        let output = builder.add_auxiliary_effect(
+            primary,
+            map,
+            EffectRenderOp::DisplacementMap {
+                grade: DisplacementMapGrade::new(
+                    [1.0, 0.0],
+                    [DisplacementMapChannel::Alpha, DisplacementMapChannel::Green],
+                    DisplacementMapBehavior::Center,
+                    false,
+                    true,
+                )
+                .unwrap(),
+            },
+            AuxiliaryRole::Map,
+            AuxiliarySampling::PRIMARY_GRID_LINEAR_CLAMP,
+        );
+        builder.set_current_output(output);
+        let graph = Arc::new(compile_reference_render_graph(builder.finish()).unwrap());
+        let pipeline = Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap());
+        let source = |alpha, frame_seed| {
+            Box::new(crate::ViewerGpuSourceLayer::SolidColor {
+                layer: TimelineSolidColorLayer {
+                    color: Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    effect_graph: Arc::clone(&graph),
+                    frame_seed,
+                    processor_input_plan: None,
+                },
+                effect_plan: Arc::clone(&effect_plan),
+                spatial_plan: Some(GpuVisualSpatialPlan {
+                    pipeline: Arc::clone(&pipeline),
+                    auxiliary: vec![GpuVisualAuxiliaryInput {
+                        slot: 0,
+                        sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                        picture: GpuVisualAuxiliaryPicture::Cpu(Arc::new(CpuColorFrame::working(
+                            WorkingRgbaF32Frame {
+                                width: 4,
+                                height: 2,
+                                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                                alpha: ColorFrameAlpha::StraightCoverage,
+                                color_space: WorkingColorSpace::LinearRec709,
+                                data: vec![[0.0, 0.0, 0.0, alpha]; 8],
+                            },
+                        ))),
+                        policy: AuxiliaryPolicy::new(AuxiliaryResolution::Authored),
+                        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    }],
+                }),
+            })
+        };
+        let transition = || {
+            ViewerGpuExecutionLayer::CrossDissolve(Box::new(crate::ViewerGpuCrossDissolveLayer {
+                left: crate::ViewerGpuTransitionInput::Source(source(0.25, 7)),
+                right: crate::ViewerGpuTransitionInput::Source(source(0.75, 8)),
+                progress: 0.25,
+            }))
+        };
+        let boundary = RenderOutputColorBoundary::display(
+            ColorSpace::Rec709,
+            false,
+            ColorEngine::mondrian_standard(),
+        );
+        let monitor = RenderMonitorAdaptation::new(
+            ColorSpace::Rec709,
+            ColorSpace::Rec709,
+            ColorEngine::mondrian_standard(),
+        )
+        .unwrap();
+
+        for (layer, expected_alpha, spatial_passes, transitions) in [
+            (
+                ViewerGpuExecutionLayer::Source(source(0.25, 7)),
+                [0.5, 1.0, 1.0],
+                1,
+                0,
+            ),
+            (transition(), [0.625, 1.0, 0.875], 2, 1),
+        ] {
+            let request = ViewerGpuExecutionRequest {
+                sequence_id: SequenceId::new(),
+                timeline_frame: 0,
+                width: 3,
+                height: 1,
+                working_color_space: WorkingColorSpace::LinearRec709,
+                layers: std::slice::from_ref(&layer),
+                heterogeneous_inputs: Vec::new(),
+                program_output_boundary: &boundary,
+                monitor_adaptation: &monitor,
+                source_rect: ViewerSourceRect::FULL,
+                output_width: 3,
+                output_height: 1,
+                output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
+                display_calibration: None,
+                presentation_backdrop: None,
+                program_scopes: None,
+                signal_monitoring: None,
+            };
+            let estimate = estimate_viewer_gpu_active_working_set(&request).unwrap();
+            // Every source chain retains the 4×2 Map and at least one 5×1 output.
+            assert!(estimate.effects.bytes >= spatial_passes * (4 * 2 + 5) * 16);
+            let mut runtime =
+                ViewerGpuExecutionRuntime::new(&context.adapter, &context.device, &context.queue)
+                    .unwrap();
+            let mut encoder = context.device.create_command_encoder(&Default::default());
+            let mut record = runtime
+                .record(&context.device, &context.queue, &mut encoder, request)
+                .expect("Viewer auxiliary composite");
+            assert_eq!(
+                record.compositing_diagnostics.spatial_effect_passes,
+                spatial_passes
+            );
+            assert_eq!(
+                record.compositing_diagnostics.gpu_cross_dissolve_passes,
+                transitions
+            );
+            assert_eq!(record.compositing_diagnostics.cpu_fallback_composites, 0);
+            let table = runtime.color_output.runtime().unwrap().frame_table();
+            let resource = table.get(&record.output).unwrap();
+            let plan = crate::GpuColorFrameReadbackPlan::encoded_rgba16float(record.output.clone())
+                .expect("binary-exact alpha reference through the presentation boundary");
+            let readback = crate::GpuColorFrameReadback::record_copy(
+                &context.device,
+                &mut encoder,
+                &plan,
+                resource,
+            )
+            .unwrap();
+            let submission = context.queue.submit([encoder.finish()]);
+            assert!(record.assert_adapter_submission(submission.clone()).is_empty());
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            context
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(10)),
+                })
+                .unwrap();
+            receiver.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let actual = plan.unpack_mapped_rgba16float(&mapped).unwrap();
+            let expected = expected_alpha.map(|alpha| [0.0, 0.0, 0.0, alpha]);
+            assert_eq!(actual.len(), 12);
+            let error = actual
+                .iter()
+                .zip(expected.as_flattened())
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0, f32::max);
+            eprintln!("Viewer auxiliary spatial passes={spatial_passes} max error={error:e}");
+            assert!(error <= 1.0e-4, "{actual:?} vs {expected:?}");
+        }
+    }
+
     #[tokio::test]
     async fn viewer_records_tracer_cpu_prefix_and_gpu_suffix_in_one_submission() {
         ensure_mondrian_default_ocio_loaded().expect("default OCIO config");
@@ -5131,25 +5542,7 @@ mod tests {
         const WIDTH: u32 = 4;
         const HEIGHT: u32 = 3;
         const WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec2020;
-        let blur = EffectNode::with_defaults(EffectType::GaussianBlur);
-        let mut correction = EffectNode::with_defaults(EffectType::BasicCorrection);
-        correction
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::BasicCorrection.property_path("exposure"),
-                value: PropertyValue::Float(0.25),
-            })
-            .expect("set Basic Correction exposure");
-        let mut grain = EffectNode::with_defaults(EffectType::Grain);
-        grain
-            .apply_property_mutation(PropertyMutation::SetStaticValue {
-                path: EffectType::Grain.property_path("amount"),
-                value: PropertyValue::Float(0.1),
-            })
-            .expect("set Grain amount");
-        let graph = PreparedEffectProgram::prepare(&[blur, correction, grain], &[], WORKING_SPACE)
-            .expect("prepare heterogeneous tracer")
-            .evaluate(TimelineTime::ZERO)
-            .expect("compile heterogeneous tracer");
+        let graph = crate::heterogeneous_gpu::tracer::blur_exposure_grain(0.1);
         let graph_budget = EffectGraphExecutionBudget::new(16 << 20, 16 << 20, 16 << 20, 32, 64);
         let cpu_grant = HeterogeneousCpuPrefixBatchGrant::new(
             EffectExecutionSessionConfig::uncached(16 << 20),
@@ -5221,6 +5614,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_plan: identity_plan,
+            spatial_plan: None,
             frame_seed: FRAME_SEED,
         }));
         let output_boundary = RenderOutputColorBoundary::display(
@@ -5358,6 +5752,7 @@ mod tests {
             effect_plan: Arc::new(
                 lower_effect_graph_to_gpu_plan(&graph).expect("GPU identity plan"),
             ),
+            spatial_plan: None,
             frame_seed: 0,
         }));
         let boundary = RenderOutputColorBoundary::from_intent(
@@ -5505,6 +5900,7 @@ mod tests {
                     processor_input_plan: None,
                 },
                 effect_plan: scene_plan,
+                spatial_plan: None,
             })),
             ViewerGpuExecutionLayer::Adjustment {
                 effect_plan: adjustment_plan,

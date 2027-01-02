@@ -10,7 +10,7 @@ use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid}
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
 use mondrian_extension_runtime::{
-    provider_compute, run,
+    provider_compute,
     script::{self, Reply},
     Failure,
 };
@@ -120,15 +120,16 @@ impl Task {
             thread::Builder::new().name("extension-transform".into()).spawn(move || {
                 let _permit = permit;
                 match program {
-                    Program::Wasm(module) => run(
-                        &crate::app::extension_worker_path()?,
-                        &module,
-                        input.layout,
-                        &input.values,
-                        &input.timing,
-                        &stop,
-                    )
-                    .map(|values| Reply::Completed { values, output: String::new() }),
+                    Program::Wasm(module) => super::worker_launcher()
+                        .run(
+                            &crate::app::extension_worker_path()?,
+                            &module,
+                            input.layout,
+                            &input.values,
+                            &input.timing,
+                            &stop,
+                        )
+                        .map(|values| Reply::Completed { values, output: String::new() }),
                     Program::JavaScript(source) => {
                         let worker = crate::app::extension_worker_path()?;
                         let (path, authority) = publication.ok_or(Failure::InvalidInput)?;

@@ -17,6 +17,16 @@ cap. Preview disables the renderer's duplicate frame cache because its result
 task already owns that residency; Export instead owns one job-local rasterizer
 and no second result cache.
 
+Title measurement and drawing share a layout in
+`mondrian-renderer/src/basic_title/layout.rs`. The rasterizer resolves one
+font binding and sampling grid per request. For positioned text, the layout
+retains each line's original crop and folds those crops into one signed union.
+Measurement borrows geometry only. The consumer admits the exact output bytes
+once, before any working RGBA allocation or cache loan. The producer separately
+bounds the combined line and union pixel count. It applies title opacity to
+the composited group once and publishes frames only after the whole draw
+succeeds. Cache accounting removes both replaced and capacity-evicted frames.
+
 Effects are timeline-instance operations that transform image data through a compiled render graph.
 
 The public definition-registration error remains typed across the application
@@ -45,6 +55,54 @@ not share `EffectNode`, RGBA capabilities, JSON parameters, or runtime graphs.
 - `mondrian-core::effect_data` defines `EffectType` and `EffectNode` as pure serializable data.
 - `mondrian-effects` owns definitions, defaults, graph compilation, execution, caching, and external effect contracts.
 - `mondrian-timeline::Clip` stores effect instances and namespaces their properties by `EffectId`.
+
+Core's `effect_data/catalog.rs` defines built-in keys, namespaces, category
+paths, fallback labels and registration order in one table. Keep the serialized
+enum order and external alias stable independently of that table. Registration
+iterates `EffectType::BUILTINS`. Only the execution registry may override the
+fallback label or attach a parameter schema and implementation.
+
+In `mondrian-effects`, `effect/authoring.rs` matches every built-in type to a
+declaration in the corresponding effect family. Keep its property definitions
+and graph factory together. Use a frame factory for evaluated controls and a
+prepared factory for resource binding or a frozen evaluator. Reading defaults
+alone never constructs an evaluator. The definition installs the authored
+execution contract last, so its topology survives factory installation.
+Extensions continue to use the external registry.
+
+Use named authoring parameters to construct a grade. Keep authored units in
+the parameter value, validate inactive controls too, and pass only the checked
+grade to render operations. Working-space coefficients belong to the execution
+context. A renderer must be able to reuse the same authored values in a
+different working space without editing the project.
+
+The following Rust constructors now take named inputs. These changes affect
+source callers only. Project property paths, operation identities and uniform
+layouts keep their existing order.
+
+| Grade | Input |
+| --- | --- |
+| `CellPatternGrade` | `CellPatternParameters` |
+| `FractalGrade` | `FractalParameters` with typed menus and two `FractalView` values |
+| `FractalNoiseGrade` | `FractalNoiseParameters` |
+| `GlowGrade` | `new(GlowParameters, weights)` or `for_space(GlowParameters, space)` |
+| `MatteRefineGrade` | `MatteRefineParameters` |
+| `PlasmaGrade` | `PlasmaParameters` with four ordered `PlasmaCircleParameters` |
+| `ContourLightsGrade` | `ContourLightsParameters` containing `ContourLightsContours`, `ContourLightsDashes` and `ContourLightsInk` |
+
+Use the corresponding Fractal enum's `from_index` at numeric menu boundaries.
+The first valid position is one. Named keys already decoded by an authoring
+factory pass through as enum variants. Plasma still accepts the numeric
+profile and operation codes so errors identify the exact authored circle.
+
+Render operations have separate identities. A graph can use internal operations
+with no authoring type, and one authoring type may lower to several operations.
+Allocate both explicit columns in `mondrian-effects/src/effect/identity.rs`.
+The signature includes control values and resource identities. The shape selects
+reusable execution structure across changes in those values. Each column has
+its own uniqueness check at compile time. Preserve retired slots and versioned
+prefixes such as LUT v2. An incompatible payload needs a fresh signature even
+when its shape stays the same. Never derive a tag from registration order.
 
 Adding an executable effect is a definition-bound authoring operation. Product
 commands construct the complete instance through
@@ -189,7 +247,7 @@ topology-impacting parameter forces those capabilities to be resolved again.
 
 `EffectRenderGraph` supports:
 
-- `Source`
+- `Source` and `CustomSource`
 - `UnaryEffect`
 - `DomainEffect`
 - `Blend`
@@ -197,7 +255,24 @@ topology-impacting parameter forces those capabilities to be resolved again.
 - `MaskSource`
 - `MaskCombine`
 - `MatteMix`
+- `PreviewWindow` and `GrainSampleBoxes`
 - ordered `MultiInput`
+- `ExternalInput`, `AuxiliaryEffect` and `VideoCollage`
+
+Scalar spatial dispatch in `execution_spatial.rs` distinguishes the original
+layer extent from the current raster's extent, signed origin and sampling.
+Keep positions anchored to the original grid and allocate for the current
+raster. The layout query and pixel execution apply the same checked
+`EffectGraphNode::raster_change` to the producer's actual allocation.
+A complete image can extend beyond the layer. A partial tile cannot supply a
+kernel that needs the complete image.
+
+Vector Blur, Camera Lens Blur, Lighting Effects and Glass each select one
+map kernel. A unary node uses the primary image as the local source. An
+auxiliary node passes the independently resolved frame and its sampling
+policy. An identity grade can retain the incoming association. The layout
+query must predict the format produced by the chosen path, including
+straight coverage for an active map operation.
 
 `Mask` remains the generic picture-alpha primitive. Product Power Windows use a
 different, explicit grade-matte topology: each `MaskSource` produces an
@@ -793,7 +868,7 @@ operation that produces opaque grayscale. The preview switch therefore has
 `Topology` cache impact, while the structured sample set has ordinary `Value`
 impact. Preview and Export compile and execute the same graph.
 
-`PreparedQualifier` is the sole execution interpretation for both HSL and 3D
+The frozen 19-parameter layout uses `PreparedQualifier` for both HSL and 3D
 selection. HSL uses circular hue plus bounded saturation/luminance ranges in
 the exact working-space luminance basis and safely maps negative/extended
 scene-linear samples. The 3D mode evaluates up to sixteen normalized RGB-cube
@@ -805,6 +880,13 @@ identity. CPU execution uses two bounded scalar scratch planes; GPU execution
 uses one, two, or four explicit passes according to the admitted refinement.
 No UI-private key color, hidden matte allocation, or Preview-only algorithm is
 allowed.
+
+The same persisted key also admits the HSL Keyer layouts with 39 or 41
+parameters. Both use `PreparedQualifierKeyer` on the full-frame Float32 CPU
+path. The 39-parameter layout supplies zero for both filters. Supplying only
+one filter is an error. Inversion precedes matte refinement and must not be
+repeated at the preview or mask node. The legacy GPU implementation remains
+specific to the original layout.
 
 `builtin.luma_key` reuses this graph contract. Its threshold and softness
 select bright pixels from tone-mapped positive working-space luminance; the
@@ -952,15 +1034,28 @@ exact Linear Rec.709, Linear Rec.2020, Linear P3-D65, or ACEScg/AP1 matrices.
 The compiled matrix is the sole CPU/GPU payload, so neither backend reinterprets
 color temperature and extended scene-linear/HDR values are not clipped.
 
-Primaries retains the persisted compatibility identity `builtin.color_wheel`
-while presenting itself as `Primaries`. Its executable contract is
-shadow-preserving Lift, Gain, signed reciprocal Gamma, then final Offset. ASC
+The persisted identity `builtin.color_wheel` admits any saved subset of the
+four legacy Primaries controls. Missing values retain their legacy defaults.
+Their executable contract is shadow-preserving Lift, Gain, signed reciprocal
+Gamma, then final Offset. ASC
 CDL has the new stable identity `builtin.asc_cdl` and implements the v1.2
 no-clamp SOP formula followed by Saturation using the fixed ASC Rec.709
 coefficients `[0.2126, 0.7152, 0.0722]`. Both operations preserve positive HDR
 headroom. All three grade families use the same typed, animatable PropertyBag,
 CPU Float32 reference, GPU Float32 lowering, graph/cache identity, Preview, and
 Export path.
+
+Three-Way Color also uses `builtin.color_wheel`. It requires exactly the 35
+primary controls or all 50 primary and secondary controls. The shorter layout
+keeps the secondary correction neutral. Both layouts run on the full-frame
+Float32 CPU path. They cannot use the Primaries GPU operation.
+
+Both Qualifier and Color Wheel recognize layouts by stable parameter IDs.
+Only immutable definition data is shared between instances. Classification
+checks for duplicate, missing and unexpected identities even if the number
+of stored parameters matches. Placement paths do not participate. Preparation
+checks schemas against the applicable definition, and evaluation reads
+animated values at the requested time.
 
 Crop is one ordinary built-in Effect, not a second `Clip` geometry model. Its
 four stable, animatable percent parameters evaluate to normalized source-edge

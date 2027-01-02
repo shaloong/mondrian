@@ -41,6 +41,15 @@ impl NativeLaunch<'_> {
     /// Launch using only an actual platform confinement adapter. No ordinary
     /// unconfined process is ever an alternative for an unsupported launch.
     pub fn spawn(self) -> io::Result<Worker<impl Process + use<>>> {
+        self.spawn_in(super::WorkerLauncher::default())
+    }
+
+    /// Apply the host's launch policy after preparing the private profile.
+    /// Platform confinement remains mandatory with every launcher.
+    pub fn spawn_in(
+        self,
+        launcher: super::WorkerLauncher,
+    ) -> io::Result<Worker<impl Process + use<>>> {
         if !self.image.is_absolute()
             || !self.directory.is_absolute()
             || self.image.parent() != Some(self.payload.unwrap_or(self.directory))
@@ -51,7 +60,10 @@ impl NativeLaunch<'_> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
 
-        with_pipes(|input, output| spawn(&self, input, output))
+        #[cfg(windows)]
+        return with_pipes(|input, output| windows::spawn(&self, input, output, launcher));
+        #[cfg(not(windows))]
+        with_pipes(|input, output| launcher.create(move || spawn(&self, input, output)))
     }
 }
 
@@ -73,18 +85,21 @@ fn spawn(
     macos::spawn(launch, input, output)
 }
 
-#[cfg(windows)]
-fn spawn(
-    launch: &NativeLaunch<'_>,
-    input: PipeReader,
-    output: PipeWriter,
-) -> io::Result<impl Process + use<>> {
-    windows::spawn(launch, input, output)
-}
-
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn spawn(_: &NativeLaunch<'_>, _: PipeReader, _: PipeWriter) -> io::Result<impl Process + use<>> {
     Err::<std::process::Child, _>(io::ErrorKind::Unsupported.into())
+}
+
+/// Remove a private executable while respecting platform mapping and sharing
+/// checks. Only use this on its own for an exclusively owned image known to
+/// have never launched. Otherwise use [`recover_native_instance`].
+pub fn retire_native_image(image: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::retire_image(image)
+    }
+    #[cfg(not(windows))]
+    std::fs::remove_file(image)
 }
 
 /// Recover a private image and platform identity for an instance whose
@@ -93,10 +108,7 @@ fn spawn(_: &NativeLaunch<'_>, _: PipeReader, _: PipeWriter) -> io::Result<impl 
 /// Preserve the platform identity if the executable is still in use.
 pub fn recover_native_instance(instance: [u8; 16], image: Option<&Path>) -> io::Result<()> {
     if let Some(image) = image {
-        #[cfg(windows)]
-        windows::retire_image(image)?;
-        #[cfg(not(windows))]
-        std::fs::remove_file(image)?;
+        retire_native_image(image)?;
     }
     #[cfg(windows)]
     {

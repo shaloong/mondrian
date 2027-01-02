@@ -28,14 +28,17 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod document_migration;
 mod migration;
+
+use document_migration::DOCUMENT_MIGRATIONS;
 
 use migration::{JsonMigrationRegistry, JsonMigrationStep};
 
 /// Current `.mdp` container format version.
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
 /// Current canonical project document schema version.
-pub const PROJECT_DOCUMENT_SCHEMA_VERSION: u32 = 36;
+pub const PROJECT_DOCUMENT_SCHEMA_VERSION: u32 = 43;
 /// Current embedded asset-library SQLite schema version.
 pub const PROJECT_LIBRARY_SCHEMA_VERSION: u32 = 6;
 
@@ -328,173 +331,6 @@ const ARCHIVE_MIGRATIONS: JsonMigrationRegistry = JsonMigrationRegistry::new(
     PROJECT_FORMAT_VERSION,
     &[],
 );
-const DOCUMENT_MIGRATIONS: JsonMigrationRegistry = JsonMigrationRegistry::new(
-    "project document",
-    "schema_version",
-    PROJECT_DOCUMENT_SCHEMA_VERSION,
-    &[
-        JsonMigrationStep {
-            from: 31,
-            to: 32,
-            migrate: migrate_document_v31_to_v32,
-        },
-        JsonMigrationStep {
-            from: 32,
-            to: 33,
-            migrate: migrate_document_v32_to_v33,
-        },
-        JsonMigrationStep {
-            from: 33,
-            to: 34,
-            migrate: migrate_document_v33_to_v34,
-        },
-        JsonMigrationStep {
-            from: 34,
-            to: 35,
-            migrate: migrate_document_v34_to_v35,
-        },
-        JsonMigrationStep {
-            from: 35,
-            to: 36,
-            migrate: migrate_document_v35_to_v36,
-        },
-    ],
-);
-
-// Schema 32 prevents an older archive reader from silently discarding scores.
-// A real v31 document has no authored Notes. Preserve every other JSON value;
-// do not reinterpret a nonempty/new malformed score mislabeled as legacy.
-fn migrate_document_v31_to_v32(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-31 document has no Sequence collection")?;
-    for sequence in sequences {
-        let program = sequence
-            .get("audio_program")
-            .and_then(serde_json::Value::as_object)
-            .context("schema-31 Sequence has no AudioProgram")?;
-        if program
-            .get("note_lanes")
-            .is_some_and(|notes| !notes.as_array().is_some_and(Vec::is_empty))
-        {
-            anyhow::bail!("schema-31 document cannot contain authored audio notes");
-        }
-    }
-    value["schema_version"] = serde_json::json!(32);
-    Ok(value)
-}
-// New endpoints are a closed author-schema extension, not an archive/container change.
-fn migrate_document_v32_to_v33(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-32 document has no Sequence collection")?;
-    for sequence in sequences {
-        let program = sequence
-            .get("audio_program")
-            .and_then(serde_json::Value::as_object)
-            .context("schema-32 Sequence has no AudioProgram")?;
-        for name in ["routes", "sidechain_routes"] {
-            if let Some(routes) = program.get(name) {
-                for route in routes.as_array().context("schema-32 routes must be an array")? {
-                    if route
-                        .get("source")
-                        .and_then(serde_json::Value::as_object)
-                        .is_some_and(|source| source.contains_key("ProcessorOutput"))
-                    {
-                        anyhow::bail!(
-                            "schema-32 document cannot contain processor output endpoints"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    value["schema_version"] = serde_json::json!(33);
-    Ok(value)
-}
-
-// The reference is a new authored value, not an archive or library format.
-// Legacy absence/null means None. Never reinterpret a reference mislabeled v33.
-fn migrate_document_v33_to_v34(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-33 document has no Sequence collection")?;
-    for sequence in sequences {
-        let program = sequence
-            .get("audio_program")
-            .and_then(serde_json::Value::as_object)
-            .context("schema-33 Sequence has no AudioProgram")?;
-        if program
-            .get("musical_time_reference")
-            .is_some_and(|reference| !reference.is_null())
-        {
-            anyhow::bail!("schema-33 document cannot contain an authored musical time reference");
-        }
-    }
-    value["schema_version"] = serde_json::json!(34);
-    Ok(value)
-}
-
-// Old documents have no authored meter. Preserve absence, never infer 4/4,
-// and do not admit a new authored meter mislabeled as schema 34.
-fn migrate_document_v34_to_v35(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-34 document has no Sequence collection")?;
-    for sequence in sequences {
-        if sequence
-            .get("audio_program")
-            .and_then(|program| program.get("musical_time_reference"))
-            .and_then(|reference| reference.get("time_signature"))
-            .is_some_and(|signature| !signature.is_null())
-        {
-            anyhow::bail!("schema-34 document cannot contain an authored time signature");
-        }
-    }
-    value["schema_version"] = serde_json::json!(35);
-    Ok(value)
-}
-
-// Named image topology is author data. A schema-35 reader must reject a new
-// document instead of dropping its edges. Genuine legacy documents have no
-// such field; do not reinterpret even an empty/malformed new field as legacy.
-fn migrate_document_v35_to_v36(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let sequences = value
-        .get("sequences")
-        .and_then(|collection| collection.get("sequences"))
-        .and_then(serde_json::Value::as_array)
-        .context("schema-35 document has no Sequence collection")?;
-    for sequence in sequences {
-        for key in ["video_tracks", "audio_tracks"] {
-            let tracks = sequence
-                .get(key)
-                .and_then(serde_json::Value::as_array)
-                .context("schema-35 Sequence has no Track collection")?;
-            for track in tracks {
-                let clips = track
-                    .get("clips")
-                    .and_then(serde_json::Value::as_array)
-                    .context("schema-35 Track has no Clip collection")?;
-                if clips.iter().any(|clip| clip.get("effect_image_inputs").is_some()) {
-                    anyhow::bail!(
-                        "schema-35 document cannot contain authored image input connections"
-                    );
-                }
-            }
-        }
-    }
-    value["schema_version"] = serde_json::json!(36);
-    Ok(value)
-}
-
 const REQUIRED_ARCHIVE_ENTRIES: [&str; 3] = [MANIFEST_ENTRY, PROJECT_ENTRY, LIBRARY_ENTRY];
 
 /// Admission limits for opening one untrusted `.mdp` archive.
@@ -3089,7 +2925,7 @@ mod tests {
 
         let authored = [
             (EffectType::GamutCompression, "amount", 0.72),
-            (EffectType::HighlightRecovery, "strength", 0.63),
+            (EffectType::HighlightRecovery, "highlight_amount", 63.0),
             (EffectType::HdrGrading, "global_exposure", 1.25),
         ];
         let mut clip = Clip::new(
@@ -3401,6 +3237,577 @@ mod tests {
         reopened_effect
             .validate_author_state()
             .expect("reopened Qualifier author state");
+    }
+
+    const TTL01_MAIN_TITLE_FIELDS: &str =
+        "/sequences/sequences/0/video_tracks/0/clips/0/content/title/properties/properties";
+    const TTL01_CHILD_TITLE_FIELDS: &str =
+        "/sequences/sequences/1/video_tracks/0/clips/0/content/title/properties/properties";
+
+    fn ttl01_expected_defaults() -> [(&'static str, PropertyValue); 9] {
+        let black = mondrian_core::Color::BLACK;
+        [
+            ("title.stroke_width", PropertyValue::Float(0.0)),
+            ("title.stroke_color", PropertyValue::Color(black)),
+            ("title.shadow_distance", PropertyValue::Float(0.0)),
+            ("title.shadow_angle", PropertyValue::Float(45.0)),
+            ("title.shadow_softness", PropertyValue::Float(10.0)),
+            ("title.shadow_color", PropertyValue::Color(black)),
+            ("title.background_color", PropertyValue::Color(black)),
+            ("title.background_opacity", PropertyValue::Float(0.0)),
+            ("title.opacity", PropertyValue::Float(1.0)),
+        ]
+    }
+
+    fn ttl01_title_fields_mut<'a>(
+        document: &'a mut serde_json::Value,
+        pointer: &str,
+    ) -> &'a mut serde_json::Map<String, serde_json::Value> {
+        document.pointer_mut(pointer).unwrap().as_object_mut().unwrap()
+    }
+
+    fn ttl01_schema35_title_fixture() -> serde_json::Value {
+        let time = |seconds| TimelineTime::new(seconds, 1).unwrap();
+        let mut document = test_document();
+        let mut child = Sequence::new("Child");
+        for sequence in [document.sequences.active_mut().unwrap(), &mut child] {
+            let mut title = Clip::new_basic_title(
+                "Mondrian 标题",
+                mondrian_core::default_basic_title_font_family(),
+                TimelineTime::ZERO,
+                time(5),
+            )
+            .unwrap();
+            title.clip_time_in = time(10);
+            for (key_time, size) in [(10, 72.0), (14, 144.0)] {
+                title
+                    .apply_property_mutation(PropertyMutation::SetKeyframe {
+                        path: mondrian_core::BasicTitle::FONT_SIZE_PATH.to_owned(),
+                        keyframe: Keyframe::linear(time(key_time), PropertyValue::Float(size)),
+                    })
+                    .unwrap();
+            }
+            sequence.video_tracks[0].add_clip(title).unwrap();
+        }
+        let child_id = document.sequences.add_sequence(child).unwrap();
+        let root_track = &mut document.sequences.active_mut().unwrap().video_tracks[0];
+        let mut media = Clip::new(AssetId::new(), time(5), time(5)).unwrap();
+        let parameter_id = ParameterId::new_static("mondrian.effect.builtin.gaussian_blur.radius");
+        let mut effect = EffectNode::new(EffectType::GaussianBlur);
+        effect.define_property(
+            PropertyDescriptor::new(
+                "effect.gaussian_blur.radius",
+                "Radius",
+                PropertyValue::Float(12.0),
+            )
+            .with_parameter_id(parameter_id),
+        );
+        media.add_effect_node(effect);
+        root_track.add_clip(media).unwrap();
+        root_track
+            .add_clip(Clip::new_nested_sequence(child_id, time(10), time(5), None).unwrap())
+            .unwrap();
+
+        let mut legacy = serde_json::to_value(document).unwrap();
+        legacy["schema_version"] = serde_json::json!(35);
+        for pointer in [TTL01_MAIN_TITLE_FIELDS, TTL01_CHILD_TITLE_FIELDS] {
+            let fields = ttl01_title_fields_mut(&mut legacy, pointer);
+            for (path, _) in ttl01_expected_defaults() {
+                fields.remove(path).expect("strip each v36 property");
+            }
+        }
+        legacy
+    }
+
+    fn ttl01_write_title_archive(path: &Path, value: &serde_json::Value) {
+        let manifest = serde_json::to_vec(&ProjectManifest::default()).unwrap();
+        let document = serde_json::to_vec(value).unwrap();
+        write_raw_stored_archive(
+            path,
+            &[
+                (MANIFEST_ENTRY, &manifest),
+                (PROJECT_ENTRY, &document),
+                (LIBRARY_ENTRY, b"sqlite fixture"),
+            ],
+        );
+    }
+
+    #[test]
+    fn ttl01_schema35_nested_basic_titles_migrate_exactly_and_resave_as_current() {
+        let root = unique_temp_dir("ttl01-title-schema35");
+        let legacy = ttl01_schema35_title_fixture();
+        let migrated = DOCUMENT_MIGRATIONS.migrate(legacy.clone()).unwrap();
+        let main = migrated.pointer(TTL01_MAIN_TITLE_FIELDS).unwrap();
+        let child = migrated.pointer(TTL01_CHILD_TITLE_FIELDS).unwrap();
+        let mut stripped = migrated.clone();
+        stripped["schema_version"] = serde_json::json!(35);
+        for (path, expected) in ttl01_expected_defaults() {
+            let expected = serde_json::to_value(expected).unwrap();
+            for fields in [main, child] {
+                assert_eq!(fields[path]["static_value"], expected, "{path}");
+                assert_eq!(fields[path]["animation_enabled"], serde_json::json!(false));
+            }
+            assert_ne!(main[path]["track_id"], child[path]["track_id"], "{path}");
+            for pointer in [TTL01_MAIN_TITLE_FIELDS, TTL01_CHILD_TITLE_FIELDS] {
+                ttl01_title_fields_mut(&mut stripped, pointer).remove(path).unwrap();
+            }
+        }
+        // Includes every old descriptor, ID, value, curve, normal clip,
+        // Effect, and nested Sequence reference.
+        assert_eq!(stripped, legacy);
+
+        let archive = root.join("legacy.mdp");
+        ttl01_write_title_archive(&archive, &legacy);
+        let runtime = root.join("runtime");
+        let opened = load_project_archive(&archive, &runtime).unwrap();
+        assert_eq!(opened.source_document_schema_version, 35);
+        assert_eq!(
+            opened.document.schema_version,
+            PROJECT_DOCUMENT_SCHEMA_VERSION
+        );
+        for sequence in &opened.document.sequences.sequences {
+            let clip = &sequence.video_tracks[0].clips[0];
+            assert_eq!(clip.clip_time_in, TimelineTime::new(10, 1).unwrap());
+            let author_time = clip.timeline_to_clip_time(TimelineTime::new(2, 1).unwrap()).unwrap();
+            assert_eq!(author_time, TimelineTime::new(12, 1).unwrap());
+            let title = clip.content.basic_title().unwrap();
+            let midpoint = title.evaluate(author_time).unwrap();
+            assert_eq!(midpoint.text, "Mondrian 标题");
+            assert!((midpoint.font_size - 108.0).abs() < 1.0e-5);
+        }
+
+        // Keep the migrated IDs and preserve a nondefault v36 authored value.
+        let mut authored = serde_json::to_value(&opened.document).unwrap();
+        ttl01_title_fields_mut(&mut authored, TTL01_CHILD_TITLE_FIELDS)
+            .get_mut("title.background_opacity")
+            .unwrap()["static_value"] = serde_json::to_value(PropertyValue::Float(0.5)).unwrap();
+        let document: ProjectDocument = serde_json::from_value(authored).unwrap();
+        let current_archive = root.join("current.mdp");
+        save_project_archive(&document, &runtime.join("index.db"), &current_archive).unwrap();
+        assert_eq!(
+            read_project_document_from_archive(&current_archive).unwrap(),
+            document
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ttl01_schema36_rejects_partial_decoration_sets_instead_of_filling_gaps() {
+        let mut current = DOCUMENT_MIGRATIONS.migrate(ttl01_schema35_title_fixture()).unwrap();
+        current["schema_version"] = serde_json::json!(36);
+        for pointer in [TTL01_MAIN_TITLE_FIELDS, TTL01_CHILD_TITLE_FIELDS] {
+            for (path, _) in ttl01_expected_defaults() {
+                let mut partial = current.clone();
+                ttl01_title_fields_mut(&mut partial, pointer).remove(path).unwrap();
+                let error = DOCUMENT_MIGRATIONS.migrate(partial).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("partial decoration properties"),
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ttl01_schema35_title_migration_ignores_lookalikes_outside_clip_content() {
+        let mut legacy = ttl01_schema35_title_fixture();
+        let current = DOCUMENT_MIGRATIONS.migrate(legacy.clone()).unwrap();
+        let v36_title =
+            &current["sequences"]["sequences"][0]["video_tracks"][0]["clips"][0]["content"];
+        let clip = &mut legacy["sequences"]["sequences"][0]["video_tracks"][0]["clips"][1];
+        // Deliberately invalid as a typed document: the raw migration must not
+        // recursively interpret unrelated data or use the wrong variant tag.
+        clip["effects"][0]["content"] = v36_title.clone();
+        clip["content"]["kind"] = serde_json::json!("basic_title");
+        clip["content"]["payload"] = v36_title["title"].clone();
+        let untouched = clip.clone();
+        let migrated = DOCUMENT_MIGRATIONS.migrate(legacy).unwrap();
+        assert_eq!(
+            migrated["sequences"]["sequences"][0]["video_tracks"][0]["clips"][1],
+            untouched
+        );
+    }
+
+    #[test]
+    fn ttl01_schema35_basic_title_rejects_each_prepopulated_field_including_null() {
+        let legacy = ttl01_schema35_title_fixture();
+        let current = DOCUMENT_MIGRATIONS.migrate(legacy.clone()).unwrap();
+        let current_fields = current.pointer(TTL01_CHILD_TITLE_FIELDS).unwrap();
+        for (path, _) in ttl01_expected_defaults() {
+            for entry in [serde_json::Value::Null, current_fields[path].clone()] {
+                let mut mislabeled = legacy.clone();
+                ttl01_title_fields_mut(&mut mislabeled, TTL01_CHILD_TITLE_FIELDS)
+                    .insert(path.to_owned(), entry);
+                let error = DOCUMENT_MIGRATIONS.migrate(mislabeled).unwrap_err();
+                assert!(format!("{error:#}").contains(&format!(
+                    "schema-35 Basic Title cannot contain decoration property `{path}`"
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn ttl01_current_archive_does_not_repair_missing_or_malformed_basic_title_fields() {
+        let root = unique_temp_dir("ttl01-title-malformed-current");
+        let current = DOCUMENT_MIGRATIONS.migrate(ttl01_schema35_title_fixture()).unwrap();
+        for (path, _) in ttl01_expected_defaults() {
+            let mut invalid = current.clone();
+            ttl01_title_fields_mut(&mut invalid, TTL01_CHILD_TITLE_FIELDS)
+                .remove(path)
+                .unwrap();
+            let archive = root.join(format!("missing-{path}.mdp"));
+            ttl01_write_title_archive(&archive, &invalid);
+            assert!(
+                read_project_document_from_archive(&archive).is_err(),
+                "missing {path}"
+            );
+        }
+        for (case, static_value) in [
+            ("animated", None),
+            (
+                "wrong-type",
+                Some(PropertyValue::Text("not opacity".to_owned())),
+            ),
+            ("out-of-range", Some(PropertyValue::Float(1.01))),
+        ] {
+            let mut invalid = current.clone();
+            let fields = ttl01_title_fields_mut(&mut invalid, TTL01_CHILD_TITLE_FIELDS);
+            if let Some(value) = static_value {
+                fields.get_mut("title.opacity").unwrap()["static_value"] =
+                    serde_json::to_value(value).unwrap();
+            } else {
+                fields.get_mut("title.opacity").unwrap()["animation_enabled"] =
+                    serde_json::json!(true);
+            }
+            let archive = root.join(format!("{case}.mdp"));
+            ttl01_write_title_archive(&archive, &invalid);
+            assert!(
+                read_project_document_from_archive(&archive).is_err(),
+                "{case}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn clip_info_title_archive_preserves_track_identity_and_layout() {
+        use mondrian_core::BasicTitle;
+
+        let mut document = test_document();
+        let sequence = document.sequences.active_mut().unwrap();
+        let source = sequence.video_tracks[1].id;
+        let mut clip =
+            Clip::new_clip_info_title("Arial", TimelineTime::ZERO, TimelineTime::ONE).unwrap();
+        for (path, value) in [
+            (
+                BasicTitle::CLIP_INFO_TRACK_PATH,
+                PropertyValue::Text(source.to_string()),
+            ),
+            (
+                BasicTitle::CLIP_INFO_FIELD_PATH,
+                PropertyValue::Enum("reel_name".to_owned()),
+            ),
+            (
+                BasicTitle::CLIP_INFO_POSITION_PATH,
+                PropertyValue::Vec2([0.25, 0.6].into()),
+            ),
+        ] {
+            clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: path.to_owned(),
+                value,
+            })
+            .unwrap();
+        }
+        let id = clip.id;
+        let expected = clip.content.basic_title().unwrap().clone();
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut legacy = serde_json::to_value(&document).unwrap();
+        legacy["schema_version"] = serde_json::json!(38);
+        let error = DOCUMENT_MIGRATIONS.migrate(legacy).unwrap_err();
+        assert!(format!("{error:#}")
+            .contains("schema-38 Basic Title cannot contain Clip Info settings"));
+        let root = unique_temp_dir("clip-info-title-round-trip");
+        let db = root.join("index.db");
+        fs::write(&db, b"sqlite placeholder").unwrap();
+        let archive = root.join("clip-info.mdp");
+        save_project_archive(&document, &db, &archive).unwrap();
+        let reopened = read_project_document_from_archive(&archive).unwrap();
+        let title = reopened
+            .sequences
+            .active()
+            .unwrap()
+            .find_clip(id)
+            .unwrap()
+            .content
+            .basic_title()
+            .unwrap();
+        assert_eq!(title, &expected);
+    }
+
+    #[test]
+    fn metadata_burn_in_archive_preserves_line_track_ids_and_rejects_old_schema() {
+        use mondrian_core::TITLE_METADATA_LINE_PATHS;
+        let mut document = test_document();
+        let sequence = document.sequences.active_mut().unwrap();
+        let source = sequence.video_tracks[1].id;
+        let mut clip =
+            Clip::new_metadata_burn_in_title("Arial", TimelineTime::ZERO, TimelineTime::ONE)
+                .unwrap();
+        let last = TITLE_METADATA_LINE_PATHS[4];
+        for (path, value) in [
+            (last.enabled, PropertyValue::Bool(true)),
+            (last.field, PropertyValue::Enum("source_timecode".into())),
+            (last.track, PropertyValue::Text(source.to_string())),
+            (
+                last.time_origin,
+                PropertyValue::Enum("custom_origin".into()),
+            ),
+            (last.start_frame, PropertyValue::Int(120)),
+        ] {
+            clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: path.into(),
+                value,
+            })
+            .unwrap();
+        }
+        let id = clip.id;
+        let expected = clip.content.basic_title().unwrap().clone();
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+
+        let mut legacy = serde_json::to_value(&document).unwrap();
+        legacy["schema_version"] = serde_json::json!(39);
+        let error = DOCUMENT_MIGRATIONS.migrate(legacy).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("schema-39 Basic Title cannot contain Metadata Burn-in")
+        );
+
+        let root = unique_temp_dir("metadata-burn-in-round-trip");
+        // Corrupt one line at a time. A disabled line still owns its
+        // descriptor and cannot silently acquire new menu entries on load.
+        for (index, paths) in TITLE_METADATA_LINE_PATHS.into_iter().enumerate() {
+            let mut invalid = serde_json::to_value(&document).unwrap();
+            let fields = invalid.pointer_mut(TTL01_MAIN_TITLE_FIELDS).unwrap();
+            let options = fields[paths.field]["descriptor"]["schema"]["enum_options"]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(options.len(), 16);
+            options.truncate(index + 5);
+            assert_eq!(
+                fields[paths.display_rate]["descriptor"]["schema"]["enum_options"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                11
+            );
+            let archive = root.join(format!("missing-options-{index}.mdp"));
+            ttl01_write_title_archive(&archive, &invalid);
+            assert!(
+                read_project_document_from_archive(&archive).is_err(),
+                "line {index}"
+            );
+        }
+
+        let db = root.join("index.db");
+        fs::write(&db, b"sqlite placeholder").unwrap();
+        let archive = root.join("metadata.mdp");
+        save_project_archive(&document, &db, &archive).unwrap();
+        let reopened = read_project_document_from_archive(&archive).unwrap();
+        let title = reopened
+            .sequences
+            .active()
+            .unwrap()
+            .find_clip(id)
+            .unwrap()
+            .content
+            .basic_title()
+            .unwrap();
+        assert_eq!(title, &expected);
+    }
+
+    #[test]
+    fn numbers_title_migration_preserves_schema_37_title_properties() {
+        use mondrian_core::{BasicTitle, TitleTimecode, TitleTimecodeFormat};
+
+        let mut current = DOCUMENT_MIGRATIONS.migrate(ttl01_schema35_title_fixture()).unwrap();
+        let path = "/sequences/sequences/1/video_tracks/0/clips/0/content/title";
+        let clock = TitleTimecode {
+            format: TitleTimecodeFormat::Frames,
+            ..Default::default()
+        };
+        let title = BasicTitle::new_timecode(clock, "Arial").unwrap();
+        *current.pointer_mut(path).unwrap() = serde_json::to_value(&title).unwrap();
+        let mut legacy = current.clone();
+        legacy["schema_version"] = serde_json::json!(37);
+        let child = legacy.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        child.remove("content_kind");
+        child.insert("timecode".to_owned(), serde_json::Value::Bool(true));
+        assert_eq!(DOCUMENT_MIGRATIONS.migrate(legacy).unwrap(), current);
+
+        let mut invalid = current.clone();
+        invalid["schema_version"] = serde_json::json!(37);
+        let error = DOCUMENT_MIGRATIONS.migrate(invalid).unwrap_err();
+        assert!(format!("{error:#}")
+            .contains("schema-37 Basic Title cannot contain a native title content kind"));
+    }
+
+    #[test]
+    fn numbers_title_archive_round_trips_authored_values_and_parameter_ids() {
+        use mondrian_core::BasicTitle;
+
+        let mut document = test_document();
+        let mut clip =
+            Clip::new_numbers_title("Arial", TimelineTime::ZERO, TimelineTime::ONE).unwrap();
+        for (path, value) in [
+            (
+                BasicTitle::NUMBERS_START_PATH,
+                PropertyValue::Double(12_345.123_456_78),
+            ),
+            (BasicTitle::NUMBERS_STEP_PATH, PropertyValue::Double(-0.025)),
+            (
+                BasicTitle::NUMBERS_PREFIX_PATH,
+                PropertyValue::Text("编号 ".to_owned()),
+            ),
+        ] {
+            clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: path.to_owned(),
+                value,
+            })
+            .unwrap();
+        }
+        let id = clip.id;
+        let expected = clip.content.basic_title().unwrap().clone();
+        document.sequences.active_mut().unwrap().video_tracks[0].add_clip(clip).unwrap();
+        let root = unique_temp_dir("numbers-title-round-trip");
+        let db = root.join("index.db");
+        fs::write(&db, b"sqlite placeholder").unwrap();
+        let archive = root.join("numbers.mdp");
+        save_project_archive(&document, &db, &archive).unwrap();
+        let reopened = read_project_document_from_archive(&archive).unwrap();
+        let title = reopened
+            .sequences
+            .active()
+            .unwrap()
+            .find_clip(id)
+            .unwrap()
+            .content
+            .basic_title()
+            .unwrap();
+        assert_eq!(title, &expected);
+    }
+
+    #[test]
+    fn timecode_title_migration_preserves_plain_titles_and_rejects_legacy_clock_settings() {
+        let current = DOCUMENT_MIGRATIONS.migrate(ttl01_schema35_title_fixture()).unwrap();
+        let mut legacy = current.clone();
+        legacy["schema_version"] = serde_json::json!(36);
+        assert_eq!(
+            DOCUMENT_MIGRATIONS.migrate(legacy.clone()).unwrap(),
+            current
+        );
+
+        let child = legacy
+            .pointer_mut("/sequences/sequences/1/video_tracks/0/clips/0/content/title")
+            .unwrap();
+        child["timecode"] = serde_json::json!(true);
+        let error = DOCUMENT_MIGRATIONS.migrate(legacy).unwrap_err();
+        assert!(format!("{error:#}")
+            .contains("schema-36 Basic Title cannot contain Timecode Title settings"));
+    }
+
+    #[test]
+    fn timecode_title_archive_preserves_control_identities_and_dormant_values() {
+        use mondrian_core::{
+            BasicTitle, TitleTimecode, TitleTimecodeFormat, TitleTimecodeSource,
+            VisualSourceBoundary, VisualSourceReference, VisualSourceRetime,
+        };
+
+        let root = unique_temp_dir("timecode-title-round-trip");
+        let db_path = root.join("index.db");
+        fs::write(&db_path, b"sqlite placeholder").unwrap();
+        let path = root.join("timecode.mdp");
+        let mut document = test_document();
+        let media = Clip::new(
+            AssetId::new(),
+            TimelineTime::ZERO,
+            TimelineTime::new(3, 1).unwrap(),
+        )
+        .unwrap();
+        let media_id = media.id;
+        let reference = VisualSourceReference::Clip {
+            clip_id: media_id,
+            retime: VisualSourceRetime {
+                time_offset: TimelineTime::new(1, 24).unwrap(),
+                mode: VisualSourceBoundary::Transparent,
+            },
+        };
+        document.sequences.active_mut().unwrap().video_tracks[1]
+            .add_clip(media)
+            .unwrap();
+        let clock = TitleTimecode {
+            format: TitleTimecodeFormat::FeetAndFrames35mm,
+            source: TitleTimecodeSource::Custom {
+                frames_per_second: 24,
+                drop_frame: false,
+                start_frame: -68,
+            },
+            position: [123.4, -18.0],
+        };
+        let mut clip = Clip::new_timecode_title(
+            clock,
+            "Arial",
+            TimelineTime::ZERO,
+            TimelineTime::new(3, 1).unwrap(),
+        )
+        .unwrap();
+        for (path, value) in [
+            (
+                BasicTitle::TIMECODE_SOURCE_PATH,
+                PropertyValue::Enum("sequence".into()),
+            ),
+            (BasicTitle::TIMECODE_BOX_PATH, PropertyValue::Bool(false)),
+            (
+                BasicTitle::TIMECODE_COMPOSITE_ORIGINAL_PATH,
+                PropertyValue::Bool(false),
+            ),
+            (
+                BasicTitle::TIMECODE_MEDIA_CLIP_PATH,
+                PropertyValue::VisualSource(reference),
+            ),
+            (
+                BasicTitle::BACKGROUND_OPACITY_PATH,
+                PropertyValue::Float(0.6),
+            ),
+        ] {
+            clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: path.to_owned(),
+                value,
+            })
+            .unwrap();
+        }
+        let expected = clip.content.basic_title().unwrap().clone();
+        document.sequences.active_mut().unwrap().video_tracks[0].add_clip(clip).unwrap();
+        save_project_archive(&document, &db_path, &path).unwrap();
+        let reopened = read_project_document_from_archive(&path).unwrap();
+        let mut title = reopened.sequences.active().unwrap().video_tracks[0].clips[0]
+            .content
+            .basic_title()
+            .unwrap()
+            .clone();
+        assert_eq!(title, expected);
+        assert_eq!(
+            title.timecode_original_media_to_hide().unwrap(),
+            Some(media_id)
+        );
+        title
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: BasicTitle::TIMECODE_SOURCE_PATH.to_owned(),
+                value: PropertyValue::Enum("custom".into()),
+            })
+            .unwrap();
+        assert_eq!(title.timecode().unwrap(), Some(clock));
+        assert_eq!(
+            title.evaluate(TimelineTime::ZERO).unwrap().appearance.background_opacity,
+            0.6
+        );
     }
 
     #[test]
@@ -4233,6 +4640,69 @@ mod tests {
             assert!(error.to_string().contains(&format!(
                 "unsupported project document version: {}",
                 PROJECT_DOCUMENT_SCHEMA_VERSION
+            )));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn musical_time_reference_current_archive_roundtrip_preserves_meter_some_and_none() {
+        let reference = mondrian_core::MusicalTimeReference::new(
+            mondrian_core::TimelineTime::new(-1001, 30000).unwrap(),
+            mondrian_core::TimelineTime::new(1001, 2000).unwrap(),
+        )
+        .unwrap();
+        let root = unique_temp_dir("musical-reference-schema34");
+        let database = root.join("index.db");
+        fs::write(&database, b"sqlite fixture").unwrap();
+        for (name, reference) in [
+            ("none", None),
+            ("some", Some(reference)),
+            (
+                "meter",
+                Some(reference.with_time_signature(Some(
+                    mondrian_core::MusicalTimeSignature::new(7, 8).unwrap(),
+                ))),
+            ),
+        ] {
+            let mut document = test_document();
+            insert_note_archive_fixture(&mut document);
+            document
+                .sequences
+                .active_mut()
+                .unwrap()
+                .audio_program
+                .set_constant_musical_time_reference(reference);
+            let archive = root.join(format!("{name}.mdp"));
+            save_project_archive(&document, &database, &archive).unwrap();
+            let reopened = read_project_document_from_archive(&archive).unwrap();
+            assert_eq!(reopened.schema_version, PROJECT_DOCUMENT_SCHEMA_VERSION);
+            assert_eq!(
+                reopened.sequences.active().unwrap().audio_program.musical_time_reference(),
+                reference
+            );
+            assert_eq!(
+                serde_json::to_value(&reopened).unwrap(),
+                serde_json::to_value(&document).unwrap()
+            );
+            assert_eq!(
+                project_document_fingerprint(reopened).unwrap(),
+                project_document_fingerprint(document).unwrap()
+            );
+            let file = fs::File::open(&archive).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let old33 = JsonMigrationRegistry::new("project document", "schema_version", 33, &[]);
+            let error = read_versioned_json_entry::<_, ProjectDocument>(
+                &mut zip,
+                PROJECT_ENTRY,
+                33,
+                |document| document.schema_version,
+                &old33,
+                ProjectArchiveReadBudget::default(),
+            )
+            .expect_err("old reader must refuse the new authored value schema");
+            assert!(error.to_string().contains(&format!(
+                "unsupported project document version: {PROJECT_DOCUMENT_SCHEMA_VERSION}"
             )));
         }
         fs::remove_dir_all(root).unwrap();

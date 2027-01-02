@@ -502,6 +502,34 @@ closer to production playback expectations than the broad wall-clock timeout:
 intended for 4K HEVC/HDR/Long-GOP fixture runs: a failure should drive
 hardware decode, proxy, scheduler, or renderer-residency work, not timeout
 widening. Override them only when documenting a different fixture class.
+
+Use `MONDRIAN_PREVIEW_EXTERNAL_PLAYBACK_MEDIA_PATH` with a file long enough
+for the full observation and startup preroll. Build the matching App and
+Worker as described in [Testing](testing.md), using the same profile throughout.
+The following ignored App library tests reuse the external playback gates:
+
+- `preview_media_external_dual_effects_playback_smoke` uses the same two
+  source offsets as the dual-video test. Both clips apply brightness/contrast,
+  chromatic aberration removal and invert, with opposing offsets on each track.
+  The upper clip has 50% opacity. The probe checks both spatial passes and
+  all four point stages per rendered frame so an omitted layer fails the run.
+- `preview_media_external_two_hour_soak` uses one video layer, the probed
+  source rate and a single continuous session. It requires two hours of measured
+  wall time, plus source headroom. This is a development stability probe with
+  a synthetic clock, separate from physical audio and commercial endurance gates.
+- `playback_cpal_av_two_hour_soak` requires a physical output device and
+  `MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH` with proven video and audio durations
+  longer than two hours (allow a minute of headroom). It keeps the production
+  device clock and headless Viewer coupled at 30000/1001 for at least two hours.
+  Short smoke frame overrides do not apply. A missed presentation, callback
+  underrun, substitute audio or loss of the device clock fails the run.
+
+`coordinator_timing` captures the continuous window before adaptive scale,
+seek or resize probes. Stage durations include scheduling and waits. Compare
+them with decode queue times and observed GPU completion. A missed clock
+opportunity means that the clock crossed an unobserved frame, which alone
+does not establish a decoder timeout.
+
 The interaction suffix also resizes the production Viewer geometry while the
 transport remains clock-driven. Intermediate coordinates may be skipped when a
 native resize stalls the UI thread; forcing one Timeline frame per resize would

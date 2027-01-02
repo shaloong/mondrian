@@ -59,7 +59,7 @@ fn playback_native_clap_sleep_physical_output_smoke() -> anyhow::Result<()> {
     run_cpal_av_external_smoke(
         path("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
         TEST,
-        false,
+        CpalAvProbe::Smoke,
         Some(native),
         |_, _| Ok(()),
         |_, _, _, generation| Ok((generation, serde_json::Value::Null)),
@@ -156,7 +156,7 @@ fn playback_steppe_clap_adds_sidechain_during_physical_output() -> anyhow::Resul
     run_cpal_av_external_smoke(
         path("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
         TEST,
-        false,
+        CpalAvProbe::Smoke,
         Some(NativeCpalSmokeProcessor {
             instance,
             resolver: Arc::new(IsolatedAudioProcessorResolver::new(catalog)),
@@ -313,7 +313,7 @@ fn run_published_clap_eq_device(test: &str, edit: PublishedEqEdit) -> anyhow::Re
     run_cpal_av_external_smoke(
         eq_test_material("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
         test,
-        false,
+        CpalAvProbe::Smoke,
         Some(NativeCpalSmokeProcessor {
             instance,
             resolver: resolver.clone(),
@@ -692,7 +692,7 @@ fn run_native_clap_note_physical_output(test: &str, dirty: bool) -> anyhow::Resu
     run_cpal_av_external_smoke(
         path("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
         test,
-        false,
+        CpalAvProbe::Smoke,
         Some(NativeCpalSmokeProcessor {
             instance,
             resolver: Arc::new(IsolatedAudioProcessorResolver::new(catalog)),

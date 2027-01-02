@@ -16,21 +16,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let previous = self.visual_program_authoring_session.get();
         let relink = snapshot.last_committed_relink();
         let replacement_changed = self.last_committed_relink.replace(relink) != relink;
-        if previous == current {
-            if replacement_changed {
-                // Relink commits in the asset library. The playhead, sequence and
-                // author generation may all be unchanged, even for a nested clip.
-                // Retire resolved pictures before the exact-current fast path.
-                // Decoded sources remain keyed by their own physical fingerprint.
-                self.future_media_window.borrow_mut().clear();
-                self.evaluation_working_set.borrow_mut().clear();
-                self.last_gallery_capture.borrow_mut().take();
-                self.invalidate_viewer_frames();
-            }
-            return;
-        }
-
-        if previous.is_some() {
+        if previous != current && previous.is_some() {
             // One mutable cache operation both rotates identity and clears
             // residency. Retire all dependent jobs and outputs before the new
             // Session can request work.
@@ -39,9 +25,28 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.retire_obsolete_transport_work(false);
             self.clear_all_preview_residency();
         }
-        self.future_media_window.borrow_mut().clear();
-        self.last_gallery_capture.borrow_mut().take();
-        self.visual_program_authoring_session.set(current);
+        if previous != current {
+            self.future_media_window.borrow_mut().clear();
+            self.last_gallery_capture.borrow_mut().take();
+            *self.grain_calibration.borrow_mut() = Default::default();
+            *self.title_assets.borrow_mut() = Default::default();
+            self.visual_program_authoring_session.set(current);
+        }
+        // A relink and a title dependency update may occur in one snapshot.
+        // Always observe both before retiring derived pictures once.
+        let titles_changed = snapshot
+            .authoring()
+            .is_some_and(|authoring| self.title_assets.borrow_mut().refresh(authoring));
+        let relinked = previous == current && replacement_changed;
+        if relinked {
+            self.future_media_window.borrow_mut().clear();
+            *self.grain_calibration.borrow_mut() = Default::default();
+        }
+        if relinked || titles_changed {
+            self.evaluation_working_set.borrow_mut().clear();
+            self.last_gallery_capture.borrow_mut().take();
+            self.invalidate_viewer_frames();
+        }
     }
 
     /// Synchronize the latest authoritative transport intent.
@@ -205,6 +210,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     }
 
     fn retire_all_preview_work(&self, preserve_output: bool) -> (u64, u64) {
+        self.current_auxiliary_advisory.borrow_mut().take();
         // Resolved CPU evaluations also carry old Current protection leases.
         // Retire this reuse owner with the transport/device work, otherwise
         // the next Priming window can wait for capacity held only by an

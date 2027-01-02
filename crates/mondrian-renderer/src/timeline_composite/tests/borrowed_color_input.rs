@@ -181,6 +181,7 @@ fn scene_linear_parent_can_fetch_display_domain_input_through_the_owner_ocio_ses
                     input,
                     &graph,
                     0,
+                    mondrian_effects::IDENTITY_AFFINE,
                     runtime,
                     &mut control,
                 )

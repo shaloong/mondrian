@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::preset::{ExportConfig, ExportOutputPolicy};
 use crate::{
-    prepare_timeline_export_dependencies_with_audio_selection,
+    prepare_timeline_export_dependencies_in_color_environment,
     validate_timeline_export_execution_snapshot_with_audio_selection,
 };
 
@@ -89,6 +89,8 @@ pub struct ExportExecutionResourcePolicy {
     /// Maximum retained CPU working bytes for exact temporal processor media pictures.
     /// A zero grant disables retention without restricting a valid Source request.
     pub temporal_working_source_bytes: usize,
+    /// Logical temporary backing available to simultaneous Clean Plate windows in this attempt.
+    pub clean_plate_backing_bytes: u64,
     /// Maximum frame-independent native Effect instances retained by this job.
     pub effect_processor_instances: usize,
     /// Optional native/buffer residency; active use also fits effect_working_bytes.
@@ -169,6 +171,7 @@ impl Default for ExportExecutionResourcePolicy {
             effect_working_bytes: 384 * 1024 * 1024,
             effect_gpu_working_bytes: 384 * 1024 * 1024,
             temporal_working_source_bytes: 64 * 1024 * 1024,
+            clean_plate_backing_bytes: 32 * 1024 * 1024 * 1024,
             effect_processor_instances: 4,
             effect_processor_bytes: 192 * 1024 * 1024,
             cpu_composite_working_set: TimelineCpuWorkingSetGrant {
@@ -1445,9 +1448,10 @@ impl RenderQueue {
         let audio_selection = job.config.preset.audio_program_selection();
         let resource_policy = self.inner.state.lock().resource_policy;
         if job.config.timeline.prepared_execution().is_none() {
-            let prepared = match prepare_timeline_export_dependencies_with_audio_selection(
+            let prepared = match prepare_timeline_export_dependencies_in_color_environment(
                 &job.config.timeline.sequence,
                 &job.config.timeline.sequences,
+                &job.config.timeline.color_environment,
                 job.config.timeline.range,
                 audio_selection,
             ) {
@@ -1509,6 +1513,17 @@ impl RenderQueue {
                 detail: "immutable export visual execution snapshot is unavailable".to_owned(),
             });
         };
+        let requested_sound_timecodes = prepared_execution.visual().sound_timecode_components();
+        if job.config.timeline.sound_timecodes.iter().any(|(asset_id, components)| {
+            components.iter().any(|(component_id, recording)| {
+                !requested_sound_timecodes.contains(&(*asset_id, *component_id))
+                    || recording.origin().is_negative()
+            })
+        }) {
+            return self.reject(ExportAdmissionError::InvalidDelivery {
+                detail: "sound timecode snapshot contains unadmitted recording clocks".to_owned(),
+            });
+        }
         if let Err(error) = validate_timeline_export_execution_snapshot_with_audio_selection(
             &job.config.timeline.sequence,
             &job.config.timeline.sequences,

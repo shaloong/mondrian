@@ -1,13 +1,43 @@
-//! Deterministic, bounded CPU tracking for authored Mask geometry.
+//! Deterministic, bounded CPU tracking for masks and independent feature points.
 //!
-//! This module owns image analysis only. It receives explicit CPU luminance
-//! rasters and emits normalized-coordinate transforms plus quality evidence;
+//! This module owns image analysis only. It receives explicit CPU rasters
+//! and emits normalized coordinates, transforms and quality evidence;
 //! media decoding, job scheduling, caching, and author transactions belong to
 //! the application adapter.
 
+pub mod baked_mesh;
+pub(crate) mod bounds;
+pub mod camera;
+pub mod motion;
+pub mod planar;
+mod points;
+mod proxy;
+pub mod reframe;
+pub mod rolling;
+pub mod spherical;
+pub mod trajectories;
+
+pub use points::{
+    select_tracking_points, track_points, PointLoss, PointMatch, PointMatchMode,
+    PointTrackingFrame, PointTrackingSettings,
+};
+
 use glam::Vec2;
 use mondrian_core::mask_data::{BezierPoint, MaskShape, MaskTrackingModel, MaskTrackingSettings};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Exact media evidence used to validate persisted image analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisSource {
+    /// Clip source Asset.
+    pub asset: mondrian_core::AssetId,
+    /// Complete revision of the opened source media.
+    pub media: mondrian_core::MediaFileFingerprint,
+    /// Explicit video stream used for analysis.
+    pub video_stream: u32,
+}
 
 const MIN_OBJECT_MATCHES: usize = 4;
 const MIN_PLANAR_MATCHES: usize = 8;
@@ -23,6 +53,7 @@ pub struct TrackingFrame {
     width: u32,
     height: u32,
     luminance: Vec<f32>,
+    coverage: Option<Vec<bool>>,
 }
 
 impl TrackingFrame {
@@ -40,7 +71,7 @@ impl TrackingFrame {
         if luminance.iter().any(|sample| !sample.is_finite()) {
             return Err(TrackingError::NonFiniteFrame);
         }
-        Ok(Self { width, height, luminance })
+        Ok(Self { width, height, luminance, coverage: None })
     }
 
     /// Convert straight RGBA8 samples to analysis luminance.
@@ -87,6 +118,100 @@ impl TrackingFrame {
         Self::new(width, height, luminance)
     }
 
+    /// Build scene-linear analysis pixels with transparent texels excluded from matching.
+    pub fn from_covered_rgba_f32(
+        width: u32,
+        height: u32,
+        rgba: &[f32],
+    ) -> Result<Self, TrackingError> {
+        Ok(Self::from_rgba_f32(width, height, rgba)?
+            .with_coverage(rgba.chunks_exact(4).map(|pixel| pixel[3] > 0.0)))
+    }
+
+    /// Produce a bounded analysis grid from a complete straight RGBA32F frame.
+    /// Each output cell averages covered source luminance weighted by alpha.
+    pub fn from_covered_rgba_f32_bounded(
+        width: u32,
+        height: u32,
+        rgba: &[[f32; 4]],
+        maximum_dimension: u32,
+    ) -> Result<Self, TrackingError> {
+        const MIN_EXTENT: u32 = 16;
+        if width.min(height).min(maximum_dimension) < MIN_EXTENT
+            || u64::from(width) * u64::from(height) != rgba.len() as u64
+        {
+            return Err(TrackingError::InvalidFrameExtent);
+        }
+        let longest = width.max(height);
+        if longest <= maximum_dimension {
+            return Self::from_covered_rgba_f32(width, height, rgba.as_flattened());
+        }
+        let scaled = |edge| {
+            ((u64::from(edge) * u64::from(maximum_dimension) / u64::from(longest)) as u32)
+                .max(MIN_EXTENT)
+        };
+        let (columns, rows) = (scaled(width), scaled(height));
+        let pixel_count = columns as usize * rows as usize;
+        let mut luminance = Vec::with_capacity(pixel_count);
+        let mut coverage = Vec::with_capacity(pixel_count);
+        let boundary = |index, extent, cells| {
+            (u64::from(index) * u64::from(extent) / u64::from(cells)) as usize
+        };
+        for row in 0..rows {
+            let top = boundary(row, height, rows);
+            let bottom = boundary(row + 1, height, rows);
+            for column in 0..columns {
+                let left = boundary(column, width, columns);
+                let right = boundary(column + 1, width, columns);
+                let mut weighted = 0.0;
+                let mut weight = 0.0;
+                for y in top..bottom {
+                    let start = y * width as usize;
+                    for &[r, g, b, a] in &rgba[start + left..start + right] {
+                        if ![r, g, b, a].into_iter().all(f32::is_finite) {
+                            return Err(TrackingError::NonFiniteFrame);
+                        }
+                        let alpha = f64::from(a.max(0.0));
+                        weighted +=
+                            (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b))
+                                * alpha;
+                        weight += alpha;
+                    }
+                }
+                coverage.push(weight > 0.0);
+                luminance.push(if weight > 0.0 {
+                    (weighted / weight) as f32
+                } else {
+                    0.0
+                });
+            }
+        }
+        let mut frame = Self::new(columns, rows, luminance)?;
+        if coverage.contains(&false) {
+            frame.coverage = Some(coverage);
+        }
+        Ok(frame)
+    }
+
+    /// Build encoded analysis pixels with the same zero-coverage exclusion.
+    pub fn from_covered_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Self, TrackingError> {
+        Ok(Self::from_rgba8(width, height, rgba)?
+            .with_coverage(rgba.chunks_exact(4).map(|pixel| pixel[3] != 0)))
+    }
+
+    fn with_coverage(mut self, covered_pixels: impl Iterator<Item = bool>) -> Self {
+        let coverage = covered_pixels.collect::<Vec<_>>();
+        if coverage.iter().any(|&covered| !covered) {
+            for (sample, &covered) in self.luminance.iter_mut().zip(&coverage) {
+                if !covered {
+                    *sample = 0.0;
+                }
+            }
+            self.coverage = Some(coverage);
+        }
+        self
+    }
+
     /// Raster width in pixels.
     pub const fn width(&self) -> u32 {
         self.width
@@ -102,6 +227,17 @@ impl TrackingFrame {
             * usize::try_from(self.width).expect("u32 width fits usize")
             + usize::try_from(x).expect("validated positive x");
         f64::from(self.luminance[index])
+    }
+
+    fn patch_is_covered(&self, x: i32, y: i32, radius: i32, stride: usize) -> bool {
+        self.coverage.as_ref().is_none_or(|coverage| {
+            (y - radius..=y + radius).step_by(stride).all(|row| {
+                let start = row as usize * self.width as usize;
+                (x - radius..=x + radius)
+                    .step_by(stride)
+                    .all(|col| coverage[start + col as usize])
+            })
+        })
     }
 }
 
@@ -215,7 +351,8 @@ impl TrackingTransform {
 }
 
 /// Quality evidence for one accepted frame-pair observation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackingQuality {
     /// Feature correspondences surviving patch ambiguity checks.
     pub matched_features: u16,
@@ -247,6 +384,9 @@ pub enum TrackingError {
     /// Raster contains non-finite samples.
     #[error("tracking frame contains non-finite samples")]
     NonFiniteFrame,
+    /// Associated color or the alpha domain cannot represent straight coverage.
+    #[error("tracking frame alpha conversion failed: {0}")]
+    InvalidFrameAlpha(String),
     /// Frames in one pair do not share an analysis raster.
     #[error("tracking frame extents do not match")]
     FrameExtentMismatch,
@@ -281,9 +421,41 @@ struct Feature {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Match {
-    from: [f64; 2],
-    to: [f64; 2],
+pub(crate) struct Match {
+    pub(crate) from: [f64; 2],
+    pub(crate) to: [f64; 2],
+}
+
+/// Global camera model fitted to the same bounded feature correspondences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StabilizationMethod {
+    /// Rigid image shift.
+    Translation,
+    /// Isotropic scale and rotation in raster pixels, plus translation.
+    Similarity,
+    /// Eight-parameter projective mapping.
+    Perspective,
+}
+
+impl StabilizationMethod {
+    // A small moving foreground patch cannot constrain image-wide keystone
+    // distortion. Require broader support as the model gains degrees of freedom.
+    pub(crate) const fn minimum_coverage(self) -> f32 {
+        match self {
+            Self::Translation => 0.0,
+            Self::Similarity => 0.025,
+            Self::Perspective => 0.10,
+        }
+    }
+
+    pub(crate) const fn minimum(self) -> usize {
+        match self {
+            Self::Translation => MIN_OBJECT_MATCHES,
+            Self::Similarity => 6,
+            Self::Perspective => MIN_PLANAR_MATCHES,
+        }
+    }
 }
 
 /// Track one adjacent CPU frame pair with a deterministic bounded workload.
@@ -293,8 +465,50 @@ pub fn track_frame_pair(
     region: TrackingRegion,
     model: MaskTrackingModel,
     settings: MaskTrackingSettings,
-    mut canceled: impl FnMut() -> bool,
+    canceled: impl FnMut() -> bool,
 ) -> Result<TrackingObservation, TrackingError> {
+    let method = match model {
+        MaskTrackingModel::ObjectTranslation => StabilizationMethod::Translation,
+        MaskTrackingModel::PlanarHomography => StabilizationMethod::Perspective,
+    };
+    track_frame_pair_with_refinement(
+        reference, candidate, region, method, settings, false, canceled,
+    )
+    .map(|(global, _)| global)
+}
+
+/// Estimate global camera motion using subpixel refinement on covered patches.
+pub(crate) fn track_stabilization_pair(
+    reference: &TrackingFrame,
+    candidate: &TrackingFrame,
+    method: StabilizationMethod,
+    settings: MaskTrackingSettings,
+    canceled: impl FnMut() -> bool,
+) -> Result<(TrackingObservation, Vec<Match>), TrackingError> {
+    let (observation, inliers) = track_frame_pair_with_refinement(
+        reference,
+        candidate,
+        TrackingRegion { min: Vec2::ZERO, max: Vec2::ONE },
+        method,
+        settings,
+        true,
+        canceled,
+    )?;
+    if observation.quality.feature_coverage < method.minimum_coverage() {
+        return Err(TrackingError::LowConfidence);
+    }
+    Ok((observation, inliers))
+}
+
+fn track_frame_pair_with_refinement(
+    reference: &TrackingFrame,
+    candidate: &TrackingFrame,
+    region: TrackingRegion,
+    method: StabilizationMethod,
+    settings: MaskTrackingSettings,
+    refine: bool,
+    mut canceled: impl FnMut() -> bool,
+) -> Result<(TrackingObservation, Vec<Match>), TrackingError> {
     settings
         .validate()
         .map_err(|error| TrackingError::InvalidSettings(error.to_string()))?;
@@ -305,17 +519,27 @@ pub fn track_frame_pair(
         return Err(TrackingError::Canceled);
     }
     let features = select_features(reference, region, settings, &mut canceled)?;
-    let matches = match_features(reference, candidate, &features, settings, &mut canceled)?;
-    let minimum = match model {
-        MaskTrackingModel::ObjectTranslation => MIN_OBJECT_MATCHES,
-        MaskTrackingModel::PlanarHomography => MIN_PLANAR_MATCHES,
-    };
-    if matches.len() < minimum {
+    let matches = match_features(
+        reference,
+        candidate,
+        &features,
+        settings,
+        refine,
+        &mut canceled,
+    )?;
+    if matches.len() < method.minimum() {
         return Err(TrackingError::InsufficientMatches);
     }
-    let (transform, inliers, rms_error_px) = match model {
-        MaskTrackingModel::ObjectTranslation => fit_translation(reference, &matches),
-        MaskTrackingModel::PlanarHomography => {
+    let (transform, inliers, rms_error_px) = match method {
+        StabilizationMethod::Translation => fit_translation(reference, &matches),
+        StabilizationMethod::Similarity => fit_consensus(
+            reference,
+            &matches,
+            method.minimum(),
+            |pairs| solve_similarity(reference, pairs),
+            &mut canceled,
+        ),
+        StabilizationMethod::Perspective => {
             fit_planar_homography(reference, &matches, &mut canceled)
         }
     }?;
@@ -331,7 +555,14 @@ pub fn track_frame_pair(
         rms_error_px: rms_error_px as f32,
         feature_coverage,
     };
-    Ok(TrackingObservation { transform, quality })
+    // Only the stabilizer consumes local residuals. Keep the refined
+    // correspondences only, never retaining outliers or whole images.
+    let accepted = if refine {
+        inliers.into_iter().map(|index| matches[index]).collect()
+    } else {
+        Vec::new()
+    };
+    Ok((TrackingObservation { transform, quality }, accepted))
 }
 
 fn select_features(
@@ -343,6 +574,9 @@ fn select_features(
     let margin = i32::from(settings.patch_radius) + i32::from(settings.search_radius) + 2;
     let width = i32::try_from(frame.width).map_err(|_| TrackingError::InvalidFrameExtent)?;
     let height = i32::try_from(frame.height).map_err(|_| TrackingError::InvalidFrameExtent)?;
+    if width <= 2 * margin + 1 || height <= 2 * margin + 1 {
+        return Err(TrackingError::InvalidRegion);
+    }
     let min_x = ((f64::from(region.min.x) * f64::from(frame.width)).floor() as i32)
         .clamp(margin, width - margin - 1);
     let max_x = ((f64::from(region.max.x) * f64::from(frame.width)).ceil() as i32)
@@ -360,6 +594,9 @@ fn select_features(
             return Err(TrackingError::Canceled);
         }
         for x in (min_x..=max_x).step_by(3) {
+            if !frame.patch_is_covered(x, y, 2, 1) {
+                continue;
+            }
             let mut xx = 0.0;
             let mut yy = 0.0;
             let mut xy = 0.0;
@@ -412,6 +649,7 @@ fn match_features(
     candidate: &TrackingFrame,
     features: &[Feature],
     settings: MaskTrackingSettings,
+    refine: bool,
     canceled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<Match>, TrackingError> {
     let search = i32::from(settings.search_radius);
@@ -420,6 +658,9 @@ fn match_features(
     for feature in features {
         if canceled() {
             return Err(TrackingError::Canceled);
+        }
+        if !reference.patch_is_covered(feature.x, feature.y, patch, 2) {
+            continue;
         }
         let mut best = (f64::NEG_INFINITY, feature.x, feature.y);
         let mut second = f64::NEG_INFINITY;
@@ -459,19 +700,49 @@ fn match_features(
             }
         }
         if best.0 >= MIN_PATCH_CORRELATION && best.0 - second >= MIN_PATCH_MARGIN {
+            let (mut x, mut y) = (f64::from(best.1), f64::from(best.2));
+            if refine {
+                let score = |dx, dy| {
+                    patch_correlation(
+                        reference,
+                        candidate,
+                        feature.x,
+                        feature.y,
+                        best.1 + dx,
+                        best.2 + dy,
+                        patch,
+                    )
+                };
+                x += refine_peak(score(-1, 0), best.0, score(1, 0));
+                y += refine_peak(score(0, -1), best.0, score(0, 1));
+            }
+            // Camera poses are evaluated at texel centers. The mask tracker
+            // keeps its own index-coordinate convention.
+            let center = if refine { 0.5 } else { 0. };
+            let normalize = |x: f64, y: f64| {
+                [
+                    (x + center) / f64::from(reference.width),
+                    (y + center) / f64::from(reference.height),
+                ]
+            };
             matches.push(Match {
-                from: [
-                    f64::from(feature.x) / f64::from(reference.width),
-                    f64::from(feature.y) / f64::from(reference.height),
-                ],
-                to: [
-                    f64::from(best.1) / f64::from(reference.width),
-                    f64::from(best.2) / f64::from(reference.height),
-                ],
+                from: normalize(f64::from(feature.x), f64::from(feature.y)),
+                to: normalize(x, y),
             });
         }
     }
     Ok(matches)
+}
+
+fn refine_peak(left: f64, peak: f64, right: f64) -> f64 {
+    if !left.is_finite() || !right.is_finite() || left > peak || right > peak {
+        return 0.0;
+    }
+    let curvature = left - 2.0 * peak + right;
+    if curvature >= -1.0e-6 {
+        return 0.0;
+    }
+    ((left - right) / (2.0 * curvature)).clamp(-0.5, 0.5)
 }
 
 fn patch_correlation(
@@ -489,6 +760,7 @@ fn patch_correlation(
         || candidate_y - radius < 0
         || candidate_x + radius >= width
         || candidate_y + radius >= height
+        || !candidate.patch_is_covered(candidate_x, candidate_y, radius, 2)
     {
         return f64::NEG_INFINITY;
     }
@@ -533,17 +805,13 @@ fn fit_translation(
     dx.sort_by(f64::total_cmp);
     dy.sort_by(f64::total_cmp);
     let translation = [median(&dx), median(&dy)];
-    let threshold = 2.5 / f64::from(frame.width.max(frame.height));
     let mut inliers = Vec::new();
-    let mut squared_error_px = 0.0;
-    let scale = f64::from(frame.width.max(frame.height));
     for (index, pair) in matches.iter().enumerate() {
-        let ex = pair.to[0] - pair.from[0] - translation[0];
-        let ey = pair.to[1] - pair.from[1] - translation[1];
+        let ex = (pair.to[0] - pair.from[0] - translation[0]) * f64::from(frame.width);
+        let ey = (pair.to[1] - pair.from[1] - translation[1]) * f64::from(frame.height);
         let error = ex.hypot(ey);
-        if error <= threshold {
+        if error <= 2.5 {
             inliers.push(index);
-            squared_error_px += (error * scale).powi(2);
         }
     }
     if inliers.len() < MIN_OBJECT_MATCHES {
@@ -559,7 +827,17 @@ fn fit_translation(
         .collect::<Vec<_>>();
     inlier_dx.sort_by(f64::total_cmp);
     inlier_dy.sort_by(f64::total_cmp);
-    let transform = TrackingTransform::translation(median(&inlier_dx), median(&inlier_dy));
+    let offset = [median(&inlier_dx), median(&inlier_dy)];
+    let transform = TrackingTransform::translation(offset[0], offset[1]);
+    let squared_error_px: f64 = inliers
+        .iter()
+        .map(|&index| {
+            let pair = matches[index];
+            let dx = (pair.to[0] - pair.from[0] - offset[0]) * f64::from(frame.width);
+            let dy = (pair.to[1] - pair.from[1] - offset[1]) * f64::from(frame.height);
+            dx * dx + dy * dy
+        })
+        .sum();
     let rms = (squared_error_px / inliers.len() as f64).sqrt();
     Ok((transform, inliers, rms))
 }
@@ -578,6 +856,65 @@ fn fit_planar_homography(
     matches: &[Match],
     canceled: &mut impl FnMut() -> bool,
 ) -> Result<(TrackingTransform, Vec<usize>, f64), TrackingError> {
+    fit_consensus(
+        frame,
+        matches,
+        MIN_PLANAR_MATCHES,
+        solve_homography,
+        canceled,
+    )
+}
+
+// Solve a complex linear least-squares fit after centering in raster pixels.
+// Fitting normalized x/y directly would shear rotations on non-square frames.
+fn solve_similarity(
+    frame: &TrackingFrame,
+    pairs: &[Match],
+) -> Result<TrackingTransform, TrackingError> {
+    let size = glam::DVec2::new(f64::from(frame.width), f64::from(frame.height));
+    let point = |p| glam::DVec2::from_array(p) * size;
+    let mean = |select: fn(&Match) -> [f64; 2]| {
+        pairs.iter().map(|m| point(select(m))).sum::<glam::DVec2>() / pairs.len() as f64
+    };
+    let start = mean(|m| m.from);
+    let end = mean(|m| m.to);
+    let (mut dot, mut cross, mut spread) = (0.0, 0.0, 0.0);
+    for pair in pairs {
+        let a = point(pair.from) - start;
+        let b = point(pair.to) - end;
+        dot += a.dot(b);
+        cross += a.perp_dot(b);
+        spread += a.length_squared();
+    }
+    if spread < 1.0 {
+        return Err(TrackingError::DegenerateTransform);
+    }
+    let (a, b) = (dot / spread, cross / spread);
+    let t = (end - start * a - start.perp() * b) / size;
+    let transform = TrackingTransform {
+        matrix: [
+            a,
+            -b * size.y / size.x,
+            t.x,
+            b * size.x / size.y,
+            a,
+            t.y,
+            0.,
+            0.,
+            1.,
+        ],
+    };
+    transform.validate()?;
+    Ok(transform)
+}
+
+fn fit_consensus(
+    frame: &TrackingFrame,
+    matches: &[Match],
+    minimum: usize,
+    solve: impl Fn(&[Match]) -> Result<TrackingTransform, TrackingError>,
+    canceled: &mut impl FnMut() -> bool,
+) -> Result<(TrackingTransform, Vec<usize>, f64), TrackingError> {
     let threshold = 3.0 / f64::from(frame.width.max(frame.height));
     let mut rng = 0x9e37_79b9_7f4a_7c15_u64 ^ matches.len() as u64;
     let mut best_inliers = Vec::new();
@@ -588,7 +925,7 @@ fn fit_planar_homography(
         }
         let sample = four_distinct_indices(matches.len(), &mut rng);
         let sample_matches = sample.map(|index| matches[index]);
-        let Ok(candidate) = solve_homography(&sample_matches) else {
+        let Ok(candidate) = solve(&sample_matches) else {
             continue;
         };
         let (inliers, error) = homography_inliers(candidate, matches, threshold);
@@ -599,13 +936,13 @@ fn fit_planar_homography(
             best_error = error;
         }
     }
-    if best_inliers.len() < MIN_PLANAR_MATCHES {
+    if best_inliers.len() < minimum {
         return Err(TrackingError::LowConfidence);
     }
     let refit = best_inliers.iter().map(|index| matches[*index]).collect::<Vec<_>>();
-    let transform = solve_homography(&refit)?;
+    let transform = solve(&refit)?;
     let (inliers, squared_error) = homography_inliers(transform, matches, threshold);
-    if inliers.len() < MIN_PLANAR_MATCHES {
+    if inliers.len() < minimum {
         return Err(TrackingError::LowConfidence);
     }
     let scale = f64::from(frame.width.max(frame.height));
@@ -618,7 +955,10 @@ fn four_distinct_indices(length: usize, state: &mut u64) -> [usize; 4] {
     for index in 0..4 {
         loop {
             *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let candidate = (*state as usize) % length;
+            // Multiply high keeps the full generator state on both 32- and
+            // 64-bit targets. Modulo low bits repeats a four-way outlier
+            // pattern in every hypothesis when the count is a power of two.
+            let candidate = ((u128::from(*state) * length as u128) >> 64) as usize;
             if !result[..index].contains(&candidate) {
                 result[index] = candidate;
                 break;
@@ -838,7 +1178,43 @@ pub fn transform_tracking_shape(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stabilization_consensus_is_portable_and_breaks_periodic_outliers() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ 64;
+        let first = super::four_distinct_indices(64, &mut seed);
+        assert_eq!(first, [11, 0, 38, 61]);
+        let frame = super::TrackingFrame::new(160, 96, vec![0.; 160 * 96]).unwrap();
+        let pairs: Vec<_> = (0..64)
+            .map(|i| {
+                let from = [(i % 8) as f64 / 8., (i / 8) as f64 / 8.];
+                let to = if i % 4 == 0 {
+                    [0.91, 0.77]
+                } else {
+                    [from[0] + 0.03, from[1] - 0.02]
+                };
+                super::Match { from, to }
+            })
+            .collect();
+        let (_, inliers, error) =
+            super::fit_planar_homography(&frame, &pairs, &mut || false).unwrap();
+        assert_eq!(inliers.len(), 48);
+        assert!(error < 1.0e-4);
+    }
     use super::*;
+
+    #[test]
+    fn bounded_tracking_luminance_excludes_hidden_color_from_reduction() {
+        let mut pixels = vec![[1000.0, -500.0, 300.0, 0.0]; 64 * 32];
+        pixels[0] = [1.0, 1.0, 1.0, 1.0];
+        pixels[1] = [3.0, 3.0, 3.0, 0.5];
+        let frame = TrackingFrame::from_covered_rgba_f32_bounded(64, 32, &pixels, 32).unwrap();
+        assert_eq!((frame.width(), frame.height()), (32, 16));
+        assert!((frame.sample(0, 0) - 5.0 / 3.0).abs() < 1e-6);
+        assert_eq!(frame.sample(1, 0), 0.0);
+        let coverage = frame.coverage.unwrap();
+        assert!(coverage[0]);
+        assert!(!coverage[1]);
+    }
 
     fn translated_texture(width: u32, height: u32, dx: i32, dy: i32) -> TrackingFrame {
         let mut luma = vec![0.05; (width * height) as usize];

@@ -112,7 +112,8 @@ pub use viewer_surface::{
     ViewerCanvasBackground, ViewerCanvasOverlay, ViewerClipTransform, ViewerClipTransformAction,
     ViewerClipTransformEdit, ViewerComparisonLayout, ViewerComparisonReference, ViewerControl,
     ViewerControlAction, ViewerExternalTextureFrame, ViewerExternalTexturePresentation,
-    ViewerFrameContent, ViewerFrameImage, ViewerPowerWindow, ViewerPowerWindowAction,
+    ViewerFrameContent, ViewerFrameImage, ViewerMaskOverlayStyle, ViewerMaskSelectionMode,
+    ViewerPaintStrokeAction, ViewerPowerWindow, ViewerPowerWindowAction,
     ViewerPowerWindowBezierPoint, ViewerPowerWindowShape, ViewerPresentationGeometry,
-    ViewerStatusTone, ViewerSurface,
+    ViewerRepairGuide, ViewerRepairOverlay, ViewerStatusTone, ViewerSurface,
 };

@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::app::preview_access_mode::{MediaPreviewRequestIntent, PreviewMediaWorkPolicy};
-use crate::app::preview_timeline_execution::collect_preview_timeline_media_demands_with_programs;
+use crate::app::preview_timeline_execution::{
+    collect_preview_timeline_picture_demands_with_programs, resolve_preview_picture_media_demands,
+    PreviewGrainGraphBinding,
+};
 use mondrian_media::PreviewPlaybackDirection;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -595,6 +598,7 @@ struct FutureMediaWindowIdentity {
     target_resolution: Resolution,
     color_context: ProgramColorContext,
     asset_library_revision: u64,
+    grain_calibration_revision: u64,
     proxy_config: mondrian_media::ProxyConfig,
     hardware_admission: Option<PlaybackHardwareDecodeAdmission>,
     viewer_cpu_fallback: bool,
@@ -1299,6 +1303,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             target_resolution,
             color_context,
             asset_library_revision,
+            grain_calibration_revision: self.grain_calibration.borrow().revision(),
             proxy_config: authoring.proxy().config().clone(),
             hardware_admission: self.hardware_decode_admission.get().observation(),
             viewer_cpu_fallback: self.viewer_cpu_fallback_active.get(),
@@ -1324,7 +1329,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             .map(PreviewAuthoringSnapshot::visual_author_snapshot_identity);
         let heterogeneous_graph_budget =
             self.heterogeneous_effect_decision.get().cpu_prefix_grant().graph_execution();
-        let demands = match collect_preview_timeline_media_demands_with_programs(
+        let mut calibration_keys = Vec::new();
+        let mut grain_binding = |binding: PreviewGrainGraphBinding<'_>, graph| {
+            self.bind_preview_grain_graph(
+                snapshot,
+                binding,
+                graph,
+                super::grain_calibration::PreviewGrainBindingUse::PrefetchPlan,
+                |key, _| calibration_keys.push(key.clone()),
+            )
+        };
+        let demands = match collect_preview_timeline_picture_demands_with_programs(
             sequence,
             sequences,
             frame,
@@ -1336,28 +1351,53 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             &self.scratch,
             author_snapshot,
             heterogeneous_graph_budget,
-        ) {
+            Some(&mut |request| self.resolve_auxiliary_asset(snapshot, request)),
+            Some(&mut grain_binding),
+        )
+        .and_then(|demands| {
+            resolve_preview_picture_media_demands(demands, &mut |request| {
+                self.resolve_auxiliary_asset(snapshot, request)
+            })
+        }) {
             Ok(demands) => demands,
+            // A sample display cannot freeze before its native picture is
+            // decoded. The exact calibration key can still be warmed.
+            Err(_) if !calibration_keys.is_empty() => Vec::new(),
             Err(_) => {
                 self.future_media_window.borrow_mut().record_evaluation(0);
                 return CachedFutureMediaFrame::Unavailable;
             }
         };
-        let request_capacity = demands.len();
-        let mut lowering_count = 0usize;
+        let request_capacity = demands.len() + calibration_keys.len();
+        let mut lowering_count = calibration_keys.len();
         let mut frame_keys = HashSet::new();
         let mut requests = Vec::with_capacity(request_capacity);
+        let mut push_key = |key: MediaPreviewKey, cpu_working_required: bool| {
+            if !frame_keys.insert(key.clone()) {
+                return;
+            }
+            requests.push(self.plan_media_request(
+                key,
+                PreviewDecodeAccessMode::PlaybackCursor,
+                cpu_working_required,
+            ));
+        };
+        for key in calibration_keys {
+            push_key(key, false);
+        }
         for demand in demands {
             lowering_count = lowering_count.saturating_add(1);
             let key = match self.media_preview_key_for_timeline_request(
                 snapshot,
-                proxy_demands,
                 &demand,
-                crate::app::preview_quality::preview_representation_quality(
-                    self.raster_requirement.get().execution_scale(runtime_scale),
-                ),
-                false,
-                false,
+                MediaKeyIntent::Demand {
+                    quality: crate::app::preview_quality::preview_representation_quality(
+                        self.raster_requirement.get().execution_scale(runtime_scale),
+                    ),
+                    proxy_demands,
+                    record_color_rejection: false,
+                    request_missing_proxy_generation: false,
+                },
             ) {
                 Ok(key) => key,
                 Err(_) => {
@@ -1365,14 +1405,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     return CachedFutureMediaFrame::Unavailable;
                 }
             };
-            if !frame_keys.insert(key.clone()) {
-                continue;
-            }
-            requests.push(self.plan_media_request(
-                key,
-                PreviewDecodeAccessMode::PlaybackCursor,
-                demand.requires_cpu_working_frame(),
-            ));
+            push_key(key, demand.requires_cpu_working_frame());
         }
         self.future_media_window.borrow_mut().record_evaluation(lowering_count);
         CachedFutureMediaFrame::Complete(requests.into())
@@ -1642,7 +1675,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let preroll_deadline_at = transport.priming_work_deadline();
         let activation_horizon =
             media_preview_cold_activation_lookahead_frames(sequence.settings.frame_rate);
-        let first_activation_frame = frame.saturating_add(prefetch_window_frames as i64);
         let horizon_frame = frame.saturating_add(activation_horizon);
         let cached_cold_activation = if playback_direction == PreviewPlaybackDirection::Forward {
             let identity = self.future_media_window_identity(
@@ -1667,7 +1699,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             // it admitted earlier, but it cannot discover or admit new work.
             return FutureMediaPrefetchReadiness::PENDING;
         }
-        // Discover the farther distinct source before planning admissions so
+        // Discover the next distinct source before planning admissions so
         // both the near window and the cold activation use one canonical
         // author snapshot. Playing nevertheless admits the immediate source
         // continuation first: a cold-source top-up must never occupy the sole
@@ -1685,7 +1717,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     proxy_demands,
                     sequence,
                     frame,
-                    first_activation_frame,
                     horizon_frame,
                     Resolution { width: target_width, height: target_height },
                     color_context.clone(),
@@ -2114,7 +2145,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             && steady_window_proven_blank
             && playback_direction == PreviewPlaybackDirection::Forward
         {
-            let after_frame = first_activation_frame;
+            let after_frame = frame.saturating_add(prefetch_window_frames as i64);
             let activation_frame = {
                 let mut programs = self.visual_programs.borrow_mut();
                 mondrian_renderer::next_bound_prepared_visual_media_demand_frame(
@@ -2257,12 +2288,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         proxy_demands: &dyn PreviewProxyDemandSink,
         sequence: &Sequence,
         current_frame: i64,
-        first_candidate_frame: i64,
         horizon_frame: i64,
         target_resolution: Resolution,
         color_context: ProgramColorContext,
     ) -> Option<i64> {
-        if first_candidate_frame > horizon_frame {
+        if current_frame >= horizon_frame {
             return None;
         }
         let authoring = snapshot.authoring()?;
@@ -2288,10 +2318,14 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let author_snapshot = authoring.visual_author_snapshot_identity();
         let result = {
             let mut programs = self.visual_programs.borrow_mut();
+            // A seek or semantic invalidation can leave us just before a cut
+            // without a memo. Searching from the rolling window's far edge
+            // would open the new source at a later sample or skip a short
+            // clip entirely. Only the blank-window path can skip that prefix.
             mondrian_renderer::next_bound_prepared_visual_new_asset_frame(
                 sequence,
                 authoring.sequences(),
-                first_candidate_frame.saturating_sub(1),
+                current_frame,
                 horizon_frame,
                 &current_asset_ids,
                 |candidate| {
@@ -2306,7 +2340,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             Err(error) => {
                 tracing::debug!(
                     sequence_id = %sequence.id,
-                    first_candidate_frame,
+                    current_frame,
                     horizon_frame,
                     reason = %error,
                     "canonical distinct-media activation query was unavailable"

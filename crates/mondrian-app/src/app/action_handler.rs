@@ -9,12 +9,12 @@ use crate::app::product_action::{
     AssetAudioComponentRebindPayload, AssetLibraryMovePayload, AssetLibrarySelectionPayload,
     AssetProductAction, AssetRelinkPayload, AssetRenameFolderPayload, AssetRenamePayload,
     AssetSetInterpretationPayload, AssetSetProxyModePayload, AssetTargetPayload, ClipProductAction,
-    ExportDraftEdit, ExportProductAction, ProductAction, ProjectCreateWithSettingsPayload,
-    ProjectProductAction, ProjectRecoverFromAutosavePayload, SequenceProductAction,
-    SequenceUpdateSettingsPayload, TimelineClipSelectionModePayload, TimelineProductAction,
-    TrackAddKind, TrackAuthorControl, TrackEditPolicyControl, TrackProductAction,
-    VideoTransitionProductAction, VideoTransitionTargetPayload, ViewerProductAction,
-    VisualEffectProductAction, VisualEffectSetParameterValuePayload,
+    ExportDraftEdit, ExportProductAction, ParameterValueWrite, ProductAction,
+    ProjectCreateWithSettingsPayload, ProjectProductAction, ProjectRecoverFromAutosavePayload,
+    SequenceProductAction, TimelineClipSelectionModePayload, TimelineProductAction, TrackAddKind,
+    TrackAuthorControl, TrackEditPolicyControl, TrackProductAction, VideoTransitionProductAction,
+    VideoTransitionTargetPayload, ViewerProductAction, VisualEffectProductAction,
+    VisualEffectSetParameterValuePayload,
 };
 #[cfg(test)]
 use crate::app::product_action::{
@@ -30,7 +30,7 @@ use crate::app::AppMessage;
 use crate::app::SelectedClipRef;
 use crate::app::{AppClipboardKind, AppState, ClipOverlapMode, ClipSelectionMode};
 use mondrian_assets::{AssetKind, AssetRecord};
-use mondrian_core::automation::{ParameterValueWrite, PropertyHost};
+use mondrian_core::automation::PropertyHost;
 #[cfg(test)]
 use mondrian_core::automation::{PropertyMutation, PropertyValue};
 use mondrian_core::events::AppEvent;
@@ -79,6 +79,10 @@ impl AppState {
         }
         if let Some(gesture) = super::parameter_gesture::ParameterGestureAction::decode(&action)? {
             return self.dispatch_parameter_gesture(gesture);
+        }
+
+        if let Some(stroke) = super::paint_authoring::PaintStrokeAction::decode(&action)? {
+            return self.commit_paint_stroke(stroke);
         }
 
         if let Some(product_action) = ProductAction::decode_external(&action).map_err(|error| {
@@ -1539,6 +1543,18 @@ impl AppState {
             TimelineProductAction::CreateBasicTitle => {
                 self.create_basic_title_at_playhead().map(|_| ())
             }
+            TimelineProductAction::CreateTimecodeTitle => {
+                self.create_timecode_title_at_playhead().map(|_| ())
+            }
+            TimelineProductAction::CreateNumbersTitle => {
+                self.create_numbers_title_at_playhead().map(|_| ())
+            }
+            TimelineProductAction::CreateClipInfoTitle => {
+                self.create_clip_info_title_at_playhead().map(|_| ())
+            }
+            TimelineProductAction::CreateMetadataBurnIn => {
+                self.create_metadata_burn_in_at_playhead().map(|_| ())
+            }
             TimelineProductAction::PlaceAsset(payload) => self.place_asset_on_timeline(payload),
             TimelineProductAction::PlaceFile(payload) => self.queue_file_on_timeline(payload),
             TimelineProductAction::InsertAsset(payload) => {
@@ -1653,6 +1669,35 @@ impl AppState {
                 "visual_effect_set_enabled",
                 "Effect already has the requested enabled state",
             ),
+            VisualEffectProductAction::AnalyzeStabilization(payload) => {
+                self.start_clip_stabilization(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelStabilization(payload) => {
+                self.cancel_clip_stabilization(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::AnalyzePointTracking(payload) => {
+                self.start_point_tracking(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelPointTracking(payload) => {
+                self.cancel_point_tracking(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakePointTrack(payload) => {
+                self.bake_point_track(payload.clip_id, payload.effect_id, payload.target_clip_id)
+            }
+            VisualEffectProductAction::AnalyzeMotion(payload) => {
+                self.start_motion_analysis(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::CancelMotion(payload) => {
+                self.cancel_motion_analysis(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakeCamera(payload) => {
+                self.bake_camera(payload.clip_id, payload.effect_id)
+            }
+            VisualEffectProductAction::BakePlanarTrack(payload) => require_action_executed(
+                self.bake_planar_track(payload.clip_id, payload.effect_id, payload.target_clip_id)?,
+                "visual_effect_bake_planar_track",
+                "No surface animation was written",
+            ),
             VisualEffectProductAction::PressButton(_) => Err(MondrianError::WorkflowStepFailed {
                 step_id: "visual_effect_press_button".to_owned(),
                 reason: "the effect button requires a presented native instance".to_owned(),
@@ -1723,6 +1768,11 @@ impl AppState {
                 )?,
                 "visual_effect_toggle_current_key",
                 "Effect parameter key was not changed",
+            ),
+            VisualEffectProductAction::ResetChannelMixerMatrix(payload) => require_action_executed(
+                self.reset_channel_mixer_matrix(payload.clip_id, payload.effect_id)?,
+                "visual_effect_reset_channel_mixer_matrix",
+                "Channel mixer matrix already has the identity weights",
             ),
         }
     }
@@ -1958,8 +2008,7 @@ impl AppState {
             }
             SequenceProductAction::Delete(payload) => self.delete_sequence(payload.sequence_id),
             SequenceProductAction::UpdateSettings(payload) => {
-                let SequenceUpdateSettingsPayload { sequence_id, name, settings } = *payload;
-                self.update_sequence_identity_and_settings(sequence_id, name, settings)
+                self.apply_sequence_settings_draft(*payload)
             }
             SequenceProductAction::SetMusicalTimeReference(payload) => self.commit_sequence_edit(
                 payload.sequence_id,
@@ -2210,6 +2259,87 @@ impl AppState {
             effect.apply_property_mutations(mutations)?;
             if !keys.is_empty() {
                 crate::openfx_effect::validate_authored_bytes(&effect.properties, rate)?;
+            }
+            Ok(sequence.id)
+        })?;
+        Ok(true)
+    }
+
+    fn reset_channel_mixer_matrix(&mut self, clip_id: ClipId, effect_id: EffectId) -> Result<bool> {
+        const STEP: &str = "visual_effect_reset_channel_mixer_matrix";
+        self.ensure_clip_track_unlocked(STEP, clip_id)?;
+        let (_, is_video_track, _) = self.clip_action_location(STEP, clip_id)?;
+        if !is_video_track {
+            return Err(MondrianError::WorkflowStepFailed {
+                step_id: STEP.to_owned(),
+                reason: "visual Effects require a video Clip".to_owned(),
+            });
+        }
+        let current_time = self.current_timeline_time()?.unwrap_or(TimelineTime::ZERO);
+        let Some(sequence_id) = self.active_sequence_id() else {
+            return Err(missing_sequence_error(STEP));
+        };
+        let mutations = {
+            let sequence = self.active_sequence().ok_or_else(|| missing_sequence_error(STEP))?;
+            let clip =
+                sequence.find_clip(clip_id).ok_or_else(|| missing_clip_error(STEP, clip_id))?;
+            let end = clip.end_position()?;
+            let author_time = clip.timeline_to_clip_time(current_time.clamp(clip.position, end))?;
+            let effect =
+                clip.effects.iter().find(|effect| effect.id == effect_id).ok_or_else(|| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: STEP.to_owned(),
+                        reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+                    }
+                })?;
+            if effect.effect_type != mondrian_effects::EffectType::ChannelMixer {
+                return Ok(false);
+            }
+            let mut mutations =
+                Vec::with_capacity(super::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS.len());
+            for key in super::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS {
+                let parameter_id = effect.effect_type.parameter_id(key).map_err(|error| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: STEP.to_owned(),
+                        reason: format!(
+                            "Channel mixer weight `{key}` has no definition-stable identity: {error}"
+                        ),
+                    }
+                })?;
+                let address = effect
+                    .properties
+                    .unique_address_for_parameter_id(&parameter_id)
+                    .ok_or_else(|| MondrianError::WorkflowStepFailed {
+                        step_id: STEP.to_owned(),
+                        reason: format!(
+                            "Channel mixer weight `{key}` is missing or ambiguous in this Effect"
+                        ),
+                    })?;
+                let write = ParameterValueWrite::ResetToDefault { parameter: address };
+                if let Some(mutation) =
+                    effect.properties.prepare_parameter_write(&write, author_time)?
+                {
+                    mutations.push(mutation);
+                }
+            }
+            mutations
+        };
+        if mutations.is_empty() {
+            return Ok(false);
+        }
+        self.commit_sequence_edit(sequence_id, "重置色彩矩阵", move |sequence| {
+            let clip = sequence
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| missing_clip_error(STEP, clip_id))?;
+            let effect =
+                clip.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(|| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: STEP.to_owned(),
+                        reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+                    }
+                })?;
+            for mutation in mutations {
+                effect.apply_property_mutation(mutation)?;
             }
             Ok(sequence.id)
         })?;
@@ -2576,6 +2706,7 @@ mod tests {
             channel_layout: ChannelLayout::Stereo,
             bit_depth: 24,
             avg_bitrate: 256_000,
+            source_timecode: None,
         };
         MediaInfo {
             duration: Duration::from_secs(1),
@@ -2811,6 +2942,39 @@ mod tests {
                     mondrian_core::automation::ParameterResourceReference::Unbound,
                 ),
             },
+            PropertyValue::VisualSource(reference) => {
+                PropertyValue::VisualSource(match reference {
+                    mondrian_core::VisualSourceReference::Unbound => {
+                        mondrian_core::VisualSourceReference::Asset {
+                            asset_id: AssetId::new(),
+                            retime: mondrian_core::VisualSourceRetime::default(),
+                        }
+                    }
+                    mondrian_core::VisualSourceReference::Asset { .. }
+                    | mondrian_core::VisualSourceReference::Clip { .. }
+                    | mondrian_core::VisualSourceReference::Sequence { .. } => {
+                        mondrian_core::VisualSourceReference::Unbound
+                    }
+                })
+            }
+            PropertyValue::MaskReference(reference) => {
+                PropertyValue::MaskReference(reference.is_none().then(mondrian_core::MaskId::new))
+            }
+            PropertyValue::MaskCorrespondencePoints(value) => {
+                let points = if value.points().is_empty() {
+                    vec![mondrian_core::MaskCorrespondencePoint {
+                        id: 1,
+                        source: 0.25,
+                        destination: 0.5,
+                        interpolation: mondrian_core::MaskCorrespondenceInterpolation::Smooth,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                PropertyValue::MaskCorrespondencePoints(
+                    mondrian_core::MaskCorrespondencePoints::new(points).unwrap(),
+                )
+            }
             PropertyValue::Text(value) => PropertyValue::Text(format!("{value} edited")),
             PropertyValue::Bytes(value) => PropertyValue::Bytes(value.clone()),
         }
@@ -3439,6 +3603,8 @@ mod tests {
                     sequence_id,
                     name: "Final Cut".to_owned(),
                     settings: settings.clone(),
+                    scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect("update sequence settings");
@@ -3453,6 +3619,68 @@ mod tests {
         let active = state.active_sequence().expect("active sequence");
         assert_eq!(active.name, "offline");
         assert_eq!(active.settings, SequenceSettings::default());
+    }
+
+    #[test]
+    fn sequence_rename_and_camera_change_share_one_undo_step() {
+        use mondrian_timeline::scene_camera::CameraPose;
+
+        let mut state = AppState::new();
+        let sequence = Sequence::new("Original");
+        state.test_set_active_sequence(sequence.id);
+        state.test_set_sequence(Some(sequence.clone()));
+        state.test_add_sequence(sequence.clone());
+        let mut camera = sequence.scene_camera.clone();
+        camera
+            .set_manual_pose(None, CameraPose { yaw: 32., ..Default::default() })
+            .unwrap();
+        let change = sequence_update_settings_action(SequenceUpdateSettingsPayload {
+            sequence_id: sequence.id,
+            name: "Renamed".into(),
+            settings: sequence.settings,
+            scene_lights: None,
+            scene_camera: Some(camera.clone()),
+        });
+        state.dispatch_action(change).unwrap();
+        let updated = state.active_sequence().unwrap();
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(updated.scene_camera, camera);
+        state.undo_timeline().unwrap();
+        let restored = state.active_sequence().unwrap();
+        assert_eq!(restored.name, "Original");
+        assert_eq!(restored.scene_camera, sequence.scene_camera);
+    }
+
+    #[test]
+    fn sequence_lighting_edits_commit_and_undo_with_the_settings_draft() {
+        use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
+
+        let mut state = AppState::new();
+        let sequence = Sequence::new("Composition");
+        let sequence_id = sequence.id;
+        state.test_set_active_sequence(sequence_id);
+        state.test_set_sequence(Some(sequence.clone()));
+        state.test_add_sequence(sequence.clone());
+        let light = SceneLight::new("Fill", SceneLightSample::default());
+        let change = sequence_update_settings_action(SequenceUpdateSettingsPayload {
+            sequence_id,
+            name: sequence.name,
+            settings: sequence.settings,
+            scene_lights: Some(vec![light.clone()].into()),
+            scene_camera: None,
+        });
+        state.dispatch_action(change).unwrap();
+        assert_eq!(
+            state.active_sequence().unwrap().scene_lights.as_slice(),
+            std::slice::from_ref(&light)
+        );
+        state.undo_timeline().unwrap();
+        assert!(state.active_sequence().unwrap().scene_lights.is_empty());
+        state.redo_timeline().unwrap();
+        assert_eq!(
+            state.active_sequence().unwrap().scene_lights.as_slice(),
+            &[light]
+        );
     }
 
     #[test]
@@ -3474,6 +3702,8 @@ mod tests {
                     sequence_id,
                     name: "Should Not Stick".to_owned(),
                     settings: invalid_settings,
+                    scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect_err("invalid settings should fail");
@@ -3505,6 +3735,8 @@ mod tests {
                     sequence_id,
                     name: "Must Not Stick".to_owned(),
                     settings,
+                    scene_lights: None,
+                    scene_camera: None,
                 },
             ))
             .expect_err("Custom OCIO working mismatch must fail before mutation");
@@ -3529,7 +3761,13 @@ mod tests {
 
         let error = state
             .dispatch_action(sequence_update_settings_action(
-                SequenceUpdateSettingsPayload { sequence_id, name: "changed".to_owned(), settings },
+                SequenceUpdateSettingsPayload {
+                    sequence_id,
+                    name: "changed".to_owned(),
+                    settings,
+                    scene_lights: None,
+                    scene_camera: None,
+                },
             ))
             .expect_err("Standard working mismatch must fail before mutation");
 
@@ -8532,6 +8770,75 @@ mod tests {
     }
 
     #[test]
+    fn reshape_correspondence_edits_survive_undo_redo_and_project_reopen() {
+        let mut state = AppState::new();
+        let mut sequence = Sequence::new("Reshape point pairs");
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            mondrian_core::Color::BLACK,
+            TimelineTime::ZERO,
+            TimelineTime::new(2, 1).unwrap(),
+        )
+        .unwrap();
+        let clip_id = clip.id;
+        let effect = mondrian_effects::instantiate_effect_node(EffectType::Reshape).unwrap();
+        let effect_id = effect.id;
+        let parameter_id = EffectType::Reshape.parameter_id("correspondence_points").unwrap();
+        let (_, property) = effect
+            .properties
+            .iter()
+            .find(|(_, property)| property.descriptor.parameter_id() == &parameter_id)
+            .unwrap();
+        let parameter = property.address();
+        let initial = property.static_value().clone();
+        let authored = different_property_value(&initial);
+        clip.add_effect_node(effect);
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        state.test_set_sequence(Some(sequence));
+        state
+            .dispatch_action(visual_effect_set_parameter_value_action(
+                VisualEffectSetParameterValuePayload {
+                    clip_id,
+                    effect_id,
+                    write: ParameterValueWrite::Value {
+                        parameter: parameter.clone(),
+                        value: authored.clone(),
+                    },
+                },
+            ))
+            .unwrap();
+        let current = |state: &AppState| {
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(clip_id)
+                .unwrap()
+                .effects
+                .iter()
+                .find(|effect| effect.id == effect_id)
+                .unwrap()
+                .properties
+                .property_by_address(&parameter)
+                .expect("stable correspondence address")
+                .1
+                .static_value()
+                .clone()
+        };
+        assert_eq!(current(&state), authored);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(current(&state), initial);
+        assert!(state.redo_timeline().unwrap());
+        assert_eq!(current(&state), authored);
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("改变形状.mdp");
+        state.save_project_file_as(project.clone()).unwrap();
+        let mut reopened = AppState::new();
+        reopened.open_project_file(project).unwrap();
+        assert_eq!(current(&reopened), authored);
+    }
+
+    #[test]
     fn dispatch_basic_title_creation_and_inspector_edit_form_one_author_path() {
         let mut state = AppState::new();
         state.test_set_sequence(Some(Sequence::new("Basic Title")));
@@ -8595,6 +8902,265 @@ mod tests {
             .iter()
             .flat_map(|track| &track.clips)
             .all(|clip| clip.id != selection.clip_id));
+    }
+
+    #[test]
+    fn basic_title_decoration_edits_reset_and_replay_by_stable_address() {
+        use mondrian_core::BasicTitle;
+
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(Sequence::new("Title decorations")));
+        state.dispatch_action(timeline_create_basic_title_action()).unwrap();
+        let clip_id = state.primary_selected_clip().unwrap().clip_id;
+        let parameter =
+            clip_parameter_address(&state, clip_id, BasicTitle::BACKGROUND_OPACITY_PATH);
+        let opacity = |state: &AppState| {
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(clip_id)
+                .unwrap()
+                .content
+                .basic_title()
+                .unwrap()
+                .evaluate(TimelineTime::ZERO)
+                .unwrap()
+                .appearance
+                .background_opacity
+        };
+        assert_eq!(opacity(&state), 0.0);
+        state
+            .dispatch_action(clip_parameter_action(
+                clip_id,
+                parameter.clone(),
+                PropertyValue::Float(0.45),
+            ))
+            .unwrap();
+        assert_eq!(opacity(&state), 0.45);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(opacity(&state), 0.0);
+        assert!(state.redo_timeline().unwrap());
+        assert_eq!(opacity(&state), 0.45);
+        state
+            .dispatch_action(clip_write_parameter_values_action(
+                ClipWriteParameterValuesPayload {
+                    clip_id,
+                    writes: vec![ParameterValueWrite::ResetToDefault { parameter }],
+                },
+            ))
+            .unwrap();
+        assert_eq!(opacity(&state), 0.0);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(opacity(&state), 0.45);
+    }
+
+    #[test]
+    fn clip_info_title_track_selection_uses_a_stable_undoable_property() {
+        use mondrian_core::BasicTitle;
+
+        let mut state = AppState::new();
+        let sequence = Sequence::new("Clip Info authoring");
+        let source_track = sequence.video_tracks[0].id;
+        state.test_set_sequence(Some(sequence));
+        state
+            .dispatch_action(crate::app::ui_actions::timeline_create_clip_info_title_action())
+            .unwrap();
+        let clip_id = state.primary_selected_clip().unwrap().clip_id;
+        let info = |state: &AppState| {
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(clip_id)
+                .unwrap()
+                .content
+                .basic_title()
+                .unwrap()
+                .clip_info()
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(info(&state).track_id, None);
+        let parameter = clip_parameter_address(&state, clip_id, BasicTitle::CLIP_INFO_TRACK_PATH);
+        state
+            .dispatch_action(clip_parameter_action(
+                clip_id,
+                parameter,
+                PropertyValue::Text(source_track.to_string()),
+            ))
+            .unwrap();
+        assert_eq!(info(&state).track_id, Some(source_track));
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(info(&state).track_id, None);
+    }
+
+    #[test]
+    fn numbers_title_command_and_parameter_edit_are_undoable() {
+        use mondrian_core::{BasicTitle, TimelineDisplaySettings};
+
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(Sequence::new("Numbers authoring")));
+        state
+            .dispatch_action(crate::app::ui_actions::timeline_create_numbers_title_action())
+            .unwrap();
+        let id = state.primary_selected_clip().unwrap().clip_id;
+        let evaluate = |state: &AppState| {
+            let sequence = state.active_sequence().unwrap();
+            sequence
+                .find_clip(id)
+                .unwrap()
+                .content
+                .basic_title()
+                .unwrap()
+                .evaluate_for_render(
+                    TimelineTime::ZERO,
+                    TimelineTime::ZERO,
+                    sequence.settings.frame_rate,
+                    TimelineDisplaySettings::frames(0),
+                    None,
+                )
+                .unwrap()
+                .text
+        };
+        assert_eq!(evaluate(&state), "0");
+        let parameter = clip_parameter_address(&state, id, BasicTitle::NUMBERS_START_PATH);
+        state
+            .dispatch_action(clip_parameter_action(
+                id,
+                parameter,
+                PropertyValue::Double(12.0),
+            ))
+            .unwrap();
+        assert_eq!(evaluate(&state), "12");
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(evaluate(&state), "0");
+        assert!(state.redo_timeline().unwrap());
+        assert_eq!(evaluate(&state), "12");
+    }
+
+    #[test]
+    fn timecode_title_clock_edits_render_and_undo_through_stable_addresses() {
+        use mondrian_core::{BasicTitle, TimelineDisplaySettings, VisualSourceReference};
+
+        let mut state = AppState::new();
+        let mut sequence = Sequence::new("Timecode authoring");
+        let media = Clip::new(
+            mondrian_core::AssetId::new(),
+            TimelineTime::ZERO,
+            TimelineTime::new(5, 1).unwrap(),
+        )
+        .unwrap();
+        let media_id = media.id;
+        sequence.video_tracks[0].add_clip(media).unwrap();
+        state.test_set_sequence(Some(sequence));
+        state
+            .dispatch_action(crate::app::ui_actions::timeline_create_timecode_title_action())
+            .unwrap();
+        let clip_id = state.primary_selected_clip().unwrap().clip_id;
+        let edit = |state: &mut AppState, path, value| {
+            let parameter = clip_parameter_address(state, clip_id, path);
+            state.dispatch_action(clip_parameter_action(clip_id, parameter, value))
+        };
+        let evaluate = |state: &AppState| {
+            let sequence = state.active_sequence().unwrap();
+            sequence
+                .find_clip(clip_id)
+                .unwrap()
+                .content
+                .basic_title()
+                .unwrap()
+                .evaluate_for_render(
+                    TimelineTime::ZERO,
+                    TimelineTime::ZERO,
+                    sequence.settings.frame_rate,
+                    TimelineDisplaySettings::frames(0),
+                    None,
+                )
+                .unwrap()
+        };
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_SOURCE_PATH,
+            PropertyValue::Enum("custom".into()),
+        )
+        .unwrap();
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_START_PATH,
+            PropertyValue::Int(1800),
+        )
+        .unwrap();
+        assert_eq!(evaluate(&state).text, "00:01:00:00");
+
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_DROP_PATH,
+            PropertyValue::Bool(true),
+        )
+        .unwrap();
+        assert_eq!(evaluate(&state).text, "00:01:00;02");
+        assert!(edit(
+            &mut state,
+            BasicTitle::TIMECODE_RATE_PATH,
+            PropertyValue::Int(25)
+        )
+        .is_err());
+        assert_eq!(evaluate(&state).text, "00:01:00;02");
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(evaluate(&state).text, "00:01:00:00");
+        assert!(state.redo_timeline().unwrap());
+        assert_eq!(evaluate(&state).text, "00:01:00;02");
+
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_SOURCE_PATH,
+            PropertyValue::Enum("sequence".into()),
+        )
+        .unwrap();
+        assert_eq!(evaluate(&state).text, "00:00:00:00");
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(evaluate(&state).text, "00:01:00;02");
+
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_BOX_PATH,
+            PropertyValue::Bool(false),
+        )
+        .unwrap();
+        assert_eq!(evaluate(&state).appearance.background_opacity, 0.0);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(evaluate(&state).appearance.background_opacity, 1.0);
+
+        let original_to_hide = |state: &AppState| {
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(clip_id)
+                .unwrap()
+                .content
+                .basic_title()
+                .unwrap()
+                .timecode_original_media_to_hide()
+                .unwrap()
+        };
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_MEDIA_CLIP_PATH,
+            PropertyValue::VisualSource(VisualSourceReference::Clip {
+                clip_id: media_id,
+                retime: Default::default(),
+            }),
+        )
+        .unwrap();
+        edit(
+            &mut state,
+            BasicTitle::TIMECODE_COMPOSITE_ORIGINAL_PATH,
+            PropertyValue::Bool(false),
+        )
+        .unwrap();
+        assert_eq!(original_to_hide(&state), Some(media_id));
+        assert_eq!(evaluate(&state).appearance.background_opacity, 1.0);
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(original_to_hide(&state), None);
     }
 
     #[test]
@@ -9414,5 +9980,363 @@ mod tests {
             MondrianError::WorkflowStepFailed { ref step_id, .. }
                 if step_id == "dispatch_action"
         ));
+    }
+
+    mod channel_mixer_reset_tests {
+        use super::*;
+        use crate::app::product_action::{ProductAction, VisualEffectProductAction};
+        use mondrian_core::effect_data::EffectNode;
+
+        fn channel_mixer_state() -> (AppState, ClipId, EffectId) {
+            let (mut state, _, clip_id) = state_with_two_video_tracks();
+            let effect: mondrian_effects::EffectNode =
+                mondrian_effects::EffectNodeExt::with_defaults(EffectType::ChannelMixer);
+            let effect_id = effect.id;
+            state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0].clips[0]
+                .add_effect_node(effect);
+            (state, clip_id, effect_id)
+        }
+
+        fn effect_ref(state: &AppState, clip_id: ClipId, effect_id: EffectId) -> &EffectNode {
+            state
+                .active_sequence()
+                .expect("sequence")
+                .find_clip(clip_id)
+                .expect("clip")
+                .effects
+                .iter()
+                .find(|effect| effect.id == effect_id)
+                .expect("effect")
+        }
+
+        fn effect_mut(
+            state: &mut AppState,
+            clip_id: ClipId,
+            effect_id: EffectId,
+        ) -> &mut EffectNode {
+            state
+                .active_sequence_mut_uncommitted()
+                .expect("sequence")
+                .find_clip_mut(clip_id)
+                .expect("clip")
+                .effects
+                .iter_mut()
+                .find(|effect| effect.id == effect_id)
+                .expect("effect")
+        }
+
+        fn weight_address(effect: &EffectNode, key: &str) -> AnimationParameterAddress {
+            let parameter_id = effect.effect_type.parameter_id(key).expect("weight id");
+            effect
+                .properties
+                .unique_address_for_parameter_id(&parameter_id)
+                .expect("weight address")
+        }
+
+        fn set_weight(
+            state: &mut AppState,
+            clip_id: ClipId,
+            effect_id: EffectId,
+            key: &str,
+            value: f32,
+        ) {
+            let effect = effect_mut(state, clip_id, effect_id);
+            let parameter = weight_address(effect, key);
+            let mutation = effect
+                .properties
+                .prepare_parameter_write(
+                    &ParameterValueWrite::Channels {
+                        parameter,
+                        channel_values: vec![(0, f64::from(value))],
+                    },
+                    TimelineTime::ZERO,
+                )
+                .expect("prepare weight write")
+                .expect("weight write would change");
+            effect.apply_property_mutation(mutation).expect("apply weight write");
+        }
+
+        fn set_switch(
+            state: &mut AppState,
+            clip_id: ClipId,
+            effect_id: EffectId,
+            key: &str,
+            value: bool,
+        ) {
+            let effect = effect_mut(state, clip_id, effect_id);
+            let parameter = weight_address(effect, key);
+            let mutation = effect
+                .properties
+                .prepare_parameter_write(
+                    &ParameterValueWrite::Value { parameter, value: PropertyValue::Bool(value) },
+                    TimelineTime::ZERO,
+                )
+                .expect("prepare switch write")
+                .expect("switch write would change");
+            effect.apply_property_mutation(mutation).expect("apply switch write");
+        }
+
+        fn key_weight(
+            state: &mut AppState,
+            clip_id: ClipId,
+            effect_id: EffectId,
+            key: &str,
+            time: TimelineTime,
+            value: f32,
+        ) {
+            let effect = effect_mut(state, clip_id, effect_id);
+            let parameter = weight_address(effect, key);
+            let (path, _) =
+                effect.properties.property_by_address(&parameter).expect("weight property");
+            let path = path.to_owned();
+            effect
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path,
+                    keyframe: mondrian_core::automation::Keyframe::from_preset(
+                        time,
+                        PropertyValue::Float(value),
+                        mondrian_core::InterpolationType::Linear,
+                    ),
+                })
+                .expect("key weight");
+        }
+
+        fn reset_product(clip_id: ClipId, effect_id: EffectId) -> ProductAction {
+            ProductAction::VisualEffect(VisualEffectProductAction::ResetChannelMixerMatrix(
+                VisualEffectTargetPayload { clip_id, effect_id },
+            ))
+        }
+
+        #[test]
+        fn reset_channel_mixer_matrix_is_atomic_and_undoes_once() {
+            let (mut state, clip_id, effect_id) = channel_mixer_state();
+            let effect = effect_ref(&state, clip_id, effect_id);
+            let keys = crate::app::channel_mixer_matrix::CHANNEL_MIXER_MATRIX_KEYS;
+            assert_eq!(effect.properties.iter().count(), 14);
+            let mut paths = Vec::new();
+            for key in keys {
+                let address = weight_address(effect, key);
+                let (path, property) =
+                    effect.properties.property_by_address(&address).expect("weight row");
+                assert_eq!(path.split('.').nth(1), Some(&effect_id.to_string()[..]));
+                assert!(path.starts_with(&format!("effect.{effect_id}.")));
+                assert_eq!(property.descriptor.parameter_id(), &address.parameter_id);
+                paths.push(path.to_owned());
+            }
+            assert!(
+                paths.iter().all(|path| path != &effect.effect_type.property_path("red_red")),
+                "placed effects resolve weights only through definition-stable parameter ids"
+            );
+
+            set_weight(&mut state, clip_id, effect_id, "red_red", 80.0);
+            set_weight(&mut state, clip_id, effect_id, "green_blue", 25.0);
+            set_weight(&mut state, clip_id, effect_id, "blue_constant", -12.0);
+            set_switch(&mut state, clip_id, effect_id, "monochrome", true);
+            set_switch(&mut state, clip_id, effect_id, "inverse", true);
+            key_weight(
+                &mut state,
+                clip_id,
+                effect_id,
+                "green_blue",
+                TimelineTime::ZERO,
+                17.0,
+            );
+            key_weight(
+                &mut state,
+                clip_id,
+                effect_id,
+                "green_blue",
+                TimelineTime::new(1, 10).expect("time"),
+                31.0,
+            );
+            let animated = effect_ref(&state, clip_id, effect_id);
+            let animated_green_blue = weight_address(animated, "green_blue");
+            assert!(
+                animated
+                    .properties
+                    .property_by_address(&animated_green_blue)
+                    .expect("animated weight")
+                    .1
+                    .is_animated(),
+                "the fixture weights one animated matrix cell"
+            );
+            let product = reset_product(clip_id, effect_id);
+            let action = product.clone().into_external_action();
+            let original = state.active_sequence().expect("sequence").clone();
+            let history_before = state.authoring_history().expect("history").diagnostics();
+            assert!(state.product_action_availability().allows(&product));
+
+            // A locked Track rejects both availability and dispatch without
+            // changing author state or history.
+            state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0].is_locked =
+                true;
+            assert!(!state.product_action_availability().allows(&product));
+            let error = state
+                .dispatch_action(action.clone())
+                .expect_err("locked Track must reject reset");
+            assert!(matches!(error, MondrianError::TrackLocked { .. }));
+            assert_eq!(
+                state.authoring_history().expect("history").diagnostics(),
+                history_before
+            );
+            state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0].is_locked =
+                false;
+            assert!(state.product_action_availability().allows(&product));
+
+            state
+                .dispatch_action(action.clone())
+                .expect("atomic channel mixer matrix reset");
+            let edited = state.active_sequence().expect("sequence").clone();
+            let reset_effect = effect_ref(&state, clip_id, effect_id);
+            for key in keys {
+                let address = weight_address(reset_effect, key);
+                let property =
+                    reset_effect.properties.property_by_address(&address).expect("reset weight").1;
+                assert_eq!(
+                    property.static_value(),
+                    &property.descriptor.schema.default_value,
+                    "{key} returns to its identity default"
+                );
+                assert!(property.is_at_default(), "{key} is at default");
+                assert!(!property.is_animated(), "{key} keyframes are cleared");
+                assert!(property.keyframe_at(TimelineTime::ZERO).is_none());
+                assert!(property.keyframe_at(TimelineTime::new(1, 10).expect("time")).is_none());
+            }
+            assert_eq!(
+                reset_effect
+                    .properties
+                    .property_by_address(&weight_address(reset_effect, "monochrome"))
+                    .expect("monochrome")
+                    .1
+                    .evaluate(TimelineTime::ZERO),
+                PropertyValue::Bool(true),
+                "reset leaves Monochrome untouched"
+            );
+            assert_eq!(
+                reset_effect
+                    .properties
+                    .property_by_address(&weight_address(reset_effect, "inverse"))
+                    .expect("inverse")
+                    .1
+                    .evaluate(TimelineTime::ZERO),
+                PropertyValue::Bool(true),
+                "reset leaves Invert Matrix untouched"
+            );
+            let history_after = state.authoring_history().expect("history").diagnostics();
+            assert_eq!(
+                history_after.undo_entries,
+                history_before.undo_entries + 1,
+                "all twelve weight resets publish as one Undo entry"
+            );
+            assert!(!state.product_action_availability().allows(&product));
+            let error = state
+                .dispatch_action(action)
+                .expect_err("identity weights must refuse a second reset");
+            assert_action_not_executed(error, "visual_effect_reset_channel_mixer_matrix");
+            assert_eq!(
+                state.authoring_history().expect("history").diagnostics(),
+                history_after
+            );
+
+            assert!(state.undo_timeline().expect("one Undo restores all weights and keys"));
+            assert!(
+                state
+                    .active_sequence()
+                    .expect("sequence")
+                    .author_state_eq_ignoring_revision(&original),
+                "one Undo restores the exact pre-reset weights, animation, and switches"
+            );
+            assert!(state.redo_timeline().expect("redo the atomic reset"));
+            assert!(state
+                .active_sequence()
+                .expect("sequence")
+                .author_state_eq_ignoring_revision(&edited));
+        }
+
+        #[test]
+        fn reset_channel_mixer_matrix_rejects_invalid_targets_without_history() {
+            // Non-ChannelMixer target.
+            let (mut state, _, clip_id) = state_with_two_video_tracks();
+            let blur: mondrian_effects::EffectNode =
+                mondrian_effects::EffectNodeExt::with_defaults(EffectType::GaussianBlur);
+            let blur_id = blur.id;
+            state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0].clips[0]
+                .add_effect_node(blur);
+            let blur_product = reset_product(clip_id, blur_id);
+            assert!(!state.product_action_availability().allows(&blur_product));
+            let history = state.authoring_history().expect("history").diagnostics();
+            let error = state
+                .dispatch_action(blur_product.into_external_action())
+                .expect_err("non-ChannelMixer reset must be refused");
+            assert_action_not_executed(error, "visual_effect_reset_channel_mixer_matrix");
+            assert_eq!(
+                state.authoring_history().expect("history").diagnostics(),
+                history
+            );
+
+            // Default weights are not an executable reset.
+            let (mut default_state, default_clip, default_effect) = channel_mixer_state();
+            let default_product = reset_product(default_clip, default_effect);
+            assert!(!default_state.product_action_availability().allows(&default_product));
+            let default_history = default_state.authoring_history().expect("history").diagnostics();
+            let error = default_state
+                .dispatch_action(default_product.into_external_action())
+                .expect_err("identity matrix must not create history");
+            assert_action_not_executed(error, "visual_effect_reset_channel_mixer_matrix");
+            assert_eq!(
+                default_state.authoring_history().expect("history").diagnostics(),
+                default_history
+            );
+
+            // Missing one of the twelve weights fails closed: availability is
+            // false and dispatch does not partially apply the other eleven.
+            let (mut missing_state, missing_clip, missing_effect) = channel_mixer_state();
+            set_weight(
+                &mut missing_state,
+                missing_clip,
+                missing_effect,
+                "red_red",
+                80.0,
+            );
+            {
+                let effect = effect_mut(&mut missing_state, missing_clip, missing_effect);
+                let address = weight_address(effect, "green_blue");
+                let (path, _) =
+                    effect.properties.property_by_address(&address).expect("green_blue");
+                let path = path.to_owned();
+                assert!(effect.properties.remove_property(&path).is_some());
+            }
+            let original = missing_state.active_sequence().expect("sequence").clone();
+            let history = missing_state.authoring_history().expect("history").diagnostics();
+            let missing_product = reset_product(missing_clip, missing_effect);
+            assert!(!missing_state.product_action_availability().allows(&missing_product));
+            let error = missing_state
+                .dispatch_action(missing_product.into_external_action())
+                .expect_err("incomplete matrix must fail closed");
+            assert!(matches!(
+                error,
+                MondrianError::WorkflowStepFailed { ref step_id, .. }
+                    if step_id == "visual_effect_reset_channel_mixer_matrix"
+            ));
+            assert_eq!(
+                missing_state.authoring_history().expect("history").diagnostics(),
+                history
+            );
+            assert!(missing_state
+                .active_sequence()
+                .expect("sequence")
+                .author_state_eq_ignoring_revision(&original));
+            let effect = effect_ref(&missing_state, missing_clip, missing_effect);
+            assert_eq!(
+                effect
+                    .properties
+                    .property_by_address(&weight_address(effect, "red_red"))
+                    .expect("red_red")
+                    .1
+                    .evaluate(TimelineTime::ZERO),
+                PropertyValue::Float(80.0),
+                "no partial reset is applied when a weight is missing"
+            );
+        }
     }
 }

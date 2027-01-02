@@ -1,0 +1,217 @@
+use super::*;
+use crate::{
+    card_field_gpu::CardFieldGpu,
+    multi_source_gpu::{MultiSourceJob, SourceRaster},
+};
+use mondrian_core::ImageSampling;
+use mondrian_effects::{
+    card_field::{
+        card_field_frame_f32, CardDriver, CardFieldGrade, CardFieldParameters, CardFieldSource,
+        CardLight, CardOrder, CardProjection,
+    },
+    EffectFrameExtent, EffectGpuSpatialPass, IDENTITY_AFFINE,
+};
+use std::sync::Arc;
+
+use super::surface_scene::{compare, compare_graph, physical_device};
+#[test]
+fn spatial_chain_card_field_orders_three_roles_with_independent_grids_and_retimes() {
+    use mondrian_core::PropertyValue;
+    use mondrian_effects::EffectType;
+    compare_graph(
+        EffectType::CardField,
+        CardFieldSource::ALL.map(|r| r.key()),
+        2,
+        |node| {
+            let kind = EffectType::CardField;
+            let mut set = |key: &str, value| {
+                node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap()
+            };
+            set("columns", PropertyValue::Int(4));
+            set("rows", PropertyValue::Int(3));
+            set(
+                "rotation_y_driver",
+                PropertyValue::Enum("gradient_1_red".into()),
+            );
+            set("rotation_y_multiplier", PropertyValue::Float(175.));
+            set(
+                "position_z_driver",
+                PropertyValue::Enum("gradient_2_green".into()),
+            );
+            set("position_z_multiplier", PropertyValue::Float(-0.75));
+        },
+    );
+}
+
+fn stage(p: CardFieldParameters) -> EffectGpuSpatialPass {
+    EffectGpuSpatialPass::CardField {
+        grade: Arc::new(CardFieldGrade::new(p).unwrap()),
+        slots: Arc::from([Some(0), Some(1), Some(2)]),
+        sampling: Some(ImageSampling::UNIT_SQUARE),
+    }
+}
+
+#[test]
+fn card_field_staging_charges_the_hierarchy_and_refuses_unbounded_peeling() {
+    let mut p = CardFieldParameters::default();
+    let extent = EffectFrameExtent::new(4096, 2160);
+    let identity = crate::card_field_gpu::plan(&stage(p), extent).unwrap();
+    assert_eq!(identity.scratch_bytes, 512 + 4 + 96);
+    assert_eq!(identity.draws, 1);
+    p.axes[3].driver = CardDriver::Luminance1;
+    let plan = crate::card_field_gpu::plan(&stage(p), extent).unwrap();
+    assert_eq!(plan.draws, 2);
+    assert_eq!(plan.draw_pixels, 4 * 4096 * 2160 + 9 * 12);
+    assert_eq!(
+        plan.scratch_bytes,
+        512 + CardFieldGrade::new(p).unwrap().scratch_bytes(extent).unwrap() as u64
+    );
+    assert!(plan.working_bytes(extent) < 512 * 1024 * 1024);
+    p.rows = 1000;
+    p.columns = 1000;
+    p.axes[6].offset = -1000.;
+    assert!(crate::card_field_gpu::plan(&stage(p), extent).is_err());
+}
+
+#[test]
+fn card_field_raw_projection_matches_coverage_depth_light_and_extreme_flips() {
+    use mondrian_effects::{
+        AuxiliaryFloatFrame, EffectColorDomain, EffectFloatFrameView, EffectValueFormat,
+        EffectWorkingPrecision,
+    };
+    let context = physical_device();
+    let gpu = CardFieldGpu::new(&context.device);
+    let (w, h) = (37, 23);
+    let source: Vec<_> = (0..w * h)
+        .map(|i| {
+            [
+                (i % 17) as f32 * 0.25,
+                -0.4,
+                0.75,
+                if i % 3 == 0 { 0. } else { 1e-5 },
+            ]
+        })
+        .collect();
+    let primary_texture = key_cleaner_upload(&context, &source, w, h);
+    let back = [[0.35, 1.25, -1., 0.5]; 15];
+    let left = [[0., 1., 0.1, 0.], [0.9, 0.3, 1., 0.8], [1., 0., 0.45, 1.]];
+    let right = [[1., 0.35, 0.6, 1.], [0., 0., 1., 0.25]];
+    let inputs = [
+        (5, 3, back.as_slice()),
+        (3, 1, left.as_slice()),
+        (1, 2, right.as_slice()),
+    ];
+    let textures = inputs.map(|(x, y, px)| key_cleaner_upload(&context, px, x, y));
+    let output = context.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("card_field.raw"),
+        size: primary_texture.size(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let sampling = ImageSampling::UNIT_SQUARE;
+    let format = EffectValueFormat::new(
+        EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let view = |x, y, pixels| {
+        EffectFloatFrameView::new(EffectFrameExtent::new(x, y), format, sampling, pixels)
+    };
+    let transforms = [
+        IDENTITY_AFFINE,
+        [0.75, 0.1, 0.1, 0., 1., 0.],
+        [1., 0., 0., 0., 0.9, 0.05],
+    ];
+    let cpu_inputs: [_; 3] = std::array::from_fn(|i| {
+        let (x, y, pixels) = inputs[i];
+        Some(AuxiliaryFloatFrame {
+            frame: view(x, y, pixels),
+            transform: transforms[i],
+            policy: AuxiliaryPolicy::new(AuxiliaryResolution::Authored),
+        })
+    });
+    let sources: [_; 3] = std::array::from_fn(|i| {
+        Some(SourceRaster {
+            texture: &textures[i],
+            sampling,
+            transform: transforms[i],
+        })
+    });
+    for case in 0..6 {
+        let mut p = CardFieldParameters { rows: 3, columns: 4, ..Default::default() };
+        match case {
+            0 => {}
+            1 => p.axes[4].offset = 180.,
+            2 => {
+                p.camera.projection = CardProjection::Orthographic;
+                p.axes[6].offset = -1.5;
+                p.axes[7].offset = 1.5;
+            }
+            3 => {
+                p.camera.projection = CardProjection::CornerPin;
+                p.camera.corners = [[10., 20.], [246., 10.], [15., 250.], [224., 224.]];
+                p.camera.auto_focal = true;
+                p.axes[3].driver = CardDriver::Luminance1;
+                p.axes[2].driver = CardDriver::Alpha2;
+            }
+            4 => {
+                p.rotation_order = CardOrder::Cba;
+                p.transform_order = CardOrder::Bca;
+                for (axis, driver) in p.axes.iter_mut().zip([
+                    CardDriver::Blue2,
+                    CardDriver::Alpha1,
+                    CardDriver::Green2,
+                    CardDriver::Red1,
+                    CardDriver::Luminance2,
+                    CardDriver::Green1,
+                    CardDriver::Blue1,
+                    CardDriver::Red2,
+                ]) {
+                    axis.driver = driver;
+                }
+                p.axes[4].multiplier = 270.;
+                p.lighting.kind = CardLight::Point;
+                p.lighting.specular = 0.5;
+                p.lighting.sharpness = 3.25;
+                p.camera.rotation = [12., -10., 3.];
+            }
+            _ => {
+                p.axes[4].offset = -1800.;
+                p.axes[2].offset = -1000.;
+            }
+        }
+        let pass = stage(p);
+        let reference = card_field_frame_f32(
+            view(w, h, &source),
+            &cpu_inputs,
+            &CardFieldGrade::new(p).unwrap(),
+        )
+        .unwrap();
+        if case == 0 {
+            assert_eq!(reference, source)
+        } else if case == 5 {
+            assert!(reference.iter().all(|v| *v == [0.; 4]))
+        } else {
+            assert!(reference.iter().any(|px| px[3] > 0.));
+            assert_ne!(reference, source);
+        }
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+        gpu.record(MultiSourceJob {
+            device: &context.device,
+            encoder: &mut encoder,
+            pass: &pass,
+            primary: &primary_texture,
+            output: &output,
+            sources: &sources,
+        })
+        .unwrap();
+        context.queue.submit(Some(encoder.finish()));
+        let actual = key_cleaner_readback(&context, &output, w, h);
+        compare(&reference, &actual);
+    }
+}

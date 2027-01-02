@@ -15,6 +15,36 @@ pub use vulkan_external::{
     VulkanStorageReleaseQueue, VulkanStorageReleaseReservation,
 };
 
+/// Effect parity runs on hardware by default. Hosted CI names its software
+/// provider explicitly and must actually open that provider. Both paths run
+/// the same draws, readbacks and accuracy checks. Hardware qualification and
+/// timing probes keep their own admission checks and never call this helper.
+#[cfg(test)]
+pub(crate) fn assert_effect_test_adapter(info: &wgpu::AdapterInfo) {
+    let provider = std::env::var_os("MONDRIAN_EFFECT_TEST_ADAPTER");
+    let accepted = match provider.as_deref().map(std::ffi::OsStr::to_str) {
+        None | Some(Some("hardware")) => matches!(
+            info.device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        ),
+        Some(Some("llvmpipe")) => {
+            info.backend == wgpu::Backend::Vulkan
+                && info.device_type == wgpu::DeviceType::Cpu
+                && info.name.starts_with("llvmpipe")
+        }
+        Some(Some("warp")) => {
+            info.backend == wgpu::Backend::Dx12
+                && info.device_type == wgpu::DeviceType::Cpu
+                && info.vendor == 0x1414
+        }
+        _ => false,
+    };
+    assert!(
+        accepted,
+        "Unexpected effect test adapter for {provider:?}: {info:?}"
+    );
+}
+
 struct OpenedRenderDevice {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -26,6 +56,18 @@ async fn request_render_device(
     adapter: &wgpu::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<OpenedRenderDevice> {
+    #[cfg(target_os = "linux")]
+    let mut constrained;
+    #[cfg(target_os = "linux")]
+    let descriptor = if matches!(descriptor.memory_hints, wgpu::MemoryHints::Performance)
+        && crate::gpu_memory_capacity::prefers_small_vulkan_blocks(adapter)
+    {
+        constrained = descriptor.clone();
+        constrained.memory_hints = wgpu::MemoryHints::MemoryUsage;
+        &constrained
+    } else {
+        descriptor
+    };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if adapter.get_info().backend == wgpu::Backend::Vulkan
         && !descriptor.required_features.intersects(wgpu::Features::all_experimental_mask())
@@ -491,6 +533,15 @@ impl GpuContext {
     /// Creates a new independent GPU context (standalone device).
     /// Used when no external device is available (e.g., tests, export).
     pub async fn new() -> Result<Arc<Self>> {
+        Self::new_with_float32_filtering(true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn new_without_float32_filterable_for_test() -> Result<Arc<Self>> {
+        Self::new_with_float32_filtering(false).await
+    }
+
+    async fn new_with_float32_filtering(enable: bool) -> Result<Arc<Self>> {
         #[cfg(test)]
         let test_permit = TestGpuContextPermit::acquire();
 
@@ -517,11 +568,15 @@ impl GpuContext {
             .map_err(|error| mondrian_core::MondrianError::GpuInitFailed {
                 reason: error.to_string(),
             })?;
+        let mut required_features = native_video_texture_device_features(adapter.features())
+            | ocio_lut_filtering_device_features(adapter.features())
+            | program_scopes_device_features(adapter.features())
+            | working_texture_features;
+        if !enable {
+            required_features.remove(wgpu::Features::FLOAT32_FILTERABLE);
+        }
         let device_descriptor = wgpu::DeviceDescriptor {
-            required_features: native_video_texture_device_features(adapter.features())
-                | ocio_lut_filtering_device_features(adapter.features())
-                | program_scopes_device_features(adapter.features())
-                | working_texture_features,
+            required_features,
             ..wgpu::DeviceDescriptor::default()
         };
         #[allow(unused_mut)]

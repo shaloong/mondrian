@@ -191,6 +191,18 @@ impl GradeGraph {
             match &node.kind {
                 GradeGraphNodeKind::Input => input_count += 1,
                 GradeGraphNodeKind::Effect { effect, .. } => {
+                    if effect.effect_type.requires_title_geometry() {
+                        return Err(grade_graph_error(format!(
+                            "{} requires title geometry before rasterization",
+                            effect.effect_type.as_key()
+                        )));
+                    }
+                    if effect.effect_type.requires_clip_media() {
+                        return Err(grade_graph_error(format!(
+                            "{} requires a media clip",
+                            effect.effect_type.as_key()
+                        )));
+                    }
                     effect.validate_author_state()?;
                     if !effect_ids.insert(effect.id) {
                         return Err(grade_graph_error(format!(
@@ -426,6 +438,47 @@ fn grade_graph_error(reason: impl Into<String>) -> MondrianError {
 mod tests {
     use super::*;
     use crate::effect_data::EffectType;
+
+    #[test]
+    fn grade_graph_never_admits_clip_analysis_from_a_saved_document() {
+        for kind in [
+            EffectType::Stabilizer,
+            EffectType::PointTracker,
+            EffectType::PlanarTracker,
+            EffectType::AutoReframe,
+            EffectType::RollingShutterRepair,
+            EffectType::SphericalStabilizer,
+            EffectType::CameraTracker,
+            EffectType::DepthMatte,
+            EffectType::IdMatte,
+            EffectType::FieldDepth,
+            EffectType::ChannelExtract,
+            EffectType::AmbientOcclusion,
+            EffectType::TimeDisplacement,
+            EffectType::Fog3D,
+            EffectType::MultiIdMatte,
+        ] {
+            let input = GradeGraphNodeId::new();
+            let output = GradeGraphNodeId::new();
+            let graph = GradeGraph {
+                nodes: AuthoringList::from([
+                    GradeGraphNode { id: input, kind: GradeGraphNodeKind::Input },
+                    GradeGraphNode {
+                        id: output,
+                        kind: GradeGraphNodeKind::Effect { input, effect: EffectNode::new(kind) },
+                    },
+                ]),
+                output,
+            };
+            let imported: GradeGraph =
+                serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();
+            let failure = imported.validate_author_state().unwrap_err();
+            assert!(
+                failure.to_string().contains("requires a media clip"),
+                "{failure}"
+            );
+        }
+    }
 
     #[test]
     fn parallel_grade_graph_round_trips_and_validates() {

@@ -210,6 +210,37 @@ fn gallery_capture_compare_and_shot_match_are_atomic_and_undoable() {
     let authored_gain =
         effect.evaluate_vec3_parameter(&gain_parameter, TimelineTime::ZERO, glam::Vec3::ZERO);
     assert!((authored_gain - glam::Vec3::splat(1.6)).abs().max_element() < 1.0e-6);
+    assert_eq!(effect.properties.iter().count(), 55);
+    let offset_parameter = EffectType::ColorWheel.parameter_id("offset").expect("Offset parameter");
+    let authored_offset =
+        effect.evaluate_vec3_parameter(&offset_parameter, TimelineTime::ZERO, glam::Vec3::ZERO);
+    assert!(authored_offset.is_finite());
+    let shot_match_graph = mondrian_effects::build_effect_render_graph(
+        std::slice::from_ref(effect),
+        TimelineTime::ZERO,
+        mondrian_core::WorkingColorSpace::LinearRec709,
+    )
+    .expect("Shot Match graph");
+    assert_eq!(authored_gain.to_array(), evidence.gain_rgb);
+    assert_eq!(authored_offset.to_array(), evidence.offset_rgb);
+    use mondrian_effects::{EffectGraphNodeKind, EffectRenderOp};
+    let operations = shot_match_graph
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.kind {
+            EffectGraphNodeKind::UnaryEffect { op, .. }
+            | EffectGraphNodeKind::DomainEffect { op, .. } => Some(op),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [EffectRenderOp::Primaries { grade }] = operations.as_slice() else {
+        panic!("an untouched match must lower to exactly one input trim");
+    };
+    let rgb = [-0.5, 0.25, 2.];
+    assert_eq!(
+        grade.apply(rgb),
+        std::array::from_fn(|i| rgb[i] * evidence.gain_rgb[i] + evidence.offset_rgb[i])
+    );
 
     state
         .dispatch_action(

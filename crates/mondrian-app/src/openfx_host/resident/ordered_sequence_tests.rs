@@ -55,20 +55,28 @@ fn native_interactive_required_render_brackets_each_seek_without_editor_admissio
     let sampling = ImageSampling::UNIT_SQUARE;
     let extent = EffectFrameExtent::new(2, 2);
     let mut session = OpenFxFilterSession::prepare_selected_for_render(
-        &helper,
-        &inspection,
-        plugin,
-        extent.width(),
-        extent.height(),
-        format,
-        EffectProjectGeometry::new(extent.width(), extent.height(), SampleAspectRatio::SQUARE)
+        crate::openfx_host::OpenFxSessionRequest {
+            helper: &helper,
+            inspection: &inspection,
+            plugin,
+            width: extent.width(),
+            height: extent.height(),
+            input_format: format,
+            project_geometry: EffectProjectGeometry::new(
+                extent.width(),
+                extent.height(),
+                SampleAspectRatio::SQUARE,
+            )
             .unwrap(),
-        context,
-        OpenFxInputLayout::for_context(context).unwrap(),
-        OpenFxRenderMode::Interactive,
-        OpenFxFrameTransport::Viewport,
-        OpenFxRenderBackend::Cpu,
-        crate::openfx_host::OpenFxOverlayMode::Disabled,
+            context,
+            input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+        },
+        crate::openfx_host::OpenFxExecutionProfile::standard(
+            OpenFxRenderMode::Interactive,
+            OpenFxFrameTransport::Viewport,
+            OpenFxRenderBackend::Cpu,
+            crate::openfx_host::OpenFxOverlayMode::Disabled,
+        ),
         None,
         &mut || Ok(()),
     )
@@ -194,19 +202,24 @@ fn qualify_ordered_range(test: &str, meters_memory: bool) {
     let context = OpenFxContext::Filter;
     let open = |render_mode| {
         OpenFxFilterSession::prepare_selected_for_render(
-            &helper,
-            &inspection,
-            plugin,
-            2,
-            2,
-            format,
-            EffectProjectGeometry::new(2, 2, SampleAspectRatio::SQUARE).unwrap(),
-            context,
-            OpenFxInputLayout::for_context(context).unwrap(),
-            render_mode,
-            OpenFxFrameTransport::Viewport,
-            OpenFxRenderBackend::Cpu,
-            crate::openfx_host::OpenFxOverlayMode::Disabled,
+            crate::openfx_host::OpenFxSessionRequest {
+                helper: &helper,
+                inspection: &inspection,
+                plugin,
+                width: 2,
+                height: 2,
+                input_format: format,
+                project_geometry: EffectProjectGeometry::new(2, 2, SampleAspectRatio::SQUARE)
+                    .unwrap(),
+                context,
+                input_layout: OpenFxInputLayout::for_context(context).unwrap(),
+            },
+            crate::openfx_host::OpenFxExecutionProfile::standard(
+                render_mode,
+                OpenFxFrameTransport::Viewport,
+                OpenFxRenderBackend::Cpu,
+                crate::openfx_host::OpenFxOverlayMode::Disabled,
+            ),
             None,
             &mut || Ok(()),
         )

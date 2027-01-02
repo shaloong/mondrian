@@ -381,7 +381,9 @@ fn prepare_fixture_with_media(values: impl Fn(u8) -> [u8; 3]) -> Fixture {
         .add_effect_to_clip(clip, mondrian_effects::EffectType::BasicCorrection)
         .unwrap();
     let correction = effect(&state, clip, correction_id);
-    let exposure = mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+    let exposure = mondrian_effects::EffectType::BasicCorrection
+        .parameter_id("master_exposure")
+        .unwrap();
     let address = correction
         .properties
         .iter()
@@ -969,8 +971,6 @@ fn official_retimer_public_export_publishes_frozen_float_exr_frames_without_clip
     const OFFSET: [f32; 3] = [0.0, 1.25, -0.5];
     for (name, value) in [
         ("offset", glam::Vec3::from_array(OFFSET)),
-        ("lift", glam::Vec3::ONE),
-        ("gamma", glam::Vec3::ONE),
         ("gain", glam::Vec3::ONE),
     ] {
         let parameter = mondrian_effects::EffectType::ColorWheel.parameter_id(name).unwrap();

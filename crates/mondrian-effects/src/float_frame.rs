@@ -10,6 +10,15 @@ const BLEND_CHECKPOINT_PIXELS: usize = 4096;
 /// Failure to materialize or consume one exact Float image representation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectFloatFrameError {
+    /// A temporal node cannot run with only the present picture.
+    #[error("motion layers require a time-expanded input window")]
+    TemporalWindowRequired,
+    /// Raw depth can only be read from a complete, untransformed data plane.
+    #[error("missing or misaligned native depth grid")]
+    InvalidNativeDepthGrid,
+    /// The supplied environment does not contain the selected chart.
+    #[error("Float environment raster {actual:?} cannot represent this projection layout")]
+    EnvironmentLayoutMismatch { actual: EffectFrameExtent },
     /// The frame extent cannot be represented in this process.
     #[error("Float frame extent cannot be represented")]
     ExtentOverflow,
@@ -32,6 +41,14 @@ pub enum EffectFloatFrameError {
         expected: usize,
         /// Pixel count in supplied storage.
         actual: usize,
+    },
+    /// Pixelwise graph inputs address different two-dimensional grids.
+    #[error("Float image extent {actual:?} differs from required {expected:?}")]
+    GridExtentMismatch {
+        /// Destination grid required by the pixelwise operation.
+        expected: EffectFrameExtent,
+        /// Grid carried by the other complete image value.
+        actual: EffectFrameExtent,
     },
     /// The materialization format is not Float32.
     #[error("Float frame cannot carry {precision:?} sample precision")]
@@ -402,6 +419,24 @@ impl EffectFloatFrame {
         pixels: Vec<[f32; 4]>,
     ) -> Self {
         Self { extent, format, sampling, pixels }
+    }
+    pub(crate) fn ensure_same_grid(
+        &self,
+        actual: EffectFloatFrameView<'_>,
+    ) -> Result<(), EffectFloatFrameError> {
+        if self.extent != actual.extent() {
+            return Err(EffectFloatFrameError::GridExtentMismatch {
+                expected: self.extent,
+                actual: actual.extent(),
+            });
+        }
+        if self.sampling != actual.sampling() {
+            return Err(EffectFloatFrameError::SamplingMismatch {
+                expected: self.sampling,
+                actual: actual.sampling(),
+            });
+        }
+        Ok(())
     }
     pub(crate) fn ensure_same_sampling(
         &self,

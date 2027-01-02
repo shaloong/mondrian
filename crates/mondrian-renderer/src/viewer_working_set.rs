@@ -7,6 +7,7 @@
 //! any source upload, native import, effect, composite, spatial, output, scope,
 //! monitor, or calibration texture can be created.
 
+use crate::gpu_visual_frame::{estimate_segment_spatial_plan, SegmentSpatialOutputs};
 use crate::{
     product_gpu_working_bytes_per_pixel, GpuColorFrameTextureFormat,
     HeterogeneousGpuRecordingRequirements, ViewerGpuExecutionLayer, ViewerGpuExecutionRequest,
@@ -209,6 +210,9 @@ pub enum ViewerGpuActiveWorkingSetEstimateError {
         /// Stable invariant label.
         reason: &'static str,
     },
+    /// A source-local spatial chain could not be admitted.
+    #[error(transparent)]
+    SpatialPlan(#[from] crate::GpuVisualFrameActiveWorkingSetEstimateError),
     /// The capacity-one presentation owner exposed more than one live output.
     ///
     /// An unordered aggregate cannot prove which lease the next publication
@@ -394,11 +398,18 @@ pub fn estimate_viewer_gpu_active_working_set(
     let mut seen_heterogeneous = vec![false; request.heterogeneous_inputs.len()];
     let mut external_adjustments = 0_u64;
     let mut inline_mix_adjustments = 0_u64;
+    let mut segment = SegmentSpatialOutputs::default();
 
     for layer in request.layers {
         match layer {
             ViewerGpuExecutionLayer::Source(source) => {
-                estimate_source(source, request, &mut seen_heterogeneous, &mut estimate)?;
+                estimate_source(
+                    source,
+                    request,
+                    &mut seen_heterogeneous,
+                    &mut estimate,
+                    Some(&mut segment),
+                )?;
             }
             ViewerGpuExecutionLayer::Adjustment { effect_plan, opacity, blend_policy, .. } => {
                 if opacity.clamp(0.0, 1.0) == 0.0 {
@@ -415,6 +426,8 @@ pub fn estimate_viewer_gpu_active_working_set(
                     )?;
                 }
                 if effect_plan.processing_domain() != EffectColorDomain::SceneLinearRgb {
+                    // The external-domain round trip splits the compositor graph.
+                    segment = SegmentSpatialOutputs::default();
                     external_adjustments = external_adjustments.checked_add(1).ok_or(
                         ViewerGpuActiveWorkingSetEstimateError::ArithmeticOverflow {
                             stage: ViewerGpuActiveWorkingSetStage::Effects,
@@ -611,6 +624,7 @@ fn estimate_source(
     request: &ViewerGpuExecutionRequest<'_>,
     seen_heterogeneous: &mut [bool],
     estimate: &mut ViewerGpuActiveWorkingSetEstimate,
+    mut segment: Option<&mut SegmentSpatialOutputs>,
 ) -> Result<(), ViewerGpuActiveWorkingSetEstimateError> {
     if source_opacity(source).clamp(0.0, 1.0) == 0.0 {
         return Ok(());
@@ -624,10 +638,17 @@ fn estimate_source(
             cpu_yuv_source,
             heterogeneous_input,
             effect_plan,
+            spatial_plan,
             frame_seed,
             ..
         } => {
             let mut effect_extent = None::<(u32, u32, u64)>;
+            let mut spatial_demand = ViewerGpuActiveTextureDemand::default();
+            if spatial_plan.is_some() && (!effect_plan.is_identity() || *is_data_texture) {
+                return Err(ViewerGpuActiveWorkingSetEstimateError::InvalidRequest {
+                    reason: "media spatial chain requires an identity point plan and color input",
+                });
+            }
             if *is_data_texture
                 && (frame.is_none()
                     || gpu_source.is_some()
@@ -651,7 +672,7 @@ fn estimate_source(
                         },
                     );
                 }
-                if !effect_plan.is_identity() {
+                if !effect_plan.is_identity() || spatial_plan.is_some() {
                     return Err(
                         ViewerGpuActiveWorkingSetEstimateError::InvalidHeterogeneousInput {
                             reason: "heterogeneous media source retained a second Effect plan",
@@ -723,6 +744,37 @@ fn estimate_source(
                 return Ok(());
             }
 
+            // A fallback may pick a different grid. Such a layer must neither
+            // assume a previous plane nor promise one to subsequent layers.
+            let single_source = [
+                frame.is_some(),
+                gpu_source.is_some(),
+                native_source.is_some(),
+                cpu_yuv_source.is_some(),
+            ]
+            .into_iter()
+            .filter(|present| *present)
+            .count()
+                == 1;
+            let mut observe_extent = |width, height| {
+                observe_effect_extent(&mut effect_extent, width, height)?;
+                if let Some(plan) = spatial_plan {
+                    let demand = estimate_segment_spatial_plan(
+                        plan,
+                        width,
+                        height,
+                        if single_source {
+                            segment.as_deref_mut()
+                        } else {
+                            None
+                        },
+                    )?;
+                    // Source preparation can fall back between the retained grids.
+                    spatial_demand.bytes = spatial_demand.bytes.max(demand.bytes);
+                    spatial_demand.textures = spatial_demand.textures.max(demand.textures);
+                }
+                Ok::<_, ViewerGpuActiveWorkingSetEstimateError>(())
+            };
             if let Some(source) = cpu_yuv_source {
                 let working_bytes = checked_texture_bytes(
                     source.materialization_width,
@@ -756,11 +808,7 @@ fn estimate_source(
                     },
                     ViewerGpuActiveWorkingSetStage::SourcePreparation,
                 )?;
-                observe_effect_extent(
-                    &mut effect_extent,
-                    source.materialization_width,
-                    source.materialization_height,
-                )?;
+                observe_extent(source.materialization_width, source.materialization_height)?;
             }
 
             if let Some(source) = native_source {
@@ -818,7 +866,7 @@ fn estimate_source(
                     ViewerGpuActiveTextureDemand { textures: 1, bytes },
                     ViewerGpuActiveWorkingSetStage::SourcePreparation,
                 )?;
-                observe_effect_extent(&mut effect_extent, width, height)?;
+                observe_extent(width, height)?;
             }
             if let Some(source) = gpu_source {
                 let descriptor = source.source.descriptor();
@@ -842,7 +890,7 @@ fn estimate_source(
                     )?,
                     ViewerGpuActiveWorkingSetStage::SourcePreparation,
                 )?;
-                observe_effect_extent(&mut effect_extent, descriptor.width, descriptor.height)?;
+                observe_extent(descriptor.width, descriptor.height)?;
             }
             if let Some(frame) = frame {
                 let descriptor = frame.descriptor();
@@ -855,14 +903,19 @@ fn estimate_source(
                     )?,
                     ViewerGpuActiveWorkingSetStage::SourcePreparation,
                 )?;
-                observe_effect_extent(&mut effect_extent, descriptor.width, descriptor.height)?;
+                observe_extent(descriptor.width, descriptor.height)?;
             }
             let Some((effect_width, effect_height, _)) = effect_extent else {
                 return Err(ViewerGpuActiveWorkingSetEstimateError::InvalidRequest {
                     reason: "media layer has no GPU, native, heterogeneous, or CPU source",
                 });
             };
-            if effect_plan.processing_domain() != EffectColorDomain::SceneLinearRgb {
+            estimate
+                .effects
+                .checked_add(spatial_demand, ViewerGpuActiveWorkingSetStage::Effects)?;
+            if spatial_plan.is_none()
+                && effect_plan.processing_domain() != EffectColorDomain::SceneLinearRgb
+            {
                 let effect_textures = if *is_data_texture {
                     // The typed numeric source must first cross the explicit
                     // compositor bypass; conservatively retain both working
@@ -884,8 +937,31 @@ fn estimate_source(
                 )?;
             }
         }
-        ViewerGpuSourceLayer::SolidColor { effect_plan, .. } => {
-            if effect_plan.processing_domain() != EffectColorDomain::SceneLinearRgb {
+        ViewerGpuSourceLayer::Temporal(layer) => estimate.effects.checked_add(
+            layer.picture.demand(),
+            ViewerGpuActiveWorkingSetStage::Effects,
+        )?,
+        ViewerGpuSourceLayer::SolidColor { effect_plan, spatial_plan, .. } => {
+            if let Some(plan) = spatial_plan {
+                if !effect_plan.is_identity() {
+                    return Err(crate::GpuVisualFrameActiveWorkingSetEstimateError::ConflictingSourceEffects.into());
+                }
+                estimate.source_preparation.checked_add(
+                    ViewerGpuActiveTextureDemand::checked_texture(
+                        request.width,
+                        request.height,
+                        working_bytes_per_pixel(),
+                        ViewerGpuActiveWorkingSetStage::SourcePreparation,
+                    )?,
+                    ViewerGpuActiveWorkingSetStage::SourcePreparation,
+                )?;
+                let demand =
+                    estimate_segment_spatial_plan(plan, request.width, request.height, segment)?;
+                estimate.effects.checked_add(
+                    ViewerGpuActiveTextureDemand { bytes: demand.bytes, textures: demand.textures },
+                    ViewerGpuActiveWorkingSetStage::Effects,
+                )?;
+            } else if effect_plan.processing_domain() != EffectColorDomain::SceneLinearRgb {
                 // Solid materialization, working→effect, point effect, effect→working.
                 estimate.source_preparation.checked_add(
                     ViewerGpuActiveTextureDemand::checked_texture(
@@ -930,7 +1006,8 @@ fn estimate_transition_input(
             Ok(false)
         }
         ViewerGpuTransitionInput::Source(source) => {
-            estimate_source(source, request, seen_heterogeneous, estimate)?;
+            // Transition endpoints are independent composites.
+            estimate_source(source, request, seen_heterogeneous, estimate, None)?;
             Ok(true)
         }
     }
@@ -939,6 +1016,7 @@ fn estimate_transition_input(
 fn source_opacity(source: &ViewerGpuSourceLayer) -> f32 {
     match source {
         ViewerGpuSourceLayer::Media { opacity, .. } => *opacity,
+        ViewerGpuSourceLayer::Temporal(layer) => layer.opacity,
         ViewerGpuSourceLayer::SolidColor { layer, .. } => layer.opacity,
     }
 }
@@ -1297,6 +1375,7 @@ mod tests {
                         blend_mode: BlendMode::Normal,
                         transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                         effect_plan: Arc::clone(&effect_plan),
+                        spatial_plan: None,
                         frame_seed: 0,
                     },
                 ))];
@@ -1445,6 +1524,42 @@ mod tests {
     }
 
     #[test]
+    fn alternating_effect_planes_are_charged_once_per_grid() {
+        use mondrian_effects::{
+            lower_effect_graph_to_gpu_pipeline, ChromaticAberrationRemovalGrade, EffectRenderOp,
+            InvertChannels,
+        };
+        let mut builder = EffectGraphBuilderState::new();
+        let invert = || EffectRenderOp::Invert {
+            channels: InvertChannels::Rgb,
+            blend_with_original: 0.0,
+        };
+        builder.append_unary(invert());
+        builder.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(0.75, 0., 1., [0.5, 0.5]).unwrap(),
+        });
+        builder.append_unary(invert());
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let spatial = crate::GpuVisualSpatialPlan {
+            pipeline: Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap()),
+            auxiliary: vec![],
+        };
+        let mut segment = SegmentSpatialOutputs::default();
+        let mut charge = |width, height| {
+            estimate_segment_spatial_plan(&spatial, width, height, Some(&mut segment)).unwrap()
+        };
+        let first = charge(3840, 2160);
+        assert_eq!(first.textures, 2);
+        assert_eq!(first.bytes, 2 * 3840 * 2160 * 16);
+        assert_eq!(charge(3840, 2160).bytes, 0);
+        assert_eq!(charge(1920, 1080).textures, 2);
+        assert_eq!(
+            estimate_segment_spatial_plan(&spatial, 3840, 2160, None).unwrap().textures,
+            3
+        );
+    }
+
+    #[test]
     fn multiple_cpu_layers_add_independent_upload_residency() {
         let (_, effect_plan) = identity_effect();
         let frame = || {
@@ -1469,6 +1584,7 @@ mod tests {
                 blend_mode: BlendMode::Normal,
                 transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                 effect_plan: Arc::clone(&effect_plan),
+                spatial_plan: None,
                 frame_seed: 0,
             })),
             ViewerGpuExecutionLayer::Source(Box::new(ViewerGpuSourceLayer::Media {
@@ -1482,6 +1598,7 @@ mod tests {
                 blend_mode: BlendMode::Normal,
                 transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                 effect_plan,
+                spatial_plan: None,
                 frame_seed: 0,
             })),
         ];
@@ -1513,6 +1630,7 @@ mod tests {
                     processor_input_plan: None,
                 },
                 effect_plan: Arc::clone(&effect_plan),
+                spatial_plan: None,
             }))
         };
         let layers = [ViewerGpuExecutionLayer::CrossDissolve(Box::new(

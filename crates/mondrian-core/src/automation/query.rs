@@ -82,7 +82,7 @@ impl PreparedPropertyQuery {
         };
         property.validate().map_err(|_| AutomationQueryError::InvalidSource)?;
         let animated = property.is_enabled() && property.is_animated();
-        let channels = if animated && !property.uses_exact_hold_channel() {
+        let channels = if animated && !property.uses_typed_channel() {
             let fallback = property
                 .value_to_channel_values(property.static_value())
                 .map_err(|_| AutomationQueryError::InvalidSource)?;
@@ -135,16 +135,47 @@ impl PreparedPropertyQuery {
         &self.key_times
     }
 
+    /// Logical bytes for the prepared segments and query index. Canonical
+    /// authoring allocations are shared with the source property.
+    pub fn retained_bytes_estimate(&self) -> usize {
+        let channels =
+            self.channels.capacity().saturating_mul(std::mem::size_of::<PreparedChannel>());
+        let index = self.key_times.capacity().saturating_mul(std::mem::size_of::<f64>());
+        self.channels.iter().fold(
+            std::mem::size_of::<Self>().saturating_add(channels).saturating_add(index),
+            |bytes, channel| {
+                bytes
+                    .saturating_add(
+                        channel.times.capacity().saturating_mul(std::mem::size_of::<f64>()),
+                    )
+                    .saturating_add(
+                        channel.values.capacity().saturating_mul(std::mem::size_of::<f64>()),
+                    )
+                    .saturating_add(
+                        channel
+                            .segments
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<NumericSegment>()),
+                    )
+            },
+        )
+    }
+
     /// Evaluate the complete scalar or compound value without author-time rounding.
     pub fn evaluate(
         &self,
         time: AutomationQueryTime,
     ) -> Result<PropertyValue, AutomationQueryError> {
-        if self.property.uses_exact_hold_channel() && !self.key_times.is_empty() {
+        if self.property.uses_typed_channel() && !self.key_times.is_empty() {
             let index = self.held_index(time);
+            let start = self.key_times[index];
+            let position = self
+                .key_times
+                .get(index + 1)
+                .map_or(0.0, |end| (time.0 - start) / (end - start));
             return self
                 .property
-                .exact_hold_value_at_index(index)
+                .typed_value_at_index(index, position)
                 .ok_or(AutomationQueryError::InvalidSource);
         }
         if self.channels.is_empty() {

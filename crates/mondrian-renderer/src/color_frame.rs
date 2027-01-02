@@ -55,6 +55,8 @@ pub enum ColorFrameEncoding {
     EncodedRgba16,
     /// Monitor-device RGB values produced by an explicit calibration processor.
     DeviceFloat,
+    /// Floating-point RGB encoded in an explicitly named OCIO space.
+    OcioFloat,
 }
 
 /// Memory residency for a render-graph frame.
@@ -78,6 +80,8 @@ pub enum ColorFrameSpace {
     Working(WorkingColorSpace),
     /// Monitor-device RGB identity after ICC calibration.
     Device(DisplayCalibrationKey),
+    /// Exact engine and canonical name of an intermediate OCIO color space.
+    OcioNamed([u8; 32]),
     /// Non-color data that must never enter a color transform.
     NonColorData,
 }
@@ -87,14 +91,14 @@ impl ColorFrameSpace {
     pub const fn color(self) -> Option<ColorSpace> {
         match self {
             Self::Color(space) => Some(space),
-            Self::Working(_) | Self::Device(_) | Self::NonColorData => None,
+            Self::Working(_) | Self::Device(_) | Self::OcioNamed(_) | Self::NonColorData => None,
         }
     }
 
     /// Return the linear identity, if this is a working frame.
     pub const fn working(self) -> Option<WorkingColorSpace> {
         match self {
-            Self::Color(_) | Self::Device(_) | Self::NonColorData => None,
+            Self::Color(_) | Self::Device(_) | Self::OcioNamed(_) | Self::NonColorData => None,
             Self::Working(space) => Some(space),
         }
     }
@@ -132,6 +136,13 @@ pub struct ColorFrameDescriptor {
 }
 
 impl ColorFrameDescriptor {
+    /// At unit opacity a Normal layer over transparent black preserves
+    /// associated light (including zero-alpha emission). Straight samples
+    /// still have to shed any hidden RGB during composition.
+    pub(crate) fn preserves_samples_over_transparent_black(&self) -> bool {
+        self.alpha == ColorFrameAlpha::Opaque || self.alpha.is_premultiplied()
+    }
+
     /// Number of pixels described by this frame.
     pub fn pixel_count(&self) -> usize {
         self.width as usize * self.height as usize
@@ -145,6 +156,13 @@ impl ColorFrameDescriptor {
 
     /// Whether non-color space identity and non-color frame role agree.
     pub const fn has_coherent_space_domain(self) -> bool {
+        if matches!(self.color_space, ColorFrameSpace::OcioNamed(_))
+            || matches!(self.encoding, ColorFrameEncoding::OcioFloat)
+        {
+            return matches!(self.color_space, ColorFrameSpace::OcioNamed(_))
+                && matches!(self.domain, ColorFrameDomain::Effect)
+                && matches!(self.encoding, ColorFrameEncoding::OcioFloat);
+        }
         matches!(
             (self.color_space, self.domain),
             (
@@ -308,6 +326,7 @@ pub struct GpuColorFrameHandle {
     descriptor: ColorFrameDescriptor,
     texture_format: GpuColorFrameTextureFormat,
     label: String,
+    bilinear_composite_projection: bool,
 }
 
 impl GpuColorFrameHandle {
@@ -327,6 +346,11 @@ impl GpuColorFrameHandle {
                 domain: descriptor.domain,
             });
         }
+        if descriptor.encoding == ColorFrameEncoding::OcioFloat
+            && texture_format != GpuColorFrameTextureFormat::Rgba32Float
+        {
+            return Err(GpuColorFrameHandleError::NamedOcioRequiresRgba32Float { texture_format });
+        }
         if descriptor.width == 0 || descriptor.height == 0 {
             return Err(GpuColorFrameHandleError::EmptyExtent {
                 width: descriptor.width,
@@ -339,6 +363,7 @@ impl GpuColorFrameHandle {
             descriptor,
             texture_format,
             label: label.into(),
+            bilinear_composite_projection: false,
         })
     }
 
@@ -369,6 +394,16 @@ impl GpuColorFrameHandle {
     pub fn label(&self) -> &str {
         &self.label
     }
+
+    /// Request bilinear canvas projection when this handle is used as a layer.
+    pub(crate) fn with_bilinear_composite_projection(mut self) -> Self {
+        self.bilinear_composite_projection = true;
+        self
+    }
+
+    pub(crate) const fn uses_bilinear_composite_projection(&self) -> bool {
+        self.bilinear_composite_projection
+    }
 }
 
 /// Descriptor and texture-format contract for a GPU color frame resource.
@@ -386,13 +421,19 @@ pub enum GpuColorFrameHandleError {
     /// The descriptor does not describe a GPU-resident frame.
     #[error("GPU color frame handle requires a GPU-resident descriptor")]
     CpuResidentDescriptor,
-    /// Non-color space identity must pair exactly with a non-color frame role.
+    /// The space and frame role are inconsistent.
     #[error("GPU color frame has incoherent space {space:?} and domain {domain:?}")]
     IncoherentSpaceDomain {
         /// Rejected sample-space identity.
         space: ColorFrameSpace,
         /// Rejected render-graph role.
         domain: ColorFrameDomain,
+    },
+    /// Named OCIO intermediates retain their full floating-point precision.
+    #[error("named OCIO frame requires an Rgba32Float texture, got {texture_format:?}")]
+    NamedOcioRequiresRgba32Float {
+        /// Rejected physical texture sample format.
+        texture_format: GpuColorFrameTextureFormat,
     },
     /// The descriptor has an empty pixel extent.
     #[error("GPU color frame handle requires a non-empty extent, got {width}x{height}")]
@@ -600,6 +641,12 @@ struct CachedGpuColorFrameBindGroup {
 }
 
 impl GpuColorFrameWgpuResource {
+    /// Wrap an already populated working texture with fresh view and bind caches.
+    pub(crate) fn from_working_texture(device: &wgpu::Device, texture: wgpu::Texture) -> Self {
+        let (view, sampler) = create_color_frame_view_and_sampler(device, &texture);
+        Self::new(texture, view, sampler)
+    }
+
     fn new(
         texture: wgpu::Texture,
         texture_view: wgpu::TextureView,
@@ -3383,11 +3430,48 @@ impl CpuAlphaMaskFrame {
 pub struct CpuColorFrame {
     descriptor: ColorFrameDescriptor,
     frame: Arc<WorkingRgbaF32Frame>,
+    bilinear_composite_projection: bool,
+    // Independent of sampling. Completed effects can leave an identity
+    // suffix, but their result is still a foreground layer awaiting Over.
+    allows_source_passthrough: bool,
 }
 
 impl CpuColorFrame {
     /// Wrap a linear-light frame as a working-space render-graph frame.
     pub fn working(frame: WorkingRgbaF32Frame) -> Self {
+        Self::working_with_composite_projection(frame, false)
+    }
+
+    /// Convert a complete temporal result into a projected timeline picture.
+    /// Preview and Export must use the same taps when a later GPU composite
+    /// transforms this raster. Keep the allocation when no cache shares it.
+    pub fn from_temporal_tile(
+        tile: mondrian_effects::EffectFrameTileF32,
+        color_space: WorkingColorSpace,
+    ) -> Result<Self, &'static str> {
+        if tile.roi() != tile.frame_extent().full_frame_roi() {
+            return Err("temporal execution did not produce a full-frame result");
+        }
+        Ok(Self::working_with_bilinear_projection(WorkingRgbaF32Frame {
+            alpha: ColorFrameAlpha::StraightCoverage,
+            sampling: tile.sampling(),
+            width: tile.frame_extent().width(),
+            height: tile.frame_extent().height(),
+            data: tile.try_into_pixels().unwrap_or_else(|shared| shared.pixels().to_vec()),
+            color_space,
+        })
+        .into_evaluated_layer())
+    }
+
+    /// Wrap a working frame whose canvas projection uses bilinear sampling.
+    pub fn working_with_bilinear_projection(frame: WorkingRgbaF32Frame) -> Self {
+        Self::working_with_composite_projection(frame, true)
+    }
+
+    pub(crate) fn working_with_composite_projection(
+        frame: WorkingRgbaF32Frame,
+        bilinear: bool,
+    ) -> Self {
         let descriptor = ColorFrameDescriptor {
             width: frame.width,
             height: frame.height,
@@ -3397,7 +3481,28 @@ impl CpuColorFrame {
             residency: ColorFrameResidency::Cpu,
             alpha: frame.alpha,
         };
-        Self { descriptor, frame: Arc::new(frame) }
+        Self {
+            descriptor,
+            frame: Arc::new(frame),
+            bilinear_composite_projection: bilinear,
+            allows_source_passthrough: true,
+        }
+    }
+
+    /// Preserve the exact graph result for downstream effects. A compositor
+    /// receiving an empty remaining graph must still perform the layer blend.
+    pub(crate) fn into_evaluated_layer(mut self) -> Self {
+        self.allows_source_passthrough = false;
+        self
+    }
+
+    pub(crate) fn allows_identity_passthrough(&self) -> bool {
+        self.allows_source_passthrough || self.descriptor.preserves_samples_over_transparent_black()
+    }
+
+    /// This working picture requires the same bilinear taps as the CPU projection.
+    pub(crate) const fn uses_bilinear_composite_projection(&self) -> bool {
+        self.bilinear_composite_projection
     }
 
     /// Return the frame metadata contract.
@@ -4164,6 +4269,34 @@ fn create_color_frame_view_and_sampler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporal_picture_preserves_projection_and_rejects_partial_tiles() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{EffectFrameExtent, EffectFrameTileF32, EffectPixelRoi};
+        let extent = EffectFrameExtent::new(2, 1);
+        let tile = |width| {
+            EffectFrameTileF32::new(
+                TimelineTime::ZERO,
+                extent,
+                ImageSampling::UNIT_SQUARE,
+                EffectPixelRoi::new(0, 0, width, 1),
+                0,
+                vec![[1.5, 0.0, -0.25, 0.5]; width as usize],
+            )
+            .unwrap()
+        };
+        let full = tile(2);
+        let pixels = full.pixels().as_ptr();
+        let frame =
+            CpuColorFrame::from_temporal_tile(full, WorkingColorSpace::LinearRec2020).unwrap();
+        assert!(frame.uses_bilinear_composite_projection());
+        assert_eq!(frame.rgba_f32().data.as_ptr(), pixels);
+        assert_eq!(frame.rgba_f32().data, [[1.5, 0.0, -0.25, 0.5]; 2]);
+        assert!(
+            CpuColorFrame::from_temporal_tile(tile(1), WorkingColorSpace::LinearRec2020).is_err()
+        );
+    }
 
     #[test]
     fn source_alpha_normalization_unassociates_encoded_premultiplied_rgb() {

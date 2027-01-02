@@ -25,6 +25,11 @@ impl ExportGpuExecutionRuntime {
         self.state = ExportGpuExecutionRuntimeState::Cold;
     }
 
+    pub(super) fn back_off_current_attempt(&mut self) {
+        self.state =
+            ExportGpuExecutionRuntimeState::Backoff { attempt_generation: self.attempt_generation };
+    }
+
     pub(super) fn ensure_ready(&mut self) -> Result<(), ExportGpuOutputFallbackReason> {
         match self.state {
             ExportGpuExecutionRuntimeState::Ready { .. } => return Ok(()),
@@ -38,9 +43,7 @@ impl ExportGpuExecutionRuntime {
         }
 
         let Some(next_device_generation) = self.next_device_generation.checked_add(1) else {
-            self.state = ExportGpuExecutionRuntimeState::Backoff {
-                attempt_generation: self.attempt_generation,
-            };
+            self.back_off_current_attempt();
             return Err(ExportGpuOutputFallbackReason::ContextUnavailable);
         };
         let device_generation = self.next_device_generation;
@@ -56,9 +59,7 @@ impl ExportGpuExecutionRuntime {
                 Ok(())
             }
             Err(_) => {
-                self.state = ExportGpuExecutionRuntimeState::Backoff {
-                    attempt_generation: self.attempt_generation,
-                };
+                self.back_off_current_attempt();
                 Err(ExportGpuOutputFallbackReason::ContextUnavailable)
             }
         }
@@ -114,13 +115,54 @@ impl ExportGpuExecutionRuntime {
                     .map_err(|_| ExportGpuOutputFallbackReason::ContextUnavailable)?,
                 );
             }
+            self.discard_visual_frame();
+            return Ok(());
+        }
+        Err(ExportGpuOutputFallbackReason::ContextUnavailable)
+    }
+
+    /// Record one frozen temporal schedule on the shared Export device.
+    ///
+    /// The scalar executor stays the semantic reference: any refusal here is
+    /// reported as a fallback reason and the caller keeps the CPU route for
+    /// this batch instead of publishing a partially recorded frame.
+    pub(super) fn execute_temporal_schedule(
+        &mut self,
+        schedule: &mondrian_effects::PreparedEffectTemporalGpuExecution,
+        frames: &mut dyn mondrian_effects::EffectTemporalFrameProvider,
+        auxiliary: &mut dyn mondrian_effects::EffectTemporalAuxiliaryProvider,
+        working_color_space: mondrian_core::WorkingColorSpace,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<mondrian_renderer::temporal_gpu::TemporalGpuExecution, ExportGpuOutputFallbackReason>
+    {
+        #[cfg(test)]
+        if !ENABLE_GPU_VISUAL_EXECUTION.with(|cell| cell.get()) {
+            return Err(ExportGpuOutputFallbackReason::ContextUnavailable);
+        }
+        self.ensure_ready()?;
+        let ExportGpuExecutionRuntimeState::Ready { backend, .. } = &mut self.state else {
+            return Err(ExportGpuOutputFallbackReason::ContextUnavailable);
+        };
+        backend
+            .heterogeneous_runtime
+            .execute_temporal_schedule(
+                schedule,
+                frames,
+                auxiliary,
+                working_color_space,
+                Instant::now() + EXPORT_GPU_READBACK_TIMEOUT,
+                cancellation,
+            )
+            .map_err(|_| ExportGpuOutputFallbackReason::ContextUnavailable)
+    }
+
+    pub(super) fn discard_visual_frame(&mut self) {
+        if let ExportGpuExecutionRuntimeState::Ready { backend, .. } = &mut self.state {
             if let Some(visual) = backend.visual.as_ref() {
                 visual.clear_frame_resources();
             }
             backend.runtime.clear_frame_resources();
-            return Ok(());
         }
-        Err(ExportGpuOutputFallbackReason::ContextUnavailable)
     }
 
     pub(super) fn native_import_support(
@@ -218,6 +260,62 @@ impl ExportGpuExecutionRuntime {
         request: GpuVisualFrameRequest<'_>,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<GpuVisualFrameRecord, String> {
+        self.record_prepared_gpu_node(request, cancellation, false)
+    }
+
+    pub(super) fn record_temporal_picture(
+        &mut self,
+        schedule: &mondrian_effects::PreparedEffectTemporalGpuExecution,
+        frames: &mut PreparedTemporalFrameSet,
+        auxiliary: &mut mondrian_effects::PreparedTemporalAuxiliarySet,
+        working: WorkingColorSpace,
+        cancellation: &ExecutionCancellationToken,
+        resident_auxiliary: &[mondrian_renderer::temporal_gpu::TemporalGpuResidentAuxiliary],
+    ) -> Result<(GpuColorFrameHandle, usize), String> {
+        if cancellation.is_canceled() {
+            return Err("export GPU temporal execution canceled".to_owned());
+        }
+        self.ensure_ready()
+            .map_err(|reason| format!("export visual backend unavailable: {reason:?}"))?;
+        let ExportGpuExecutionRuntimeState::Ready { backend, .. } = &mut self.state else {
+            return Err("export visual backend is unavailable".to_owned());
+        };
+        let visual = backend
+            .visual
+            .as_ref()
+            .ok_or_else(|| "export visual executor was not prepared".to_owned())?;
+        let mut encoder =
+            backend.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mondrian-export-gpu-temporal-picture"),
+            });
+        let recorded = visual
+            .record_temporal_picture(
+                &mut backend.runtime,
+                &backend.context.device,
+                &backend.context.queue,
+                &mut encoder,
+                schedule,
+                frames,
+                auxiliary,
+                working,
+                Instant::now() + EXPORT_GPU_READBACK_TIMEOUT,
+                cancellation,
+                resident_auxiliary,
+            )
+            .map_err(|error| error.to_string())?;
+        if cancellation.is_canceled() {
+            return Err("export GPU temporal execution canceled".to_owned());
+        }
+        backend.context.queue.submit(std::iter::once(encoder.finish()));
+        Ok(recorded)
+    }
+
+    pub(super) fn record_prepared_gpu_node(
+        &mut self,
+        request: GpuVisualFrameRequest<'_>,
+        cancellation: &ExecutionCancellationToken,
+        effect_input: bool,
+    ) -> Result<GpuVisualFrameRecord, String> {
         if cancellation.is_canceled() {
             return Err("export GPU visual execution canceled".to_owned());
         }
@@ -237,8 +335,8 @@ impl ExportGpuExecutionRuntime {
         let visual = backend.visual.as_ref().ok_or_else(|| {
             "export GPU visual executor was not prepared before recording".to_owned()
         })?;
-        let record = visual
-            .record(
+        let record = if effect_input {
+            visual.record_effect_input(
                 &mut backend.runtime,
                 &backend.context.device,
                 &backend.context.queue,
@@ -246,7 +344,17 @@ impl ExportGpuExecutionRuntime {
                 backend.native_import.as_mut(),
                 request,
             )
-            .map_err(|error| format!("export GPU visual node failed: {error}"))?;
+        } else {
+            visual.record(
+                &mut backend.runtime,
+                &backend.context.device,
+                &backend.context.queue,
+                &mut encoder,
+                backend.native_import.as_mut(),
+                request,
+            )
+        }
+        .map_err(|error| format!("export GPU visual node failed: {error}"))?;
         backend.context.queue.submit(std::iter::once(encoder.finish()));
         if cancellation.is_canceled() {
             return Err("export GPU visual execution canceled".to_owned());
@@ -342,9 +450,7 @@ impl ExportGpuExecutionRuntime {
             }
         };
         if result.as_ref().is_err_and(export_gpu_error_requires_backend_backoff) {
-            self.state = ExportGpuExecutionRuntimeState::Backoff {
-                attempt_generation: self.attempt_generation,
-            };
+            self.back_off_current_attempt();
         }
         result
     }
@@ -376,9 +482,7 @@ impl ExportGpuExecutionRuntime {
             }
         };
         if result.as_ref().is_err_and(export_gpu_error_requires_backend_backoff) {
-            self.state = ExportGpuExecutionRuntimeState::Backoff {
-                attempt_generation: self.attempt_generation,
-            };
+            self.back_off_current_attempt();
         }
         result
     }
@@ -571,6 +675,8 @@ pub(super) fn build_export_gpu_output_runtime(
             .map(|capacity| capacity.device_local_bytes()),
         visual: None,
         native_import: None,
+        clean_plate: None,
+        displacement: None,
         context,
         runtime: GpuColorExecutionSession::with_resource_pool(resource_pool)
             .map_err(|err| format!("create GPU output runtime failed: {err}"))?,

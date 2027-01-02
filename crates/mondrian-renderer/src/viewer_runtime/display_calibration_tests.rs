@@ -91,6 +91,7 @@ fn record(
                 processor_input_plan: None,
             },
             effect_plan: plan,
+            spatial_plan: None,
         },
     ))];
     let space = lut.source_color_space();
@@ -395,6 +396,7 @@ async fn associated_viewer_resolves_canvas_before_display_and_keeps_scopes_indep
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_plan: Arc::new(lower_effect_graph_to_gpu_plan(&graph).unwrap()),
+            spatial_plan: None,
             frame_seed: 0,
         },
     ))];

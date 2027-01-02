@@ -327,6 +327,7 @@ fn prepare_consumer(author: &EffectNode, source: EffectFrameContext) -> Prepared
         Some(source),
         EffectPreparationContext::new(&LutPreparationCache::uncached())
             .with_image_inputs(&[layout]),
+        false,
     )
     .unwrap()
 }

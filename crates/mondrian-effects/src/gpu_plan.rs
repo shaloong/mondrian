@@ -30,18 +30,34 @@ pub enum EffectGpuPointOp {
         /// CIE Y coefficients for the authored Sequence working space.
         luminance_coefficients: [f32; 3],
     },
+    /// Exposure/offset/gamma grade for the additive Basic Correction dialect.
+    ExposureGrade {
+        grade: crate::ExposureGrade,
+    },
     /// Working-space Bradford white-balance matrix.
-    WhiteBalance { grade: crate::WhiteBalanceGrade },
+    WhiteBalance {
+        grade: crate::WhiteBalanceGrade,
+    },
     /// Lift/Gamma/Gain/Offset primary correction.
-    Primaries { grade: crate::PrimariesGrade },
+    Primaries {
+        grade: crate::PrimariesGrade,
+    },
     /// Sampled six-zone scene-linear HDR correction.
     HdrGrading {
         grade: Arc<crate::PreparedHdrGrading>,
     },
     /// ASC CDL v1.2 no-clamp correction.
-    AscCdl { grade: crate::AscCdlGrade },
-    /// ACES 1.3 Reference Gamut Compression.
-    GamutCompression { grade: crate::GamutCompressionGrade },
+    AscCdl {
+        grade: crate::AscCdlGrade,
+    },
+    /// Independent HSL compression toward a target color.
+    ColorCompressor {
+        grade: crate::ColorCompressorGrade,
+    },
+    /// Per-pixel tone and gamut mapping in the working color space.
+    GamutMapping {
+        grade: crate::GamutMappingGrade,
+    },
     /// Scene-linear highlight chroma reconstruction.
     HighlightRecovery {
         grade: crate::HighlightRecoveryGrade,
@@ -50,16 +66,195 @@ pub enum EffectGpuPointOp {
     ColorCurves {
         curves: Arc<crate::PreparedColorCurves>,
     },
+    /// Focal falloff with luminance-based highlight protection.
+    VignetteControlled {
+        grade: crate::VignetteGrade,
+    },
     /// Source-relative radial vignette.
-    Vignette { intensity: f32, feather: f32 },
+    Vignette {
+        intensity: f32,
+        feather: f32,
+    },
     /// Deterministic monochromatic grain.
-    Grain { amount: f32 },
+    Grain {
+        amount: f32,
+    },
+    /// Inward edge feather without resampling or changing layer geometry.
+    CropFeather {
+        grade: crate::CropGrade,
+    },
     /// Hard source-frame crop using normalized edge insets.
     Crop {
         left: f32,
         top: f32,
         right: f32,
         bottom: f32,
+    },
+    /// Packed channel-scope inversion with an optional original-image blend.
+    ///
+    /// `color_mask` and `flags` are the exact flat encoding produced by
+    /// [`crate::InvertChannels::gpu_scope`]; `blend_with_original` retains that
+    /// fraction of the source pixel (1.0 is the identity).
+    Invert {
+        color_mask: u32,
+        flags: u32,
+        blend_with_original: f32,
+    },
+    /// Unbounded scene-linear rotation, midpoint saturation and additive lightness.
+    HueSaturationLightness {
+        grade: crate::HslGrade,
+    },
+    /// Hue, saturation, and lightness adjustment scoped to one authored hue band.
+    ///
+    /// The grade is carried whole and backends read exact controls through
+    /// [`crate::HueSaturationGrade::gpu_controls`], so no backend re-derives them.
+    HueSaturation {
+        grade: crate::HueSaturationGrade,
+    },
+    /// Hue-keyed black and white conversion.
+    ///
+    /// The grade is carried whole and backends read exact controls through
+    /// [`crate::BlackAndWhiteGrade::gpu_controls`], so no backend re-derives them.
+    /// [`crate::ThresholdGrade`]: the level plus the working-space luminance
+    /// coefficients, so no backend re-derives them.
+    /// [`crate::PosterizeGrade`]: the level count each channel is snapped to.
+    Posterize {
+        levels: f32,
+    },
+    /// Duotone remap carried whole; backends read exact controls through
+    /// [`crate::TintGrade::gpu_controls`], so no backend re-derives them.
+    Tint {
+        grade: crate::TintGrade,
+    },
+    /// Vibrance: saturation scale weighted by the pixel's own saturation, packed
+    /// by [`crate::VibranceGrade::gpu_controls`].
+    Vibrance {
+        grade: crate::VibranceGrade,
+    },
+    /// Tritone: a three-colour luminance ramp packed by
+    /// [`crate::TritoneGrade::gpu_controls`].
+    Tritone {
+        grade: crate::TritoneGrade,
+    },
+    /// Film grain keyed off the integer pixel position.
+    Noise {
+        grade: crate::NoiseGrade,
+    },
+    /// Extract: one authored channel mapped through a black and a white point.
+    Extract {
+        grade: crate::ExtractGrade,
+    },
+    /// Brightness and contrast: one gain and one offset in the working domain.
+    BrightnessContrast {
+        grade: crate::BrightnessContrastGrade,
+    },
+    /// Levels: per-channel input and output points around a gamma.
+    Levels {
+        grade: crate::LevelsGrade,
+    },
+    /// Ramp: a two-colour linear or radial gradient over the frame.
+    Ramp {
+        grade: crate::RampGrade,
+    },
+    /// Arithmetic: combines the RGB channels with a constant per channel.
+    Arithmetic {
+        grade: crate::ArithmeticGrade,
+    },
+    /// Leave color: keeps one authored colour and decolours everything else.
+    LeaveColor {
+        grade: crate::LeaveColorGrade,
+    },
+    /// Change to colour: moves one authored colour family towards another.
+    ChangeToColor {
+        grade: crate::ChangeToColorGrade,
+    },
+    /// Broadcast safe: pulls the signal back inside the authored IRE amplitude.
+    BroadcastSafe {
+        grade: crate::BroadcastSafeGrade,
+    },
+    /// HDR tone mapping: compresses scene-linear values onto the display range.
+    HdrToneMapping {
+        grade: crate::HdrToneMappingGrade,
+    },
+    /// Test signals: generates a calibration frame from the pixel position alone.
+    TestSignals {
+        grade: crate::TestSignalsGrade,
+    },
+    /// Four-color gradient: blends four authored colours by inverse distance.
+    FourColorGradient {
+        grade: crate::FourColorGradientGrade,
+    },
+    /// Checkerboard: paints a pixel-local checker grid with feathered edges.
+    Checkerboard {
+        grade: crate::CheckerboardGrade,
+    },
+    /// Cell pattern: paints a pixel-local Worley cell field.
+    CellPattern {
+        grade: crate::CellPatternGrade,
+    },
+    /// Fractal: paints an escape-time set with oversampling and a palette.
+    Fractal {
+        grade: crate::FractalGrade,
+    },
+    /// Remove color matting: recovers a straight-alpha sample from its matte.
+    RemoveColorMatting {
+        grade: crate::RemoveColorMattingGrade,
+    },
+    /// Photo filter: tints the frame with a photographic gel.
+    PhotoFilter {
+        grade: crate::PhotoFilterGrade,
+    },
+    /// JPEG damage: quantises and mosaics the frame on an 8-pixel block grid.
+    JpegDamage {
+        grade: crate::JpegDamageGrade,
+    },
+    /// Colour map: maps a phase derived from the pixel onto a cyclic palette.
+    PaletteMap {
+        grade: crate::PaletteMapGrade,
+    },
+    /// Channel combiner: rewrites the RGBA slots from a source template.
+    ChannelCombiner {
+        grade: crate::ChannelCombinerGrade,
+    },
+    /// Grid: paints pixel-local grid lines with feathered edges.
+    Grid {
+        grade: crate::GridGrade,
+    },
+    /// Circle and ellipse: paints a pixel-local soft-edged circle.
+    CircleEllipse {
+        grade: crate::CircleEllipseGrade,
+    },
+    /// Circle and ellipse v2: homothetic ellipse field on fused point kind 64.
+    CircleEllipseV2 {
+        grade: crate::CircleEllipseV2Grade,
+    },
+    /// Fill: paints the whole layer with one colour behind an inset feather ramp.
+    Fill {
+        grade: crate::FillGrade,
+    },
+    /// Color balance: shifts the shadow, midtone, and highlight colours apart.
+    ColorBalance {
+        grade: crate::ColorBalanceGrade,
+    },
+    /// Spill suppressor: neutralises the backdrop colour that bounced onto the
+    /// subject.
+    SpillSuppressor {
+        grade: crate::SpillSuppressorGrade,
+    },
+    Threshold {
+        level: f32,
+        luminance_coefficients: [f32; 3],
+    },
+    BlackAndWhite {
+        grade: crate::BlackAndWhiteGrade,
+    },
+    /// Channel rewiring with the four packed source tags and the CIE Y
+    /// coefficients resolved on the CPU, so the shader never re-derives them.
+    ShiftChannels {
+        grade: crate::ShiftChannelsGrade,
+    },
+    ChannelMixer {
+        grade: crate::ChannelMixerGrade,
     },
     /// Prepared creative 3D LUT sampled in its explicitly authored processing domain.
     ///
@@ -70,6 +265,82 @@ pub enum EffectGpuPointOp {
         lut: Arc<crate::PreparedLut3D>,
         /// Blend from the unbounded source RGB to the domain-clamped LUT sample.
         intensity: f32,
+        /// Use a square-root coordinate for a cube baked on a quadratic input grid.
+        sqrt_input: bool,
+        /// Additive authored interpolation, input-domain, and inversion controls.
+        options: crate::Lut3DOptions,
+    },
+    /// CRT scanlines: a coordinate-driven band pattern carried whole, so the
+    /// shader reads the exact packed controls and never re-derives them.
+    Scanlines {
+        grade: crate::ScanlinesGrade,
+    },
+    /// Light leak: the packed streak controls are carried whole, so the
+    /// shader never re-derives the tint or the envelope.
+    LightLeak {
+        grade: crate::LightLeakGrade,
+    },
+    /// Color difference key: the packed key colour, partial mattes and mask
+    /// controls are carried whole, so the shader never re-derives them.
+    ColorDifferenceKey {
+        grade: crate::ColorDifferenceKeyGrade,
+    },
+    /// Cineon converter: the packed direction, points, gamma and highlight
+    /// roll-off are carried whole, so the shader never re-derives them.
+    CineonConverter {
+        grade: crate::CineonConverterGrade,
+    },
+    /// Chromatic adaptation: the packed cone response matrix and the transfer
+    /// tag are carried whole, so the shader never re-derives them.
+    ChromaticAdaptation {
+        grade: crate::ChromaticAdaptationGrade,
+    },
+    /// Star burst: the lattice and the star shape are packed into the point
+    /// uniform, and the grade carries the integer hash seed.
+    StarBurst {
+        grade: crate::StarBurstGrade,
+    },
+    /// Colour space transform: the composed matrix and the transfer tags fill
+    /// the point uniform, so the shader never rebuilds the primaries.
+    ColorSpaceTransform {
+        grade: crate::ColorSpaceTransformGrade,
+    },
+    /// ACES transform: the packed ACES version, transforms, exposure and tone
+    /// controls fill the point uniform, so the shader never rebuilds them.
+    AcesTransform {
+        grade: crate::AcesTransformGrade,
+    },
+    /// Light sweep: the beam geometry, intensities, tint and reception mode fill
+    /// the point uniform, so the shader never rebuilds them.
+    LightSweep {
+        grade: crate::LightSweepGrade,
+    },
+    /// Beam: the endpoints, thicknesses, falloff, tint and highlight fill the
+    /// point uniform, so the shader never rebuilds them.
+    Beam {
+        grade: crate::BeamGrade,
+    },
+    /// Composite the source over a generated solid.
+    SolidComposite {
+        grade: crate::SolidCompositeGrade,
+    },
+    /// Extract the primary channels without sampling an auxiliary raster.
+    Calculations {
+        grade: crate::CalculationsGrade,
+    },
+    /// Assign locally authored channels in the fused point pass.
+    SetChannels {
+        grade: crate::SetChannelsGrade,
+    },
+    /// Shape: the six packed geometry, outline, mode and colour cells fill the
+    /// point uniform, so the shader never rebuilds them.
+    Shape {
+        grade: crate::ShapeGrade,
+    },
+    /// Strobe: the flash colour, weight, mode and operator fill the point
+    /// uniform; the schedule has already been resolved on the CPU.
+    Strobe {
+        grade: crate::StrobeGrade,
     },
 }
 
@@ -473,7 +744,7 @@ fn lower_effect_graph_nodes_to_gpu_plan_inner(
     })
 }
 
-fn merge_processing_domain(
+pub(crate) fn merge_processing_domain(
     current: &mut Option<EffectColorDomain>,
     next: EffectColorDomain,
 ) -> Result<(), EffectGpuPlanBlocker> {
@@ -693,7 +964,7 @@ fn gpu_plan_cache_entry_bytes(
         .saturating_add(result_bytes)
 }
 
-fn lower_point_op(
+pub(crate) fn lower_point_op(
     node_id: EffectGraphNodeId,
     op: &EffectRenderOp,
 ) -> Result<EffectGpuPointOp, EffectGpuPlanBlocker> {
@@ -709,16 +980,25 @@ fn lower_point_op(
             saturation: *saturation,
             luminance_coefficients: working_color_space.luminance_coefficients(),
         }),
+        EffectRenderOp::ExposureGrade { grade } => {
+            Ok(EffectGpuPointOp::ExposureGrade { grade: *grade })
+        }
         EffectRenderOp::WhiteBalance { grade } => {
             Ok(EffectGpuPointOp::WhiteBalance { grade: *grade })
+        }
+        EffectRenderOp::WhiteBalanceWorkbook { grade } => {
+            Ok(EffectGpuPointOp::WhiteBalance { grade: grade.correction() })
         }
         EffectRenderOp::Primaries { grade } => Ok(EffectGpuPointOp::Primaries { grade: *grade }),
         EffectRenderOp::HdrGrading { grade } => {
             Ok(EffectGpuPointOp::HdrGrading { grade: Arc::clone(grade) })
         }
         EffectRenderOp::AscCdl { grade } => Ok(EffectGpuPointOp::AscCdl { grade: *grade }),
-        EffectRenderOp::GamutCompression { grade } => {
-            Ok(EffectGpuPointOp::GamutCompression { grade: *grade })
+        EffectRenderOp::ColorCompressor { grade } => {
+            Ok(EffectGpuPointOp::ColorCompressor { grade: *grade })
+        }
+        EffectRenderOp::GamutMapping { grade } => {
+            Ok(EffectGpuPointOp::GamutMapping { grade: *grade })
         }
         EffectRenderOp::HighlightRecovery { grade } => {
             Ok(EffectGpuPointOp::HighlightRecovery { grade: *grade })
@@ -729,15 +1009,150 @@ fn lower_point_op(
         EffectRenderOp::Vignette { intensity, feather } => {
             Ok(EffectGpuPointOp::Vignette { intensity: *intensity, feather: *feather })
         }
+        EffectRenderOp::VignetteControlled { grade } => {
+            Ok(EffectGpuPointOp::VignetteControlled { grade: grade.grade() })
+        }
         EffectRenderOp::Grain { amount } => Ok(EffectGpuPointOp::Grain { amount: *amount }),
+        EffectRenderOp::CropControlled { grade } if !grade.zoom() => {
+            Ok(EffectGpuPointOp::CropFeather { grade: *grade })
+        }
         EffectRenderOp::Crop { left, top, right, bottom } => Ok(EffectGpuPointOp::Crop {
             left: *left,
             top: *top,
             right: *right,
             bottom: *bottom,
         }),
-        EffectRenderOp::Lut3D { lut, intensity } => {
-            Ok(EffectGpuPointOp::Lut3D { lut: Arc::clone(lut), intensity: *intensity })
+        EffectRenderOp::Lut3D { lut, intensity, options } => Ok(EffectGpuPointOp::Lut3D {
+            lut: Arc::clone(lut),
+            intensity: *intensity,
+            sqrt_input: false,
+            options: *options,
+        }),
+        EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => Ok(EffectGpuPointOp::Lut3D {
+            lut: Arc::clone(lut),
+            intensity: 1.0,
+            sqrt_input: *sqrt_input,
+            options: crate::Lut3DOptions::default(),
+        }),
+        EffectRenderOp::HueSaturationLightness { grade } => {
+            Ok(EffectGpuPointOp::HueSaturationLightness { grade: *grade })
+        }
+        EffectRenderOp::HueSaturation { grade } => {
+            Ok(EffectGpuPointOp::HueSaturation { grade: *grade })
+        }
+        EffectRenderOp::Posterize { grade } => {
+            Ok(EffectGpuPointOp::Posterize { levels: grade.levels() as f32 })
+        }
+        EffectRenderOp::Noise { grade } => Ok(EffectGpuPointOp::Noise { grade: *grade }),
+        EffectRenderOp::Extract { grade } => Ok(EffectGpuPointOp::Extract { grade: *grade }),
+        EffectRenderOp::BrightnessContrast { grade } => {
+            Ok(EffectGpuPointOp::BrightnessContrast { grade: *grade })
+        }
+        EffectRenderOp::Levels { grade } => Ok(EffectGpuPointOp::Levels { grade: *grade }),
+        EffectRenderOp::Ramp { grade } => Ok(EffectGpuPointOp::Ramp { grade: *grade }),
+        EffectRenderOp::Arithmetic { grade } => Ok(EffectGpuPointOp::Arithmetic { grade: *grade }),
+        EffectRenderOp::LeaveColor { grade } => Ok(EffectGpuPointOp::LeaveColor { grade: *grade }),
+        EffectRenderOp::ChangeToColor { grade } => {
+            Ok(EffectGpuPointOp::ChangeToColor { grade: *grade })
+        }
+        EffectRenderOp::BroadcastSafe { grade } => {
+            Ok(EffectGpuPointOp::BroadcastSafe { grade: *grade })
+        }
+        EffectRenderOp::HdrToneMapping { grade } => {
+            Ok(EffectGpuPointOp::HdrToneMapping { grade: *grade })
+        }
+        EffectRenderOp::TestSignals { grade } => {
+            Ok(EffectGpuPointOp::TestSignals { grade: *grade })
+        }
+        EffectRenderOp::FourColorGradient { grade } => {
+            Ok(EffectGpuPointOp::FourColorGradient { grade: *grade })
+        }
+        EffectRenderOp::Checkerboard { grade } => {
+            Ok(EffectGpuPointOp::Checkerboard { grade: *grade })
+        }
+        EffectRenderOp::CellPattern { grade } => {
+            Ok(EffectGpuPointOp::CellPattern { grade: *grade })
+        }
+        EffectRenderOp::Fractal { grade } => Ok(EffectGpuPointOp::Fractal { grade: *grade }),
+        EffectRenderOp::RemoveColorMatting { grade } => {
+            Ok(EffectGpuPointOp::RemoveColorMatting { grade: *grade })
+        }
+        EffectRenderOp::PhotoFilter { grade } => {
+            Ok(EffectGpuPointOp::PhotoFilter { grade: *grade })
+        }
+        EffectRenderOp::JpegDamage { grade } => Ok(EffectGpuPointOp::JpegDamage { grade: *grade }),
+        EffectRenderOp::PaletteMap { grade } => Ok(EffectGpuPointOp::PaletteMap { grade: *grade }),
+        EffectRenderOp::ChannelCombiner { grade } => {
+            Ok(EffectGpuPointOp::ChannelCombiner { grade: *grade })
+        }
+        EffectRenderOp::Scanlines { grade } => Ok(EffectGpuPointOp::Scanlines { grade: *grade }),
+        EffectRenderOp::LightLeak { grade } => Ok(EffectGpuPointOp::LightLeak { grade: *grade }),
+        EffectRenderOp::ColorDifferenceKey { grade } => {
+            Ok(EffectGpuPointOp::ColorDifferenceKey { grade: *grade })
+        }
+        EffectRenderOp::CineonConverter { grade } => {
+            Ok(EffectGpuPointOp::CineonConverter { grade: *grade })
+        }
+        EffectRenderOp::ChromaticAdaptation { grade } => {
+            Ok(EffectGpuPointOp::ChromaticAdaptation { grade: *grade })
+        }
+        EffectRenderOp::StarBurst { grade } => Ok(EffectGpuPointOp::StarBurst { grade: *grade }),
+        EffectRenderOp::ColorSpaceTransform { grade } => {
+            Ok(EffectGpuPointOp::ColorSpaceTransform { grade: *grade })
+        }
+        EffectRenderOp::AcesTransform { grade } => {
+            Ok(EffectGpuPointOp::AcesTransform { grade: *grade })
+        }
+        EffectRenderOp::LightSweep { grade } => Ok(EffectGpuPointOp::LightSweep { grade: *grade }),
+        EffectRenderOp::Shape { grade } => Ok(EffectGpuPointOp::Shape { grade: *grade }),
+        EffectRenderOp::SolidComposite { grade } => {
+            Ok(EffectGpuPointOp::SolidComposite { grade: *grade })
+        }
+        EffectRenderOp::SetChannels { grade } => {
+            Ok(EffectGpuPointOp::SetChannels { grade: *grade })
+        }
+        EffectRenderOp::Calculations { grade } => {
+            Ok(EffectGpuPointOp::Calculations { grade: *grade })
+        }
+        EffectRenderOp::Beam { grade } => Ok(EffectGpuPointOp::Beam { grade: *grade }),
+        EffectRenderOp::Strobe { grade } => Ok(EffectGpuPointOp::Strobe { grade: *grade }),
+        EffectRenderOp::Grid { grade } => Ok(EffectGpuPointOp::Grid { grade: *grade }),
+        EffectRenderOp::CircleEllipse { grade } => {
+            Ok(EffectGpuPointOp::CircleEllipse { grade: *grade })
+        }
+        EffectRenderOp::CircleEllipseV2 { grade } => {
+            Ok(EffectGpuPointOp::CircleEllipseV2 { grade: *grade })
+        }
+        EffectRenderOp::Fill { grade } => Ok(EffectGpuPointOp::Fill { grade: *grade }),
+        EffectRenderOp::ColorBalance { grade } => {
+            Ok(EffectGpuPointOp::ColorBalance { grade: *grade })
+        }
+        EffectRenderOp::SpillSuppressor { grade } => {
+            Ok(EffectGpuPointOp::SpillSuppressor { grade: *grade })
+        }
+        EffectRenderOp::Threshold { grade } => Ok(EffectGpuPointOp::Threshold {
+            level: grade.level(),
+            luminance_coefficients: grade.luminance_coefficients(),
+        }),
+        EffectRenderOp::Tint { grade } => Ok(EffectGpuPointOp::Tint { grade: *grade }),
+        EffectRenderOp::Vibrance { grade } => Ok(EffectGpuPointOp::Vibrance { grade: *grade }),
+        EffectRenderOp::Tritone { grade } => Ok(EffectGpuPointOp::Tritone { grade: *grade }),
+        EffectRenderOp::BlackAndWhite { grade } => {
+            Ok(EffectGpuPointOp::BlackAndWhite { grade: *grade })
+        }
+        EffectRenderOp::ChannelMixer { grade } => {
+            Ok(EffectGpuPointOp::ChannelMixer { grade: *grade })
+        }
+        EffectRenderOp::ShiftChannels { grade } => {
+            Ok(EffectGpuPointOp::ShiftChannels { grade: *grade })
+        }
+        EffectRenderOp::Invert { channels, blend_with_original } => {
+            let (color_mask, flags) = channels.gpu_scope();
+            Ok(EffectGpuPointOp::Invert {
+                color_mask,
+                flags,
+                blend_with_original: *blend_with_original,
+            })
         }
         unsupported => Err(EffectGpuPlanBlocker::UnsupportedOperation {
             node_id,
@@ -746,7 +1161,7 @@ fn lower_point_op(
     }
 }
 
-fn node_kind_name(kind: &EffectGraphNodeKind) -> &'static str {
+pub(crate) fn node_kind_name(kind: &EffectGraphNodeKind) -> &'static str {
     match kind {
         EffectGraphNodeKind::Source => "source",
         EffectGraphNodeKind::CustomSource { .. } => "custom_source",
@@ -757,33 +1172,20 @@ fn node_kind_name(kind: &EffectGraphNodeKind) -> &'static str {
         EffectGraphNodeKind::MaskSource { .. } => "mask_source",
         EffectGraphNodeKind::MaskCombine { .. } => "mask_combine",
         EffectGraphNodeKind::MatteMix { .. } => "matte_mix",
+        EffectGraphNodeKind::PreviewWindow { .. } => "preview_window",
+        EffectGraphNodeKind::GrainSampleBoxes { .. } => "grain_sample_boxes",
         EffectGraphNodeKind::MultiInput { .. } => "multi_input",
+        EffectGraphNodeKind::ExternalInput { .. } => "external_input",
+        EffectGraphNodeKind::AuxiliaryEffect { .. } => "auxiliary_effect",
+        EffectGraphNodeKind::MultiSource { effect, .. } => effect.name(),
     }
 }
 
-fn operation_name(op: &EffectRenderOp) -> &'static str {
+pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
     match op {
-        EffectRenderOp::ColorAdjust { .. } => "color_adjust",
-        EffectRenderOp::WhiteBalance { .. } => "white_balance",
-        EffectRenderOp::Primaries { .. } => "primaries",
-        EffectRenderOp::HdrGrading { .. } => "hdr_grading",
-        EffectRenderOp::AscCdl { .. } => "asc_cdl",
-        EffectRenderOp::GamutCompression { .. } => "gamut_compression",
-        EffectRenderOp::HighlightRecovery { .. } => "highlight_recovery",
-        EffectRenderOp::ColorCurves { .. } => "color_curves",
-        EffectRenderOp::HueSaturationLightness { .. } => "hue_saturation_lightness",
-        EffectRenderOp::ChromaKey { .. } => "chroma_key",
-        EffectRenderOp::Qualifier { .. } => "qualifier",
-        EffectRenderOp::MattePreview { .. } => "matte_preview",
-        EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",
-        EffectRenderOp::Sharpen { .. } => "sharpen",
-        EffectRenderOp::Vignette { .. } => "vignette",
-        EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
-        EffectRenderOp::Grain { .. } => "grain",
-        EffectRenderOp::Crop { .. } => "crop",
-        EffectRenderOp::TemporalFrameBlend { .. } => "temporal_frame_blend",
+        // Retain the historical GPU diagnostic spelling.
         EffectRenderOp::Lut3D { .. } => "lut_3d",
-        EffectRenderOp::Custom { .. } => "custom",
+        _ => crate::execution::effect_render_op_name(op),
     }
 }
 
@@ -819,6 +1221,114 @@ mod tests {
     }
 
     #[test]
+    fn lowers_channel_inversion_to_the_packed_scope() {
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::Invert {
+            channels: crate::InvertChannels::GreenBlueAlpha,
+            blend_with_original: 0.5,
+        });
+        let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("invert is pointwise");
+        assert_eq!(plan.operations().len(), 1);
+        assert_eq!(
+            plan.operations()[0],
+            EffectGpuPointOp::Invert {
+                color_mask: 0b110,
+                flags: crate::invert::INVERT_GPU_FLAG_ALPHA,
+                blend_with_original: 0.5,
+            }
+        );
+        assert_eq!(plan.processing_domain(), EffectColorDomain::SceneLinearRgb);
+    }
+
+    #[test]
+    fn lowers_hue_saturation_bands_to_one_packed_point_op() {
+        let grade = crate::HueSaturationGrade::new(
+            crate::HueBand::Greens,
+            -90.0,
+            25.0,
+            -12.0,
+            0.5,
+            45.0,
+            60.0,
+            8.0,
+        )
+        .expect("valid hue/saturation grade");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::HueSaturation { grade });
+        let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("hue/saturation is pointwise");
+        assert_eq!(plan.operations().len(), 1);
+        assert_eq!(
+            plan.operations()[0],
+            EffectGpuPointOp::HueSaturation { grade }
+        );
+        assert_eq!(plan.processing_domain(), EffectColorDomain::SceneLinearRgb);
+    }
+
+    #[test]
+    fn lowers_black_and_white_to_one_packed_point_op() {
+        let grade = crate::BlackAndWhiteGrade::new(
+            [40.0, 60.0, 40.0, 60.0, 20.0, 80.0],
+            0.25,
+            [0.88, 0.83, 0.70],
+        )
+        .expect("valid black and white grade");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::BlackAndWhite { grade });
+        let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("black and white is pointwise");
+        assert_eq!(plan.operations().len(), 1);
+        assert_eq!(
+            plan.operations()[0],
+            EffectGpuPointOp::BlackAndWhite { grade }
+        );
+        assert_eq!(plan.processing_domain(), EffectColorDomain::SceneLinearRgb);
+    }
+
+    #[test]
+    fn lowers_channel_mixer_to_one_packed_point_op() {
+        let mut weights = [0.0_f32; 12];
+        weights[1] = 100.0;
+        weights[5] = 100.0;
+        weights[10] = 100.0;
+        weights[11] = 25.0;
+        let grade = crate::ChannelMixerGrade::new(weights, true).expect("valid mixer");
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ChannelMixer { grade });
+        let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("channel mixer is pointwise");
+
+        assert_eq!(plan.operations().len(), 1);
+        assert_eq!(
+            plan.operations()[0],
+            EffectGpuPointOp::ChannelMixer { grade }
+        );
+        assert_eq!(plan.processing_domain(), EffectColorDomain::SceneLinearRgb);
+    }
+
+    #[test]
+    fn lowers_shift_channels_to_one_packed_point_op() {
+        let grade = crate::ShiftChannelsGrade::new(
+            crate::ChannelSource::Green,
+            crate::ChannelSource::Red,
+            crate::ChannelSource::Alpha,
+            crate::ChannelSource::Luminance,
+            [0.2126, 0.7152, 0.0722],
+        );
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ShiftChannels { grade });
+        let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("shift channels is pointwise");
+        assert_eq!(plan.operations().len(), 1);
+        assert_eq!(
+            plan.operations()[0],
+            EffectGpuPointOp::ShiftChannels { grade }
+        );
+        assert_eq!(plan.processing_domain(), EffectColorDomain::SceneLinearRgb);
+    }
+
+    #[test]
     fn lowers_creative_lut_inside_one_fused_grade_chain() {
         let lut = Arc::new(crate::PreparedLut3D::new(
             crate::Lut3D::identity(2).expect("identity LUT"),
@@ -830,7 +1340,11 @@ mod tests {
             saturation: 0.9,
             working_color_space: mondrian_core::WorkingColorSpace::LinearRec709,
         });
-        builder.append_unary(EffectRenderOp::Lut3D { lut: Arc::clone(&lut), intensity: 0.75 });
+        builder.append_unary(EffectRenderOp::Lut3D {
+            lut: Arc::clone(&lut),
+            intensity: 0.75,
+            options: Default::default(),
+        });
         builder.append_unary(EffectRenderOp::Crop { left: 0.0, top: 0.0, right: 0.1, bottom: 0.0 });
         let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
         let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("fused GPU grade chain");
@@ -838,7 +1352,7 @@ mod tests {
         assert_eq!(plan.operations().len(), 3);
         assert!(matches!(
             &plan.operations()[1],
-            EffectGpuPointOp::Lut3D { lut: lowered, intensity }
+            EffectGpuPointOp::Lut3D { lut: lowered, intensity, sqrt_input: false, .. }
                 if Arc::ptr_eq(lowered, &lut) && *intensity == 0.75
         ));
         assert_eq!(plan.node_ids().len(), 3);
@@ -848,10 +1362,9 @@ mod tests {
     #[test]
     fn rejects_cpu_only_spatial_operation_at_contract_admission() {
         let mut builder = EffectGraphBuilderState::new();
-        builder.append_unary(EffectRenderOp::GaussianBlur { radius: 3.0 });
+        builder.append_unary(crate::graph::cpu_only_test_processor());
         let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
-        let admitted =
-            crate::EffectExecutionModes::CPU_U8.union(crate::EffectExecutionModes::CPU_F32);
+        let admitted = crate::EffectExecutionModes::CPU_F32;
         assert!(matches!(
             lower_effect_graph_to_gpu_plan(&compiled),
             Err(EffectGpuPlanBlocker::ExecutionContract(

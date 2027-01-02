@@ -78,6 +78,8 @@ fn install_drag_video_asset_in(state: &mut AppState, root: &std::path::Path) -> 
                 picture: Default::default(),
                 frame_rate: Rational::FPS_30,
                 frame_rate_proven: true,
+                source_timecode: None,
+                production: Default::default(),
                 pixel_format: mondrian_core::PixelFormat::Yuv420p,
                 pixel_format_proven: true,
                 color_range: mondrian_media::DecodedVideoRange::Unknown,
@@ -114,6 +116,7 @@ fn install_drag_video_asset_in(state: &mut AppState, root: &std::path::Path) -> 
                 channel_layout: mondrian_media::info::ChannelLayout::Stereo,
                 bit_depth: 16,
                 avg_bitrate: 192_000,
+                source_timecode: None,
             }],
             has_video: true,
             has_audio: true,
@@ -896,6 +899,10 @@ fn exposure_from_clip(clip: &Clip, time: TimelineTime) -> f32 {
                 op: EffectRenderOp::ColorAdjust { exposure, .. },
                 ..
             } => Some(*exposure),
+            mondrian_effects::EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::ExposureGrade { grade },
+                ..
+            } => Some(grade.master().exposure_stops()),
             _ => None,
         })
         .unwrap_or(0.0)
@@ -1933,7 +1940,7 @@ fn splitting_adjustment_layer_keeps_instance_state_isolated() {
     let effect = mondrian_effects::EffectNodeExt::with_defaults(EffectType::BasicCorrection);
     let effect_id = clip.add_effect_node(effect);
     let exposure_id = EffectType::BasicCorrection
-        .parameter_id("exposure")
+        .parameter_id("master_exposure")
         .expect("exposure parameter ID");
     let exposure_path = clip
         .effect_parameter_address(effect_id, &exposure_id)

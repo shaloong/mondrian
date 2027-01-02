@@ -22,7 +22,10 @@ use super::*;
 use crate::app::parameter_gesture::{
     ParameterCurveGestureTarget, ParameterGestureAction, ParameterGestureEdit,
 };
+use crate::app::product_action::VisualMaskSetParticipationPayload;
+use crate::app::ui_actions::visual_mask_set_participation_action;
 use crate::app_ui::localization::keyframe_interpolation_message_id;
+use crate::app_ui::mask_editor::{AnchorSelection, MaskEditorSetting, OverlayColor};
 use mondrian_core::automation::AnimationChannelValue;
 use mondrian_ui_widgets::CurveGestureEvent;
 use mondrian_ui_widgets::{CurvePointTarget, CurvePreview, CurveTangent};
@@ -219,7 +222,7 @@ pub(in crate::app_ui) fn inspector_panel(
     }
 
     if !model.clip_properties.is_empty() {
-        panel = panel.with_section(title::title_section(model, localizer, can_edit));
+        title::push_title_sections(&mut panel, model, localizer, can_edit);
     }
 
     if !model.audio_components.is_empty() {
@@ -759,6 +762,15 @@ pub(in crate::app_ui) fn inspector_panel(
                 ),
             ))
             .with_row(PropertyRow::new(
+                localizer.text("mask-participation"),
+                Box::new(mask_participation_control(
+                    localizer,
+                    mask,
+                    selected_clip,
+                    mask_can_edit,
+                )),
+            ))
+            .with_row(PropertyRow::new(
                 localizer.text("mask-shape"),
                 Box::new(
                     Dropdown::new(localizer.text(mask.shape_kind.message_id()), shape_items)
@@ -778,13 +790,11 @@ pub(in crate::app_ui) fn inspector_panel(
                     }),
                 ),
             ));
-        if mask.shape_kind == InspectorMaskShapeKind::Path
-            && model.selected_mask_id == Some(mask_id)
+        if let Some((target, settings)) =
+            model.mask_editor.filter(|(target, _)| target.mask_id == mask_id)
         {
-            section = section.with_row(PropertyRow::new(
-                "Viewer",
-                Box::new(Label::new(localizer.text("mask-insert-point-hint")).muted()),
-            ));
+            section =
+                with_mask_editor_controls(section, mask.shape_kind, target, settings, localizer);
         }
         let tracking_active = mask.tracking_status.as_ref().is_some_and(|status| {
             matches!(
@@ -1083,6 +1093,44 @@ pub(in crate::app_ui) fn inspector_panel(
                     ),
                 ));
             }
+            if let Some(analysis) = &effect.analysis {
+                analysis.push_rows(&mut section, localizer, selected_clip, can_edit);
+            }
+            if let Some(matrix) = effect.channel_matrix.as_ref() {
+                section = section.with_row(
+                    PropertyRow::full_width(Box::new(
+                        crate::app_ui::channel_matrix::ChannelMatrixEditor::new(
+                            localizer,
+                            matrix,
+                            can_edit,
+                            selected_clip,
+                            effect_id,
+                        ),
+                    ))
+                    .with_content_height()
+                    .with_tooltip(localizer.text("inspector-channel-matrix-help")),
+                );
+                let reset_action = selected_clip
+                    .map(|selection| VisualEffectTargetPayload {
+                        clip_id: selection.clip_id,
+                        effect_id,
+                    })
+                    .map(crate::app::ui_actions::visual_effect_reset_channel_mixer_matrix_action);
+                let mut reset =
+                    Button::new(localizer.text("inspector-channel-matrix-reset-identity"))
+                        .enabled(can_edit && matrix.can_reset_identity && reset_action.is_some())
+                        .on_click(reset_action);
+                reset.set_control_inspection_key(Some(format!(
+                    "inspector-channel-matrix:{effect_id}:identity"
+                )));
+                section = section.with_row(
+                    PropertyRow::new(
+                        localizer.text("inspector-channel-matrix-actions"),
+                        Box::new(reset),
+                    )
+                    .with_tooltip(localizer.text("inspector-channel-matrix-reset-help")),
+                );
+            }
             use inspector_groups::{InspectorEffectOwner, VisibleEffectRow};
             let owner = selected_clip.map(|selection| InspectorEffectOwner::Effect {
                 clip_id: selection.clip_id,
@@ -1106,6 +1154,7 @@ pub(in crate::app_ui) fn inspector_panel(
                                 selected_clip,
                                 effect_id,
                                 indent,
+                                &model.masks,
                             );
                         }
                         VisibleEffectRow::Button { index, enabled } => {
@@ -1144,8 +1193,14 @@ pub(in crate::app_ui) fn inspector_panel(
                         selected_clip,
                         effect_id,
                         0.0,
+                        &model.masks,
                     );
                 }
+            }
+            if let Some((target, settings)) =
+                model.repair_editor.filter(|(target, _)| target.effect == effect_id)
+            {
+                push_repair_editor_controls(&mut section, target, settings, localizer);
             }
             panel = panel.with_section(section);
         }
@@ -1399,9 +1454,10 @@ fn push_effect_property_rows(
     selection: Option<SelectedClipRef>,
     effect_id: EffectId,
     indent: f32,
+    masks: &[InspectorMaskModel],
 ) {
     section.push_row(
-        effect_property_row(localizer, property, can_edit, selection, effect_id)
+        effect_property_row(localizer, property, can_edit, selection, effect_id, masks)
             .with_label_indent(indent),
     );
     if let Some(curve) =
@@ -2140,6 +2196,168 @@ pub(super) fn inspector_mask_enabled_action(
     })
 }
 
+fn push_repair_editor_controls(
+    section: &mut PropertySection,
+    target: RepairTarget,
+    settings: RepairSettings,
+    localizer: &Localizer,
+) {
+    use crate::app::paint_authoring::repair::RepairSetting;
+    for (label, value, update) in [
+        (
+            "repair-editor-show",
+            settings.show,
+            RepairSetting::Show as fn(bool) -> RepairSetting,
+        ),
+        (
+            "repair-editor-hide-editing",
+            settings.hide_during_edit,
+            RepairSetting::HideDuringEdit,
+        ),
+        (
+            "repair-editor-keep-selection",
+            settings.keep_selection,
+            RepairSetting::KeepSelection,
+        ),
+        (
+            "repair-editor-aligned-clone",
+            settings.aligned_clone,
+            RepairSetting::AlignedClone,
+        ),
+    ] {
+        section.push_row(
+            PropertyRow::new(
+                "",
+                Box::new(
+                    Checkbox::new(localizer.text(label), value)
+                        .on_change(move |checked| target.action(update(checked))),
+                ),
+            )
+            .with_label_width(0.0),
+        );
+    }
+    section.push_row(PropertyRow::new(
+        localizer.text("repair-editor-width"),
+        Box::new(
+            NumberInput::new(i64::from(settings.line_width), 1, 8)
+                .with_step(1)
+                .on_change(move |n| target.action(RepairSetting::LineWidth(n as u8))),
+        ),
+    ));
+    for label in ["repair-editor-follow-hint", "repair-editor-clone-hint"] {
+        section.push_row(
+            PropertyRow::new("", Box::new(Label::new(localizer.text(label)).muted()))
+                .with_label_width(0.0),
+        );
+    }
+}
+
+fn with_mask_editor_controls(
+    mut section: PropertySection,
+    shape: InspectorMaskShapeKind,
+    target: MaskEditorTarget,
+    settings: MaskEditorSettings,
+    localizer: &Localizer,
+) -> PropertySection {
+    let action =
+        move |setting| MaskEditorAction::action(target, MaskEditorEdit::Presentation(setting));
+    if shape == InspectorMaskShapeKind::Path {
+        let modes = AnchorSelection::ALL
+            .into_iter()
+            .map(|mode| {
+                let selected = settings.selection == mode;
+                MenuItem::new(
+                    localizer.text(mode.message_id()),
+                    (!selected).then(|| action(MaskEditorSetting::Selection(mode))),
+                )
+                .checked(selected)
+            })
+            .collect();
+        section = section
+            .with_row(PropertyRow::new(
+                localizer.text("mask-editor-anchor-selection"),
+                Box::new(Dropdown::new(
+                    localizer.text(settings.selection.message_id()),
+                    modes,
+                )),
+            ))
+            .with_row(PropertyRow::new(
+                localizer.text("mask-editor-viewer"),
+                Box::new(Label::new(localizer.text("mask-editor-shift-drag-hint")).muted()),
+            ))
+            .with_row(PropertyRow::new(
+                "",
+                Box::new(Label::new(localizer.text("mask-insert-point-hint")).muted()),
+            ));
+    }
+
+    let colors = OverlayColor::ALL
+        .into_iter()
+        .map(|color| {
+            let selected = settings.color == color;
+            MenuItem::new(
+                localizer.text(color.message_id()),
+                (!selected).then(|| action(MaskEditorSetting::Color(color))),
+            )
+            .checked(selected)
+        })
+        .collect();
+    section
+        .with_row(PropertyRow::new(
+            localizer.text("mask-editor-overlay-color"),
+            Box::new(Dropdown::new(
+                localizer.text(settings.color.message_id()),
+                colors,
+            )),
+        ))
+        .with_row(PropertyRow::new(
+            localizer.text("mask-editor-fill-opacity"),
+            Box::new(
+                NumberInput::new(i64::from(settings.fill_opacity), 0, 100)
+                    .with_step(1)
+                    .on_change(move |value| action(MaskEditorSetting::FillOpacity(value as u8))),
+            ),
+        ))
+        .with_row(PropertyRow::new(
+            localizer.text("mask-editor-overlay-outline"),
+            Box::new(
+                Checkbox::new(localizer.text("mask-editor-show-outline"), settings.outline)
+                    .on_change(move |outline| action(MaskEditorSetting::Outline(outline))),
+            ),
+        ))
+}
+
+pub(super) fn mask_participation_control(
+    localizer: &Localizer,
+    mask: &InspectorMaskModel,
+    selection: Option<SelectedClipRef>,
+    can_edit: bool,
+) -> Dropdown {
+    let message_id = |participation| match participation {
+        MaskParticipation::ClipCoverage => "mask-participation-clip-coverage",
+        MaskParticipation::EffectOnly => "mask-participation-effect-only",
+    };
+    let items = [
+        MaskParticipation::ClipCoverage,
+        MaskParticipation::EffectOnly,
+    ]
+    .into_iter()
+    .map(|participation| {
+        let selected = participation == mask.participation;
+        let action = selection.filter(|_| !selected).map(|selection| {
+            visual_mask_set_participation_action(VisualMaskSetParticipationPayload {
+                clip_id: selection.clip_id,
+                mask_id: mask.mask_id,
+                participation,
+            })
+        });
+        MenuItem::new(localizer.text(message_id(participation)), action).checked(selected)
+    })
+    .collect();
+    Dropdown::new(localizer.text(message_id(mask.participation)), items)
+        .enabled(can_edit && selection.is_some())
+}
+
 pub(super) fn inspector_mask_locked_action(
     selection: Option<SelectedClipRef>,
     mask_id: MaskId,
@@ -2344,8 +2562,9 @@ pub(super) fn effect_property_row(
     can_edit: bool,
     selection: Option<SelectedClipRef>,
     effect_id: EffectId,
+    masks: &[InspectorMaskModel],
 ) -> PropertyRow {
-    let row = inspector_property_row(
+    let row = inspector_property_row_with_masks(
         localizer,
         property,
         can_edit && property.is_enabled(),
@@ -2355,6 +2574,7 @@ pub(super) fn effect_property_row(
             parameter: property.address.clone(),
         }),
         property.numeric_curve.as_ref().map(|curve| curve.current_keyframe_id.is_some()),
+        masks,
     );
     if let Some(selection) = selection {
         row.with_key(effect_parameter_row_key(
@@ -2387,11 +2607,19 @@ pub(crate) fn replace_inspector_effect_parameter_rows(
     can_edit: bool,
     selection: SelectedClipRef,
     effect: EffectId,
+    masks: &[InspectorMaskModel],
 ) -> bool {
     find_property_panel(widget, &mut |panel| {
         let key = effect_parameter_row_key(selection.clip_id, effect, property, "value");
         if panel.replace_row_control(&key, || {
-            effect_property_row(localizer, property, can_edit, Some(selection), effect)
+            effect_property_row(
+                localizer,
+                property,
+                can_edit,
+                Some(selection),
+                effect,
+                masks,
+            )
         }) {
             if let Some(curve) =
                 effect_curve_property_row(localizer, property, can_edit, Some(selection), effect)

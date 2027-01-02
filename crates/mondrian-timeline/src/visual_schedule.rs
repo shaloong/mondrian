@@ -4,6 +4,7 @@
 //! module compiles that validated state into interval indexes so repeated
 //! Preview and Export evaluation does not scan every placement on every frame.
 
+use crate::clip::{Clip, ClipSourceTimeMap};
 use crate::sequence::{
     flat_video_transition_definition_snapshot, flatten_visual_clip_with_effect_snapshots,
     flatten_visual_transition_with_effect_snapshots, validate_video_transition, Sequence,
@@ -15,8 +16,10 @@ use mondrian_core::timeline_data::{
     RenderPlanSource, TimelineClipEndpointContext, TimelineClipExecutionRef,
 };
 use mondrian_core::{
-    AssetId, ClipId, MondrianError, Rational, Result, SequenceId, SequenceRevision, TimelineTime,
-    TimelineTimeRange, VideoTransitionId, WorkingColorSpace,
+    AssetId, AudioSourceComponentId, ClipId, MondrianError, Rational, Result, SequenceId,
+    SequenceRevision, SourceSampleTarget, SourceSamplingBoundary, TimelineTime, TimelineTimeRange,
+    TitleAssetMetadata, TitleSoundTimecodeSample, TrackId, VideoTransitionId, VisualSourceRetime,
+    VisualSourceTimeError, VisualSourceTimeSample, WorkingColorSpace,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -121,16 +124,17 @@ impl PreparedVisualScheduleQueryDiagnostics {
 
 /// Immutable Sequence visual execution index shared by Preview and Export.
 ///
-/// The schedule retains only video Tracks and visual Transitions. Audio,
-/// navigation, Project color-engine state, and consumer scheduling policy do
-/// not enter it. Dynamic Clip properties are still evaluated at the requested
-/// exact Sequence time after the interval index selects the active author
-/// entities.
+/// The schedule retains video Tracks and visual Transitions, plus compact
+/// audio placement facts for Tracks requested by Sound Timecode titles.
+/// Dynamic Clip properties are evaluated only after interval selection.
 pub struct PreparedVisualSchedule {
     key: PreparedVisualScheduleKey,
     time_base: Rational,
+    resolution: mondrian_core::Resolution,
+    timeline_display: mondrian_core::TimelineDisplaySettings,
     working_color_space: WorkingColorSpace,
     auto_tone_map_media: bool,
+    sound_timecode_tracks: Vec<PreparedSoundTimecodeTrack>,
     tracks: Vec<PreparedVisualTrack>,
     active_tracks: IntervalIndex<usize>,
     clip_locations: HashMap<ClipId, PreparedVisualClipLocation>,
@@ -492,10 +496,16 @@ impl PreparedVisualSchedule {
         Ok(Self {
             key: PreparedVisualScheduleKey::for_sequence(sequence),
             time_base: sequence.time_base(),
+            resolution: sequence.settings.resolution,
+            timeline_display: sequence.settings.timeline_display,
             working_color_space: sequence.settings.color.working_color_space,
             auto_tone_map_media: sequence.settings.color.input.auto_tone_map_media,
             active_tracks,
             clip_locations,
+            sound_timecode_tracks: sequence
+                .sound_timecode_tracks()
+                .map(PreparedSoundTimecodeTrack::compile)
+                .collect::<Result<_>>()?,
             diagnostics: PreparedVisualScheduleDiagnostics {
                 sequence_id: sequence.id,
                 revision: sequence.revision,
@@ -516,6 +526,42 @@ impl PreparedVisualSchedule {
     /// Exact author revision compiled by this schedule.
     pub const fn revision(&self) -> SequenceRevision {
         self.key.revision
+    }
+
+    /// Sound metadata evidence reachable on the selected audio Track(s) over
+    /// one inclusive Sequence window, or all placements for unbounded history.
+    /// No audio essence is needed.
+    pub fn sound_timecode_dependencies(
+        &self,
+        track_id: Option<TrackId>,
+        window: Option<(TimelineTime, TimelineTime)>,
+    ) -> impl Iterator<Item = (AssetId, AudioSourceComponentId)> + '_ {
+        self.sound_timecode_tracks
+            .iter()
+            .filter(move |track| track_id.is_none_or(|id| track.id == id))
+            .flat_map(move |track| {
+                let indices = match window {
+                    Some((first, last)) => track.intervals.query_range(first, last).values,
+                    None => (0..track.clips.len()).collect(),
+                };
+                indices.into_iter().flat_map(|index| {
+                    let clip = &track.clips[index];
+                    clip.components.iter().copied().map(|id| (clip.asset, id))
+                })
+            })
+    }
+
+    /// Conservative heap estimate for the compact audio title index.
+    pub fn sound_timecode_retained_bytes(&self) -> usize {
+        self.sound_timecode_tracks.iter().fold(0usize, |bytes, track| {
+            bytes
+                .saturating_add(std::mem::size_of::<PreparedSoundTimecodeTrack>() + 64)
+                .saturating_add(track.clips.iter().fold(0usize, |bytes, clip| {
+                    bytes
+                        .saturating_add(std::mem::size_of::<PreparedSoundTimecodeClip>() + 256)
+                        .saturating_add(std::mem::size_of_val(clip.components.as_ref()))
+                }))
+        })
     }
 
     /// Return immutable preparation facts.
@@ -565,6 +611,223 @@ impl PreparedVisualSchedule {
     pub fn clip_content(&self, placement: TimelineClipExecutionRef) -> Result<&ClipContent> {
         let (track_index, clip_index) = self.clip_location(placement)?;
         Ok(&self.tracks[track_index].track.clips[clip_index].content)
+    }
+
+    /// Frozen author stack for pre-raster source sampling at arbitrary clip times.
+    pub fn clip_effect_stack(
+        &self,
+        placement: TimelineClipExecutionRef,
+    ) -> Result<&[mondrian_core::effect_data::EffectNode]> {
+        let (track_index, clip_index) = self.clip_location(placement)?;
+        Ok(&self.tracks[track_index].clip_effects[clip_index])
+    }
+
+    /// Visible, half-open Clip author range. Transition handles do not change
+    /// the trim origin used by consumers that select windows on the Clip grid.
+    pub fn clip_effect_input_author_range(
+        &self,
+        placement: TimelineClipExecutionRef,
+    ) -> Result<TimelineTimeRange> {
+        let (track_index, clip_index) = self.clip_location(placement)?;
+        let clip = &self.tracks[track_index].track.clips[clip_index];
+        Ok(TimelineTimeRange::new(clip.clip_time_in, clip.duration)?)
+    }
+
+    /// Prove a same-Sequence picture Clip dependency in strict compositor order.
+    ///
+    /// Ordinary clips use the schedule's track and sorted clip indexes. A
+    /// Transition is emitted before ordinary clips on its track, so either
+    /// endpoint may only reference an earlier track.
+    pub fn admit_auxiliary_clip(
+        &self,
+        consumer: TimelineClipExecutionRef,
+        source_id: ClipId,
+    ) -> std::result::Result<PreparedAuxiliaryClipPlacement, AuxiliaryClipAdmissionError> {
+        self.admit_auxiliary_clip_source(source_id, Some(consumer))
+    }
+
+    /// Prove an independent Clip source for the final Timeline Grade.
+    pub fn admit_auxiliary_clip_for_grade(
+        &self,
+        source_id: ClipId,
+    ) -> std::result::Result<PreparedAuxiliaryClipPlacement, AuxiliaryClipAdmissionError> {
+        self.admit_auxiliary_clip_source(source_id, None)
+    }
+
+    fn admit_auxiliary_clip_source(
+        &self,
+        source_id: ClipId,
+        consumer: Option<TimelineClipExecutionRef>,
+    ) -> std::result::Result<PreparedAuxiliaryClipPlacement, AuxiliaryClipAdmissionError> {
+        let consumer = consumer
+            .map(|placement| self.clip_location(placement).map(|location| (placement, location)))
+            .transpose()
+            .map_err(AuxiliaryClipAdmissionError::InvalidConsumer)?;
+        let source = self
+            .clip_locations
+            .get(&source_id)
+            .map(|location| (location.track_index, location.clip_index))
+            .ok_or(AuxiliaryClipAdmissionError::Unavailable { clip_id: source_id })?;
+        if let Some((consumer, consumer_location)) = consumer {
+            let earlier = match consumer.endpoint {
+                TimelineClipEndpointContext::Ordinary => source < consumer_location,
+                TimelineClipEndpointContext::TransitionLeft { .. }
+                | TimelineClipEndpointContext::TransitionRight { .. } => {
+                    source.0 < consumer_location.0
+                }
+            };
+            if !earlier {
+                return Err(AuxiliaryClipAdmissionError::NotEarlier {
+                    clip_id: source_id,
+                    consumer_id: consumer.clip_id,
+                });
+            }
+        }
+        let track = &self.tracks[source.0].track;
+        let clip = &track.clips[source.1];
+        if clip.is_disabled || !track.is_visible || track.is_muted {
+            return Err(AuxiliaryClipAdmissionError::Unavailable { clip_id: source_id });
+        }
+        if matches!(clip.content, ClipContent::AdjustmentLayer { .. }) {
+            return Err(AuxiliaryClipAdmissionError::NotIndependent { clip_id: source_id });
+        }
+        let available = TimelineTimeRange::new(clip.position, clip.duration).map_err(|error| {
+            AuxiliaryClipAdmissionError::InvalidRange { clip_id: source_id, error }
+        })?;
+        Ok(PreparedAuxiliaryClipPlacement {
+            placement: TimelineClipExecutionRef {
+                sequence_id: self.key.sequence_id,
+                sequence_revision: self.key.revision,
+                clip_id: source_id,
+                clip_time: clip.clip_time_in,
+                endpoint: TimelineClipEndpointContext::Ordinary,
+            },
+            available,
+        })
+    }
+
+    /// Evaluate an admitted source at the consumer's retimed Sequence instant.
+    /// The source keeps its own Clip-local processing and media retime.
+    pub fn evaluate_auxiliary_clip(
+        &self,
+        consumer: TimelineClipExecutionRef,
+        source_id: ClipId,
+        retime: VisualSourceRetime,
+    ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
+        self.evaluate_auxiliary_clip_at(consumer, source_id, retime, consumer.clip_time)
+    }
+
+    /// Preserve the admitted placement, including its Transition endpoint,
+    /// while sampling a historical instant in the consumer's author clock.
+    pub fn evaluate_auxiliary_clip_at(
+        &self,
+        consumer: TimelineClipExecutionRef,
+        source_id: ClipId,
+        retime: VisualSourceRetime,
+        consumer_time: TimelineTime,
+    ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
+        let admitted = self.admit_auxiliary_clip(consumer, source_id)?;
+        let sequence_time = self
+            .clip_to_sequence_time(consumer, consumer_time)
+            .map_err(AuxiliaryClipAdmissionError::InvalidConsumer)?;
+        self.evaluate_admitted_auxiliary_clip(admitted, sequence_time, retime)
+    }
+
+    /// Sample an independent picture Clip for the final Timeline Grade.
+    /// The grade follows all tracks and supplies its own Sequence instant.
+    pub fn evaluate_auxiliary_clip_for_grade(
+        &self,
+        sequence_time: TimelineTime,
+        source_id: ClipId,
+        retime: VisualSourceRetime,
+    ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
+        let admitted = self.admit_auxiliary_clip_for_grade(source_id)?;
+        self.evaluate_admitted_auxiliary_clip(admitted, sequence_time, retime)
+    }
+
+    /// Sample the original picture of an exact Clip occurrence at another time.
+    ///
+    /// The renderer still has to prove which part of the Effect stack enters
+    /// the consumer. This address cannot be used as an authored Clip reference.
+    pub fn sample_clip_effect_input(
+        &self,
+        placement: TimelineClipExecutionRef,
+        retime: VisualSourceRetime,
+    ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
+        let admitted = self.admit_clip_effect_input(placement)?;
+        let sequence_time = self
+            .clip_to_sequence_time(placement, placement.clip_time)
+            .map_err(AuxiliaryClipAdmissionError::InvalidConsumer)?;
+        self.evaluate_admitted_auxiliary_clip(admitted, sequence_time, retime)
+    }
+
+    /// Prove the exact interval available to a historical input of this Clip.
+    pub fn admit_clip_effect_input(
+        &self,
+        placement: TimelineClipExecutionRef,
+    ) -> std::result::Result<PreparedAuxiliaryClipPlacement, AuxiliaryClipAdmissionError> {
+        let (track_index, clip_index) = self
+            .clip_location(placement)
+            .map_err(AuxiliaryClipAdmissionError::InvalidConsumer)?;
+        let track = &self.tracks[track_index];
+        let clip = &track.track.clips[clip_index];
+        if clip.is_disabled || !track.track.is_visible || track.track.is_muted {
+            return Err(AuxiliaryClipAdmissionError::Unavailable { clip_id: clip.id });
+        }
+        if matches!(clip.content, ClipContent::AdjustmentLayer { .. }) {
+            return Err(AuxiliaryClipAdmissionError::NotIndependent { clip_id: clip.id });
+        }
+        let mut start = clip.position;
+        let mut end = clip.end_position().map_err(AuxiliaryClipAdmissionError::Evaluation)?;
+        if let TimelineClipEndpointContext::TransitionLeft { transition_id }
+        | TimelineClipEndpointContext::TransitionRight { transition_id } = placement.endpoint
+        {
+            let transition = track
+                .transitions
+                .iter()
+                .find(|transition| transition.transition_id == transition_id)
+                .expect("the placement was validated against this transition");
+            start = start.min(transition.sequence_range.start);
+            end = end.max(transition.sequence_range.end().map_err(VisualSourceTimeError::from)?);
+        }
+        let available = end
+            .checked_sub(start)
+            .and_then(|duration| TimelineTimeRange::new(start, duration))
+            .map_err(|error| AuxiliaryClipAdmissionError::InvalidRange {
+                clip_id: clip.id,
+                error,
+            })?;
+        Ok(PreparedAuxiliaryClipPlacement { placement, available })
+    }
+
+    fn evaluate_admitted_auxiliary_clip(
+        &self,
+        admitted: PreparedAuxiliaryClipPlacement,
+        sequence_time: TimelineTime,
+        retime: VisualSourceRetime,
+    ) -> std::result::Result<PreparedAuxiliaryClipSample, AuxiliaryClipAdmissionError> {
+        let time = retime.sample(sequence_time, admitted.available)?;
+        let mut placement = admitted.placement;
+        let Some(target) = time.source_sample else {
+            return Ok(PreparedAuxiliaryClipSample { placement, time, source: None });
+        };
+        let frame_rate = Rational::new(self.time_base.den, self.time_base.num);
+        let sample_time = admitted.sample_time(target, frame_rate)?;
+        let (track_index, clip_index) =
+            self.clip_location(placement).map_err(AuxiliaryClipAdmissionError::Evaluation)?;
+        let track = &self.tracks[track_index];
+        let source = flatten_visual_clip_with_effect_snapshots(
+            &track.track.clips[clip_index],
+            &track.track,
+            track.track_index,
+            track.track.evaluate_opacity(sample_time).clamp(0.0, 1.0),
+            sample_time,
+            Arc::clone(&track.clip_effects[clip_index]),
+            Arc::clone(&track.clip_masks[clip_index]),
+        )
+        .map_err(AuxiliaryClipAdmissionError::Evaluation)?;
+        placement.clip_time = source.clip_time;
+        Ok(PreparedAuxiliaryClipSample { placement, time, source: Some(source) })
     }
 
     /// Borrow image connection intent from the same frozen author snapshot as
@@ -935,8 +1198,7 @@ impl PreparedVisualSchedule {
     ///
     /// The proof fails closed for gaps, overlaps, Transitions, generated or
     /// nested content, retiming, interpretation overrides, non-identity
-    /// Transform/Opacity/Blend state, and enabled Effects or Masks. Disabled
-    /// author state is ignored exactly as it is by ordinary visual execution.
+    /// Transform/Opacity/Blend state, enabled Effects, and active clip coverage.
     pub fn source_identity(
         &self,
         range: TimelineTimeRange,
@@ -991,7 +1253,7 @@ impl PreparedVisualSchedule {
             || track.track.opacity.static_value()
                 != &mondrian_core::automation::PropertyValue::Float(1.0)
             || track.clip_effects[clip_index].iter().any(|effect| effect.is_enabled)
-            || track.clip_masks[clip_index].iter().any(|mask| mask.enabled)
+            || track.clip_masks[clip_index].iter().any(|mask| mask.applies_clip_coverage())
         {
             return Ok(None);
         }
@@ -1003,7 +1265,231 @@ impl PreparedVisualSchedule {
     }
 }
 
+/// Admitted source placement and its half-open Sequence-time interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedAuxiliaryClipPlacement {
+    placement: TimelineClipExecutionRef,
+    available: TimelineTimeRange,
+}
+
+/// Exact result of sampling an independent auxiliary Clip.
+#[derive(Debug, Clone)]
+pub struct PreparedAuxiliaryClipSample {
+    placement: TimelineClipExecutionRef,
+    time: VisualSourceTimeSample,
+    source: Option<FlatActiveClip>,
+}
+
+impl PreparedAuxiliaryClipSample {
+    /// Canonical source Clip placement and selected author time.
+    pub const fn placement(&self) -> TimelineClipExecutionRef {
+        self.placement
+    }
+
+    /// Exact request and boundary decision before lowering onto the visual grid.
+    pub const fn time(&self) -> VisualSourceTimeSample {
+        self.time
+    }
+
+    /// Frozen visual input. None is an explicit transparent boundary result.
+    pub const fn source(&self) -> Option<&FlatActiveClip> {
+        self.source.as_ref()
+    }
+}
+
+impl PreparedAuxiliaryClipPlacement {
+    /// Canonical placement with the Clip-local author time at its in-edge.
+    pub const fn placement(self) -> TimelineClipExecutionRef {
+        self.placement
+    }
+
+    /// Visible placement interval before auxiliary retime is applied.
+    pub const fn available(self) -> TimelineTimeRange {
+        self.available
+    }
+
+    /// Lower one target within this Clip interval using the same strict
+    /// predecessor rule as standalone Clip materialization.
+    pub fn sample_time(
+        self,
+        target: SourceSampleTarget,
+        frame_rate: Rational,
+    ) -> std::result::Result<TimelineTime, VisualSourceTimeError> {
+        Ok(project_clip_sample_time(
+            target,
+            frame_rate,
+            self.available.start,
+        )?)
+    }
+}
+
+pub(crate) fn project_clip_sample_time(
+    target: SourceSampleTarget,
+    frame_rate: Rational,
+    in_edge: TimelineTime,
+) -> Result<TimelineTime, mondrian_core::TimelineTimeError> {
+    Ok(match target.boundary() {
+        SourceSamplingBoundary::Covering => target.time(),
+        SourceSamplingBoundary::StrictPredecessor => {
+            let position = target.to_frame_position(frame_rate)?;
+            // A Clip can be shorter than a grid cell and retain its in-edge.
+            TimelineTime::from_frame_position(position)?.max(in_edge)
+        }
+    })
+}
+
+/// Reason a Clip reference cannot be resolved against this visual schedule.
+#[derive(Debug, thiserror::Error)]
+pub enum AuxiliaryClipAdmissionError {
+    /// The consumer has an invalid or stale placement proof.
+    #[error("invalid auxiliary consumer placement: {0}")]
+    InvalidConsumer(MondrianError),
+    /// The source is absent or currently disabled, hidden, or muted.
+    #[error("auxiliary Clip {clip_id} is unavailable")]
+    Unavailable {
+        /// Authored source Clip identity.
+        clip_id: ClipId,
+    },
+    /// Source must be strictly earlier than the consumer.
+    #[error("auxiliary Clip {clip_id} must precede its consumer {consumer_id}")]
+    NotEarlier {
+        /// Authored source Clip identity.
+        clip_id: ClipId,
+        /// Exact consumer Clip identity.
+        consumer_id: ClipId,
+    },
+    /// An adjustment layer has no independent picture output.
+    #[error("auxiliary Clip {clip_id} has no independent picture output")]
+    NotIndependent {
+        /// Authored source Clip identity.
+        clip_id: ClipId,
+    },
+    /// Source's frozen interval is not representable.
+    #[error("invalid auxiliary Clip {clip_id} interval: {error}")]
+    InvalidRange {
+        /// Authored source Clip identity.
+        clip_id: ClipId,
+        /// Exact time contract failure.
+        error: mondrian_core::TimelineTimeError,
+    },
+    /// The authored source retime or exact grid projection is invalid.
+    #[error(transparent)]
+    Time(#[from] VisualSourceTimeError),
+    /// The frozen source failed visual evaluation.
+    #[error("auxiliary Clip evaluation failed: {0}")]
+    Evaluation(MondrianError),
+}
+
+impl PreparedVisualSchedule {
+    fn first_title_source_at<'a, T>(
+        &'a self,
+        time: TimelineTime,
+        track_id: Option<TrackId>,
+        mut sample: impl FnMut(&'a Clip) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut track_indices = self.active_tracks.query(time).values;
+        track_indices.sort_unstable();
+        for index in track_indices.into_iter().rev() {
+            let prepared = &self.tracks[index];
+            if !prepared.track.is_visible
+                || prepared.track.is_muted
+                || track_id.is_some_and(|id| prepared.track.id != id)
+            {
+                continue;
+            }
+            // Use Clip placement intervals directly. A dissolve uses both endpoint
+            // pictures but editorial metadata follows the half-open cut.
+            let mut clips = prepared.clip_intervals.query(time).values;
+            clips.sort_unstable();
+            for clip in clips.into_iter().rev() {
+                if let Some(value) = sample(&prepared.track.clips[clip])? {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl RenderPlanSource for PreparedVisualSchedule {
+    fn source_resolution(&self) -> mondrian_core::Resolution {
+        self.resolution
+    }
+
+    fn title_clip_info_at<'a>(
+        &'a self,
+        time: TimelineTime,
+        info: mondrian_core::TitleClipInfo,
+        title_assets: Option<&'a mondrian_core::TitleAssetMetadata>,
+    ) -> Result<Option<&'a str>> {
+        self.first_title_source_at(time, info.track_id, |clip| {
+            Ok(clip.clip_info_label(info.field, title_assets))
+        })
+    }
+
+    fn metadata_source_timecode_at(
+        &self,
+        time: TimelineTime,
+        track: Option<TrackId>,
+    ) -> Result<Option<mondrian_core::TitleMediaTimecodeSample>> {
+        self.first_title_source_at(time, track, |clip| {
+            clip.sample_metadata_source_timecode(
+                time,
+                Rational::new(self.time_base.den, self.time_base.num),
+            )
+        })
+    }
+
+    fn metadata_sound_timecode_at(
+        &self,
+        time: TimelineTime,
+        track_id: Option<TrackId>,
+        title_assets: &TitleAssetMetadata,
+    ) -> Result<Option<TitleSoundTimecodeSample>> {
+        for track in self
+            .sound_timecode_tracks
+            .iter()
+            .filter(|track| track_id.is_none_or(|id| track.id == id))
+        {
+            let mut clips = track.intervals.query(time).values;
+            clips.sort_unstable();
+            for index in clips.into_iter().rev() {
+                let clip = &track.clips[index];
+                if let Some(asset) = title_assets.get(&clip.asset)
+                    && let Some(recording) =
+                        clip.components.iter().find_map(|id| asset.sound_timecodes.get(id))
+                {
+                    return Ok(Some(TitleSoundTimecodeSample {
+                        recording: *recording,
+                        source: clip.source_map.sample(time.checked_sub(clip.position)?)?,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn source_timeline_display(&self) -> mondrian_core::TimelineDisplaySettings {
+        self.timeline_display
+    }
+
+    fn sample_title_media_timecode(
+        &self,
+        clip_id: ClipId,
+        sequence_time: TimelineTime,
+        retime: VisualSourceRetime,
+    ) -> Result<Option<mondrian_core::TitleMediaTimecodeSample>> {
+        let location = self.clip_locations.get(&clip_id).ok_or_else(|| {
+            crate::clip::title_media_source_error(clip_id, "Clip is not in this Sequence")
+        })?;
+        self.tracks[location.track_index].track.clips[location.clip_index]
+            .sample_title_media_timecode(
+                sequence_time,
+                Rational::new(self.time_base.den, self.time_base.num),
+                retime,
+            )
+    }
+
     fn flat_visual_items_at(&self, time: TimelineTime) -> Result<Vec<FlatVisualItem>> {
         self.flat_visual_items_at_with_diagnostics(time).map(|(items, _)| items)
     }
@@ -1026,6 +1512,51 @@ impl RenderPlanSource for PreparedVisualSchedule {
 
     fn auto_tone_map_media(&self) -> bool {
         self.auto_tone_map_media
+    }
+}
+
+struct PreparedSoundTimecodeClip {
+    position: TimelineTime,
+    asset: AssetId,
+    source_map: ClipSourceTimeMap,
+    components: Box<[AudioSourceComponentId]>,
+}
+
+struct PreparedSoundTimecodeTrack {
+    id: TrackId,
+    clips: Vec<PreparedSoundTimecodeClip>,
+    intervals: IntervalIndex<usize>,
+}
+
+impl PreparedSoundTimecodeTrack {
+    fn compile(track: &Track) -> Result<Self> {
+        let mut clips = Vec::new();
+        let mut intervals = Vec::new();
+        for clip in track.clips.iter().filter(|clip| !clip.is_disabled) {
+            let Some(asset) = clip.content.media_asset_id() else {
+                continue;
+            };
+            let components: Box<[_]> = clip.sound_timecode_components().collect();
+            if components.is_empty() {
+                continue;
+            }
+            intervals.push(IntervalEntry {
+                start: clip.position,
+                end: clip.end_position()?,
+                value: clips.len(),
+            });
+            clips.push(PreparedSoundTimecodeClip {
+                position: clip.position,
+                asset,
+                source_map: clip.source_time_map().clone(),
+                components,
+            });
+        }
+        Ok(Self {
+            id: track.id,
+            clips,
+            intervals: IntervalIndex::new(intervals),
+        })
     }
 }
 
@@ -1610,6 +2141,138 @@ mod tests {
         .expect("valid deterministic solid Clip");
         clip.id = ClipId(Uuid::from_u128(id));
         clip
+    }
+
+    #[test]
+    fn auxiliary_clip_uses_frozen_compositor_order_and_half_open_placement() {
+        use mondrian_core::{SourceSampleTarget, VisualSourceBoundary};
+
+        let mut sequence = Sequence::new("auxiliary ordering");
+        sequence.settings.frame_rate = Rational::FPS_25;
+        let source = solid_clip(901, 910, 0x11_22_33, 2, 8);
+        let consumer = solid_clip(902, 911, 0x55_66_77, 0, 20);
+        let source_id = source.id;
+        let consumer_id = consumer.id;
+        sequence.video_tracks.clear();
+        let mut earlier = Track::new_video("V1 source");
+        earlier.add_clip(source).unwrap();
+        let mut later = Track::new_video("V2 consumer");
+        later.add_clip(consumer).unwrap();
+        sequence.video_tracks.push(earlier);
+        sequence.video_tracks.push(later);
+
+        let owner = TimelineClipExecutionRef {
+            sequence_id: sequence.id,
+            sequence_revision: sequence.revision,
+            clip_id: consumer_id,
+            clip_time: tt(5),
+            endpoint: TimelineClipEndpointContext::Ordinary,
+        };
+        let original = PreparedVisualSchedule::compile(&sequence).unwrap();
+        let admitted = original.admit_auxiliary_clip(owner, source_id).unwrap();
+        assert_eq!(admitted.placement().clip_id, source_id);
+        assert_eq!(
+            admitted.available(),
+            TimelineTimeRange::new(tt(2), tt(8)).unwrap()
+        );
+        assert_eq!(
+            VisualSourceRetime::default()
+                .sample(tt(10), admitted.available())
+                .unwrap()
+                .source_sample,
+            Some(SourceSampleTarget::strict_predecessor(tt(10))),
+        );
+        let interior = original
+            .evaluate_auxiliary_clip(
+                owner,
+                source_id,
+                VisualSourceRetime {
+                    time_offset: tt(1),
+                    mode: VisualSourceBoundary::Clamp,
+                },
+            )
+            .unwrap();
+        assert_eq!(interior.time.requested_time, tt(6));
+        assert_eq!(interior.placement.clip_time, tt(4));
+        assert_eq!(
+            interior.source.unwrap().source_sample,
+            SourceSampleTarget::covering(tt(4))
+        );
+
+        // Historical solvers sample a second clock. Never replace the owner
+        // placement or round its exact instant before applying source retime.
+        let at = tt(3).checked_add(TimelineTime::new(1, 120).unwrap()).unwrap();
+        let historical = original
+            .evaluate_auxiliary_clip_at(
+                owner,
+                source_id,
+                VisualSourceRetime {
+                    time_offset: tt(1),
+                    mode: VisualSourceBoundary::Clamp,
+                },
+                at,
+            )
+            .unwrap();
+        assert_eq!(
+            historical.time.requested_time,
+            at.checked_add(tt(1)).unwrap()
+        );
+        assert_eq!(historical.placement.clip_id, source_id);
+        assert_eq!(owner.clip_time, tt(5));
+        let before = original
+            .evaluate_auxiliary_clip_at(
+                owner,
+                source_id,
+                VisualSourceRetime {
+                    time_offset: TimelineTime::ZERO,
+                    mode: VisualSourceBoundary::Transparent,
+                },
+                TimelineTime::ZERO,
+            )
+            .unwrap();
+        assert!(before.source.is_none());
+
+        let edge = VisualSourceRetime {
+            time_offset: tt(5),
+            mode: VisualSourceBoundary::Clamp,
+        };
+        let clamped = original.evaluate_auxiliary_clip(owner, source_id, edge).unwrap();
+        assert!(clamped.time.out_of_range);
+        assert_eq!(clamped.placement.clip_time, tt(7));
+        let transparent = original
+            .evaluate_auxiliary_clip(
+                owner,
+                source_id,
+                VisualSourceRetime { mode: VisualSourceBoundary::Transparent, ..edge },
+            )
+            .unwrap();
+        assert!(transparent.time.out_of_range);
+        assert!(transparent.source.is_none());
+        assert!(matches!(
+            original.admit_auxiliary_clip(owner, consumer_id),
+            Err(AuxiliaryClipAdmissionError::NotEarlier { .. })
+        ));
+        sequence.video_tracks.swap(0, 1);
+        sequence.revision = sequence.revision.checked_next().unwrap();
+        let moved = PreparedVisualSchedule::compile(&sequence).unwrap();
+        assert!(matches!(
+            moved.evaluate_auxiliary_clip_at(owner, source_id, VisualSourceRetime::default(), at),
+            Err(AuxiliaryClipAdmissionError::InvalidConsumer(_))
+        ));
+        assert!(matches!(
+            moved.admit_auxiliary_clip(owner, source_id),
+            Err(AuxiliaryClipAdmissionError::InvalidConsumer(_))
+        ));
+        let moved_owner =
+            TimelineClipExecutionRef { sequence_revision: sequence.revision, ..owner };
+        assert!(matches!(
+            moved.admit_auxiliary_clip(moved_owner, source_id),
+            Err(AuxiliaryClipAdmissionError::NotEarlier { .. })
+        ));
+        assert_eq!(
+            original.admit_auxiliary_clip(owner, source_id).unwrap(),
+            admitted
+        );
     }
 
     fn rich_visual_sequence() -> Sequence {
@@ -2750,6 +3413,30 @@ mod tests {
                 source_range: TimelineTimeRange::new(tt(10), tt(40)).expect("source range"),
             })
         );
+    }
+
+    #[test]
+    fn source_identity_allows_effect_only_mask_geometry_without_a_consumer() {
+        use mondrian_core::mask_data::MaskParticipation;
+        let (mut sequence, _) = source_identity_sequence();
+        let range = TimelineTimeRange::new(tt(20), tt(40)).unwrap();
+        let identity = |sequence: &Sequence| {
+            PreparedVisualSchedule::compile(sequence)
+                .unwrap()
+                .source_identity(range)
+                .unwrap()
+        };
+        let unprocessed = identity(&sequence).expect("source identity");
+        let mut mask = MaskComponent::new("Geometry".into(), MaskEvaluation::default());
+        mask.participation = MaskParticipation::EffectOnly;
+        let mask_id = sequence.video_tracks[0].clips[0].add_mask_component(mask);
+        assert_eq!(identity(&sequence), Some(unprocessed));
+
+        let clip = &mut sequence.video_tracks[0].clips[0];
+        assert!(clip.set_mask_participation(mask_id, MaskParticipation::ClipCoverage).unwrap());
+        assert_eq!(identity(&sequence), None);
+        sequence.video_tracks[0].clips[0].set_mask_enabled(mask_id, false).unwrap();
+        assert_eq!(identity(&sequence), Some(unprocessed));
     }
 
     #[test]

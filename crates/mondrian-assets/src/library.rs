@@ -171,11 +171,28 @@ impl AssetRecord {
         &self,
         component_id: AudioSourceComponentId,
     ) -> Option<AudioSourceSelection> {
+        let (stream, fingerprint) = self.admitted_audio_stream(component_id)?;
+        Some(AudioSourceSelection::from_stream(stream, fingerprint))
+    }
+
+    /// Match a recording clock to the Asset revision and stable Component ID.
+    pub fn admitted_audio_source_timecode(
+        &self,
+        component_id: AudioSourceComponentId,
+    ) -> Option<mondrian_core::AudioSourceTimecode> {
+        let (stream, _) = self.admitted_audio_stream(component_id)?;
+        stream.source_timecode
+    }
+
+    fn admitted_audio_stream(
+        &self,
+        component_id: AudioSourceComponentId,
+    ) -> Option<(&mondrian_core::AudioStreamInfo, MediaFileFingerprint)> {
         let fingerprint = self.source_fingerprint()?;
         let probe = self.media_probe()?;
         let stream =
             self.audio_components.resolve_current(component_id, probe, fingerprint).ok()?;
-        Some(AudioSourceSelection::from_stream(stream, fingerprint))
+        Some((stream, fingerprint))
     }
 
     /// Whether this file Asset requires a fresh probe before execution.
@@ -1182,6 +1199,78 @@ impl AssetLibrary {
         Ok(result)
     }
 
+    /// Freeze file-backed title labels under the same lock as the Library revision.
+    /// Retired members can still be referenced by timelines.
+    pub fn capture_title_asset_metadata(
+        &self,
+        include_video_streams: bool,
+        include_sound_timecodes: bool,
+    ) -> Result<(u64, mondrian_core::TitleAssetMetadata)> {
+        let db = self.db.lock();
+        let revision = connection_revision(&db)?;
+        let read = || -> rusqlite::Result<_> {
+            let mut statement = db.prepare(
+                "SELECT id, name, path FROM assets WHERE asset_type IN ('video', 'still_image')",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let id = Uuid::parse_str(&id).map(AssetId).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                let name: String = row.get(1)?;
+                let path: String = row.get(2)?;
+                Ok((
+                    id,
+                    mondrian_core::TitleAssetNames::from_source(Some(&name), Path::new(&path)),
+                ))
+            })?;
+            let mut names: mondrian_core::TitleAssetMetadata =
+                rows.collect::<rusqlite::Result<_>>()?;
+            if include_video_streams || include_sound_timecodes {
+                let mut sources = db.prepare(
+                    "SELECT id, name, asset_type, path, folder_id, metadata, created_at, updated_at
+                     , interpretation, audio_components, source_fingerprint, retired_at
+                     FROM assets WHERE asset_type = 'video' OR (?1 AND asset_type = 'audio')",
+                )?;
+                for asset in sources.query_map([include_sound_timecodes], parse_asset_row)? {
+                    let asset = asset?;
+                    if include_video_streams
+                        && let Some(video) = asset.media_probe().and_then(MediaInfo::primary_video)
+                        && let Some(labels) = names.get_mut(&asset.id)
+                    {
+                        labels.set_video_stream(video);
+                    }
+                    if include_sound_timecodes && let Some(path) = asset.file_path() {
+                        for component in &asset.audio_components.components {
+                            if let Some(timecode) =
+                                asset.admitted_audio_source_timecode(component.id)
+                            {
+                                names
+                                    .entry(asset.id)
+                                    .or_insert_with(|| {
+                                        mondrian_core::TitleAssetNames::from_source(
+                                            Some(&asset.name),
+                                            path,
+                                        )
+                                    })
+                                    .sound_timecodes
+                                    .insert(component.id, timecode);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(names)
+        };
+        let names =
+            read().map_err(|error| MondrianError::AssetDbError { reason: error.to_string() })?;
+        Ok((revision, names))
+    }
+
     /// Persist the user-selected interpretation for an asset.
     ///
     /// This stores only user intent. Automatic detection results remain in
@@ -1835,6 +1924,120 @@ mod tests {
     }
 
     #[test]
+    fn clip_info_title_metadata_freezes_names_and_keeps_retired_references() {
+        let library = open_test_library();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("camera-original.mov");
+        std::fs::write(&path, [0u8]).unwrap();
+        let id = commit_info(&library, &path, lightweight_video_info(&path));
+        let generated = library.create_solid_color_asset(Some("Generated")).unwrap();
+        library.rename_asset(id, "First library name").unwrap();
+        let (old_revision, frozen) = library.capture_title_asset_metadata(false, false).unwrap();
+        library.rename_asset(id, "Second library name").unwrap();
+        library.retire_assets(&[id]).unwrap();
+        let (current_revision, current) =
+            library.capture_title_asset_metadata(false, false).unwrap();
+        assert!(current_revision > old_revision);
+        assert_eq!(
+            frozen[&id].asset_name.as_deref(),
+            Some("First library name")
+        );
+        assert_eq!(
+            current[&id].asset_name.as_deref(),
+            Some("Second library name")
+        );
+        assert_eq!(
+            current[&id].file_name.as_deref(),
+            Some("camera-original.mov")
+        );
+        assert!(!current.contains_key(&generated));
+    }
+
+    #[test]
+    fn metadata_burn_in_frame_rates_follow_admitted_probe_revisions() {
+        let library = open_test_library();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moving.mov");
+        std::fs::write(&path, [0u8]).unwrap();
+        let mut info = lightweight_video_info(&path);
+        info.video_streams[0].frame_rate = mondrian_core::Rational::new(60_000, 2_002);
+        let id = commit_info(&library, &path, info.clone());
+        let (before, frozen) = library.capture_title_asset_metadata(true, false).unwrap();
+        assert_eq!(
+            frozen[&id].media_frame_rate.as_deref(),
+            Some("30000/1001 fps")
+        );
+        assert_eq!(
+            library.capture_title_asset_metadata(false, false).unwrap().1[&id].media_frame_rate,
+            None
+        );
+
+        info.video_streams[0].frame_rate_proven = false;
+        assert_eq!(commit_info(&library, &path, info), id);
+        let (after, current) = library.capture_title_asset_metadata(true, false).unwrap();
+        assert!(after > before);
+        assert_eq!(current[&id].media_frame_rate, None);
+        assert_eq!(
+            frozen[&id].media_frame_rate.as_deref(),
+            Some("30000/1001 fps")
+        );
+    }
+
+    #[test]
+    fn metadata_burn_in_video_fields_freeze_the_primary_encoded_grid_independent_of_rate() {
+        let library = open_test_library();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moving.mov");
+        std::fs::write(&path, [0u8]).unwrap();
+        let mut info = lightweight_video_info(&path);
+        let mut alternate = info.video_streams[0].clone();
+        alternate.index = 1;
+        alternate.codec = VideoCodec::Av1;
+        info.video_streams.push(alternate);
+        info.video_streams[0].width = 1080;
+        info.video_streams[0].height = 1920;
+        info.video_streams[0].frame_rate_proven = false;
+        info.video_streams[0].production.scene = Some("12A".to_owned().try_into().unwrap());
+        let id = commit_info(&library, &path, info.clone());
+        let (_, names_only) = library.capture_title_asset_metadata(false, false).unwrap();
+        assert_eq!(names_only[&id].video_codec, None);
+        assert_eq!(names_only[&id].encoded_resolution, None);
+        let (before, frozen) = library.capture_title_asset_metadata(true, false).unwrap();
+        assert_eq!(frozen[&id].media_frame_rate, None);
+        assert_eq!(frozen[&id].video_codec.as_deref(), Some("H.264"));
+        info.video_streams[0].production.scene = None;
+        info.video_streams[0].codec = VideoCodec::H265;
+        info.video_streams[0].width = 1920;
+        info.video_streams[0].height = 1080;
+        assert_eq!(commit_info(&library, &path, info.clone()), id);
+        let (after, current) = library.capture_title_asset_metadata(true, false).unwrap();
+        assert!(after > before);
+        assert_eq!(current[&id].video_codec.as_deref(), Some("H.265"));
+        assert_eq!(
+            frozen[&id].production.scene.as_ref().unwrap().as_str(),
+            "12A"
+        );
+        assert_eq!(current[&id].production.scene, None);
+        assert_eq!(
+            current[&id].encoded_resolution.as_deref(),
+            Some("1920 x 1080")
+        );
+        assert_eq!(
+            frozen[&id].encoded_resolution.as_deref(),
+            Some("1080 x 1920")
+        );
+
+        let mut cleared = current[&id].clone();
+        info.video_streams[0].height = 0;
+        for name in ["unknown", "None", "", "bad\ntitle", &"x".repeat(65)] {
+            info.video_streams[0].codec = VideoCodec::Other(name.to_owned());
+            cleared.set_video_stream(&info.video_streams[0]);
+            assert_eq!(cleared.video_codec, None);
+            assert_eq!(cleared.encoded_resolution, None);
+        }
+    }
+
+    #[test]
     fn unknown_persisted_asset_kind_fails_closed() {
         let library = open_test_library();
         let asset_id =
@@ -1954,6 +2157,8 @@ mod tests {
                 picture: Default::default(),
                 frame_rate: mondrian_core::types::Rational::FPS_30,
                 frame_rate_proven: true,
+                source_timecode: None,
+                production: Default::default(),
                 pixel_format: PixelFormat::Yuv420p,
                 pixel_format_proven: true,
                 color_range: DecodedVideoRange::Unknown,
@@ -1995,6 +2200,7 @@ mod tests {
             channel_layout: ChannelLayout::Stereo,
             bit_depth: 24,
             avg_bitrate: 256_000,
+            source_timecode: None,
         };
         MediaInfo {
             duration: Duration::from_secs(1),

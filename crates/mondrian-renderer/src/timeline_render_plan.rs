@@ -5,9 +5,16 @@ use mondrian_core::{
         RenderPlanSource, TimelineClipEndpointContext, TimelineClipExecutionRef,
     },
     types::{AssetId, BlendMode, Color, ColorSpace, FramePosition, Rational, SequenceId},
-    ColorEncodingSpec, EvaluatedBasicTitle, MondrianError, Result, TimelineTime, WorkingColorSpace,
+    ClipId, ColorEncodingSpec, EvaluatedBasicTitle, FrameRounding, MondrianError, Result,
+    SmpteCountingMode, TimelineDisplayFormat, TimelineTime, TitleClipInfo, TitleMetadataField,
+    TitleMetadataLine, TitleTimecode, TitleTimecodeSource, VisualSourceReference,
+    VisualSourceRetime, VisualSourceTimeSample, WorkingColorSpace,
 };
 use mondrian_effects::{CompiledEffectGraph, EffectExecutionSession};
+use mondrian_timeline::visual_schedule::{
+    AuxiliaryClipAdmissionError, PreparedAuxiliaryClipSample,
+};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::prepared_visual_program::{PreparedVisualProgram, TimelineRegisteredTransitionPlan};
@@ -199,10 +206,38 @@ impl TimelineRenderPlan {
     pub fn len(&self) -> usize {
         self.elements.len()
     }
+
+    /// Recover a file-backed placement's interpretation for any of its sample instants.
+    pub fn media_for_placement(
+        &self,
+        placement: TimelineClipExecutionRef,
+    ) -> Option<&TimelineMediaPlan> {
+        let matches_placement = |candidate: &TimelineMediaPlan| {
+            candidate.placement
+                == TimelineClipExecutionRef {
+                    clip_time: candidate.placement.clip_time,
+                    ..placement
+                }
+        };
+        self.elements.iter().find_map(|element| match element {
+            TimelineRenderPlanElement::Media(media) if matches_placement(media) => Some(media),
+            TimelineRenderPlanElement::CrossDissolve(transition) => {
+                [&transition.left, &transition.right].into_iter().find_map(|input| match input {
+                    TimelineTransitionInputPlan::Media(media) if matches_placement(media) => {
+                        Some(media)
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct TimelineMediaPlan {
+    /// Prepared even when motion replay emits identity on this frame.
+    pub analysis: Option<Arc<crate::clip_motion::AnalysisEvidence>>,
     /// Exact prepared placement and endpoint identity.
     pub placement: TimelineClipExecutionRef,
     pub asset_id: AssetId,
@@ -222,6 +257,45 @@ pub struct TimelineMediaPlan {
     pub frame_seed: i64,
     /// Whether to auto tone-map media to working color space.
     pub auto_tone_map: bool,
+}
+
+impl TimelineMediaPlan {
+    /// Select a fixed frame on the source's interpretation grid, independently
+    /// of the current Clip placement, source target, or retime direction.
+    ///
+    /// The caller supplies the already-admitted video stream and availability
+    /// from the same source revision. The decoder still owns PTS selection,
+    /// so a variable-rate source uses the grid as a time coordinate rather than
+    /// as an ordinal into decoded packets. Out-of-range or unproven samples
+    /// return `None`; they do not read another frame as a calibration substitute.
+    pub fn fixed_source_frame(
+        &self,
+        frame_index: u32,
+        stream: &mondrian_media::VideoStreamInfo,
+        available: mondrian_timeline::PictureSourceExtent,
+    ) -> std::result::Result<
+        Option<mondrian_core::SourceSampleTarget>,
+        mondrian_core::TimelineTimeError,
+    > {
+        use mondrian_core::SourceSampleTarget;
+        use mondrian_timeline::PictureSourceExtent;
+
+        let at_zero = SourceSampleTarget::covering(TimelineTime::ZERO);
+        let PictureSourceExtent::TimelineRange(range) = available else {
+            return Ok((frame_index == 0).then_some(at_zero));
+        };
+        if frame_index == 0 {
+            return Ok(range.contains(TimelineTime::ZERO)?.then_some(at_zero));
+        }
+        let inferred = stream.frame_rate_proven.then_some(stream.frame_rate);
+        let Some(rate) = self.frame_rate_override.or(inferred) else {
+            return Ok(None);
+        };
+        let position =
+            FramePosition::new(i64::from(frame_index), Rational::new(rate.den, rate.num));
+        let time = TimelineTime::from_frame_position(position)?;
+        Ok(range.contains(time)?.then_some(SourceSampleTarget::covering(time)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +338,8 @@ pub struct TimelineBasicTitlePlan {
     pub placement: TimelineClipExecutionRef,
     /// Typed title semantics evaluated at the Clip's exact visual author time.
     pub title: EvaluatedBasicTitle,
+    /// Optional Clip picture to exclude from the owner Sequence's composite.
+    original_media_to_hide: Option<ClipId>,
     /// Clip opacity evaluated at the same author time.
     pub opacity: f32,
     /// Clip blend mode used by ordinary Timeline compositing.
@@ -345,6 +421,123 @@ pub enum TimelineRenderPlanElement {
     RegisteredTransition(Box<TimelineRegisteredTransitionPlan>),
     /// Explicit full-composite grade; never masquerades as a Clip placement.
     TimelineGrade(TimelineGradePlan),
+}
+
+impl TimelineRenderPlanElement {
+    /// Visit compiled graphs in execution order with their exact consumer
+    /// occurrence. The Timeline Grade has no Clip placement.
+    pub fn visit_effect_graphs<E>(
+        &self,
+        mut visit: impl FnMut(
+            Option<TimelineClipExecutionRef>,
+            &Arc<CompiledEffectGraph>,
+        ) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        match self {
+            Self::Media(layer) => visit(Some(layer.placement), &layer.effect_graph),
+            Self::Adjustment(layer) => visit(Some(layer.placement), &layer.effect_graph),
+            Self::SolidColor(layer) => visit(Some(layer.placement), &layer.effect_graph),
+            Self::BasicTitle(layer) => visit(Some(layer.placement), &layer.effect_graph),
+            Self::NestedSequence(layer) => visit(Some(layer.placement), &layer.effect_graph),
+            Self::TimelineGrade(layer) => visit(None, &layer.effect_graph),
+            // Named producers resolve and evaluate their endpoint graphs on demand.
+            Self::RegisteredTransition(_) => Ok(()),
+            Self::CrossDissolve(transition) => {
+                for input in [&transition.left, &transition.right] {
+                    match input {
+                        TimelineTransitionInputPlan::Transparent => {}
+                        TimelineTransitionInputPlan::Media(layer) => {
+                            visit(Some(layer.placement), &layer.effect_graph)?
+                        }
+                        TimelineTransitionInputPlan::SolidColor(layer) => {
+                            visit(Some(layer.placement), &layer.effect_graph)?
+                        }
+                        TimelineTransitionInputPlan::BasicTitle(layer) => {
+                            visit(Some(layer.placement), &layer.effect_graph)?
+                        }
+                        TimelineTransitionInputPlan::NestedSequence(layer) => {
+                            visit(Some(layer.placement), &layer.effect_graph)?
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// One independent Clip raster requested by a different visual consumer.
+#[derive(Debug, Clone)]
+pub struct PreparedAuxiliaryClipSource {
+    /// Exact source occurrence at the selected Clip-local time.
+    pub placement: TimelineClipExecutionRef,
+    /// Boundary decision in the consumer's Sequence time domain.
+    pub time: VisualSourceTimeSample,
+    /// The source's own transform, interpretation and compiled processing.
+    /// None means transparent coverage.
+    pub element: Option<TimelineRenderPlanElement>,
+}
+
+/// Distinguishes inadmissible Clip addresses from failures evaluating a source.
+#[derive(Debug, thiserror::Error)]
+pub enum PreparedAuxiliaryClipSourceError {
+    /// The address or sample failed Timeline admission.
+    #[error(transparent)]
+    Admission(#[from] AuxiliaryClipAdmissionError),
+    /// The admitted Clip failed preparation in its frozen visual program.
+    #[error("auxiliary Clip plan failed: {0}")]
+    Plan(#[from] MondrianError),
+}
+
+/// Lower a retimed Clip source using the same processing evaluator as the
+/// ordinary visual plan. Retain its own source frame seed and placement.
+pub fn prepare_auxiliary_clip_source(
+    program: &PreparedVisualProgram,
+    consumer: TimelineClipExecutionRef,
+    source_id: ClipId,
+    retime: VisualSourceRetime,
+    session: &mut EffectExecutionSession,
+) -> std::result::Result<PreparedAuxiliaryClipSource, PreparedAuxiliaryClipSourceError> {
+    let schedule = program.schedule();
+    let sample = schedule.evaluate_auxiliary_clip(consumer, source_id, retime)?;
+    Ok(PreparedAuxiliaryClipSource {
+        placement: sample.placement(),
+        time: sample.time(),
+        element: compile_auxiliary_clip_sample(program, &sample, session, None)?,
+    })
+}
+
+pub(crate) fn compile_auxiliary_clip_sample(
+    program: &PreparedVisualProgram,
+    sample: &PreparedAuxiliaryClipSample,
+    session: &mut EffectExecutionSession,
+    title_assets: Option<&mondrian_core::TitleAssetMetadata>,
+) -> Result<Option<TimelineRenderPlanElement>> {
+    let schedule = program.schedule();
+    let placement = sample.placement();
+    let source_time = schedule.clip_to_sequence_time(placement, placement.clip_time)?;
+    if let Some(source) = sample.source() {
+        let time_base = schedule.source_time_base();
+        let frame_rate = Rational::new(time_base.den, time_base.num);
+        let frame_seed = source_time
+            .to_frame_position(frame_rate, FrameRounding::Floor)
+            .map_err(MondrianError::from)?
+            .frame;
+        compile_flat_clip(
+            source.clone(),
+            placement.endpoint,
+            schedule,
+            VisualEvaluationFrame { time: source_time, seed: frame_seed, title_assets },
+            &mut TimelineEvaluationDiagnostics::default(),
+            &mut SessionPreparedClipEffectResolver {
+                program,
+                session,
+                lighting: FrameSceneLighting::default(),
+            },
+        )
+    } else {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -473,7 +666,7 @@ pub(crate) fn evaluate_timeline_render_plan(
     let mut effects = DirectClipEffectResolver {
         working_color_space: source.source_working_color_space(),
     };
-    evaluate_timeline_render_plan_with_effects(source, request, &mut effects)
+    evaluate_timeline_render_plan_with_effects(source, request, &mut effects, None)
 }
 
 /// Evaluate one frame through a revision-bound visual program without retaining
@@ -486,8 +679,10 @@ pub fn evaluate_prepared_visual_program(
     program: &PreparedVisualProgram,
     request: TimelineEvaluationRequest,
 ) -> Result<TimelineRenderPlan> {
-    let mut effects = PreparedClipEffectResolver { program };
-    evaluate_timeline_render_plan_with_effects(program.schedule(), request, &mut effects)
+    let mut effects =
+        PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() };
+    validate_prepared_auxiliary_policy(program, request)?;
+    evaluate_timeline_render_plan_with_effects(program.schedule(), request, &mut effects, None)
 }
 
 /// Evaluate one prepared visual frame while retaining dynamic Effect topology
@@ -501,8 +696,64 @@ pub fn evaluate_prepared_visual_program_with_session(
     request: TimelineEvaluationRequest,
     session: &mut EffectExecutionSession,
 ) -> Result<TimelineRenderPlan> {
-    let mut effects = SessionPreparedClipEffectResolver { program, session };
-    evaluate_timeline_render_plan_with_effects(program.schedule(), request, &mut effects)
+    evaluate_prepared_visual_program_with_title_assets(program, request, session, None)
+}
+
+pub(crate) fn evaluate_prepared_visual_program_with_title_assets(
+    program: &PreparedVisualProgram,
+    request: TimelineEvaluationRequest,
+    session: &mut EffectExecutionSession,
+    title_assets: Option<&mondrian_core::TitleAssetMetadata>,
+) -> Result<TimelineRenderPlan> {
+    validate_prepared_auxiliary_policy(program, request)?;
+    let mut effects = SessionPreparedClipEffectResolver {
+        program,
+        session,
+        lighting: FrameSceneLighting::default(),
+    };
+    evaluate_timeline_render_plan_with_effects(
+        program.schedule(),
+        request,
+        &mut effects,
+        title_assets,
+    )
+}
+
+/// Re-evaluate the original frozen program after this Sequence sample's host
+/// source wave has proved addressed auxiliary inputs unavailable. Decisions are
+/// local to this evaluation and never update author data or the program cache.
+/// Pending, cancellation, and invalid pixel/format results are not unavailable
+/// source decisions and must retain their original host behavior.
+pub fn evaluate_prepared_visual_program_for_auxiliary_preview(
+    program: &PreparedVisualProgram,
+    request: TimelineEvaluationRequest,
+    unavailable: &[mondrian_core::VisualSourceReference],
+) -> Result<TimelineRenderPlan> {
+    validate_prepared_auxiliary_policy(program, request)?;
+    if !program.auxiliary_preview_enabled() {
+        return Err(MondrianError::EffectGraphEvaluationFailed {
+            reason: "auxiliary Preview source decisions require a Preview program".to_owned(),
+        });
+    }
+    let mut effects = AuxiliaryPreviewClipEffectResolver {
+        program,
+        unavailable,
+        lighting: FrameSceneLighting::default(),
+    };
+    evaluate_timeline_render_plan_with_effects(program.schedule(), request, &mut effects, None)
+}
+
+fn validate_prepared_auxiliary_policy(
+    program: &PreparedVisualProgram,
+    request: TimelineEvaluationRequest,
+) -> Result<()> {
+    if matches!(
+        request.intent,
+        TimelineRenderIntent::Export | TimelineRenderIntent::ReferenceOutput
+    ) {
+        program.ensure_strict_auxiliary_policy()?;
+    }
+    Ok(())
 }
 
 /// Plan one admitted Transition's exact input through its original frozen
@@ -528,7 +779,11 @@ pub fn evaluate_prepared_transition_endpoint(
         placement,
         sequence_time,
         grid,
-        &mut SessionPreparedClipEffectResolver { program, session },
+        &mut SessionPreparedClipEffectResolver {
+            program,
+            session,
+            lighting: FrameSceneLighting::default(),
+        },
     )
 }
 
@@ -546,7 +801,7 @@ pub fn evaluate_prepared_transition_endpoint_uncached(
         placement,
         sequence_time,
         grid,
-        &mut PreparedClipEffectResolver { program },
+        &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },
     )
 }
 
@@ -562,7 +817,11 @@ fn evaluate_prepared_transition_endpoint_with_effects(
         clip,
         placement.endpoint,
         program.schedule(),
-        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        VisualEvaluationFrame {
+            time: sequence_time,
+            seed: crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+            title_assets: None,
+        },
         &mut TimelineEvaluationDiagnostics::default(),
         effects,
     )
@@ -614,7 +873,11 @@ pub fn evaluate_prepared_transition_input_elements(
         placement,
         sequence_time,
         grid,
-        &mut SessionPreparedClipEffectResolver { program, session },
+        &mut SessionPreparedClipEffectResolver {
+            program,
+            session,
+            lighting: FrameSceneLighting::default(),
+        },
     )
 }
 
@@ -633,7 +896,7 @@ pub fn evaluate_prepared_transition_input_elements_uncached(
         placement,
         sequence_time,
         grid,
-        &mut PreparedClipEffectResolver { program },
+        &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },
     )
 }
 
@@ -663,7 +926,7 @@ pub fn evaluate_prepared_transition_backdrop_elements_uncached(
         placement,
         sequence_time,
         grid,
-        &mut PreparedClipEffectResolver { program },
+        &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },
     )
 }
 
@@ -681,10 +944,13 @@ pub fn evaluate_prepared_registered_transition_backdrop_uncached(
     compile_visual_items(
         program.schedule().flat_visual_items_below_transition_at(id, sequence_time)?,
         program.schedule(),
-        sequence_time,
-        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        VisualEvaluationFrame {
+            time: sequence_time,
+            seed: crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+            title_assets: None,
+        },
         &mut TimelineEvaluationDiagnostics::default(),
-        &mut PreparedClipEffectResolver { program },
+        &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },
     )
 }
 
@@ -699,10 +965,13 @@ pub(crate) fn compile_prepared_adjustment_backdrop(
     compile_visual_items(
         schedule.flat_visual_items_before_adjustment_at(placement, sequence_time)?,
         schedule,
-        sequence_time,
-        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        VisualEvaluationFrame {
+            time: sequence_time,
+            seed: crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+            title_assets: None,
+        },
         &mut TimelineEvaluationDiagnostics::default(),
-        &mut PreparedClipEffectResolver { program },
+        &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },
     )
 }
 
@@ -717,8 +986,11 @@ fn compile_transition_backdrop(
     compile_visual_items(
         source.flat_visual_items_below_clip_at(placement, sequence_time)?,
         source,
-        sequence_time,
-        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        VisualEvaluationFrame {
+            time: sequence_time,
+            seed: crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+            title_assets: None,
+        },
         &mut TimelineEvaluationDiagnostics::default(),
         effects,
     )
@@ -761,6 +1033,7 @@ fn evaluate_prepared_transition_input_elements_with_effects(
 }
 
 trait ClipEffectResolver {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram>;
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>>;
 
     fn requires_source_image(
@@ -770,6 +1043,15 @@ trait ClipEffectResolver {
     ) -> Result<bool> {
         let _ = placement;
         Ok(graph.requires_source_image())
+    }
+
+    /// Bind frozen scene-light values into a lighting-dependent graph.
+    fn scene_lighting(
+        &mut self,
+        graph: &Arc<CompiledEffectGraph>,
+        _sequence_time: TimelineTime,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        Ok(Arc::clone(graph))
     }
 
     fn evaluate_timeline_grade(
@@ -793,6 +1075,123 @@ trait ClipEffectResolver {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct FrameSceneLighting(Option<(TimelineTime, Arc<mondrian_effects::SceneLighting>)>);
+
+impl FrameSceneLighting {
+    /// Bind the root and each historical tap on the same exact Sequence clock.
+    /// Only procedural solids own the complete canvas grid at this point.
+    /// A decoded picture, title or nested surface needs its actual interpretation
+    /// and placement. Without that evidence the projection stays unbound, so
+    /// kernels requiring direction fail explicitly instead of using identity.
+    pub(crate) fn bind_temporal(
+        &mut self,
+        program: &PreparedVisualProgram,
+        placement: TimelineClipExecutionRef,
+        request: &mondrian_effects::EffectTemporalExecutionRequest,
+        clip_time: TimelineTime,
+        graph: Arc<CompiledEffectGraph>,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        if !graph.requires_scene_lighting() && !graph.requires_scene_camera() {
+            return Ok(graph);
+        }
+        let schedule = program.schedule();
+        let sequence_time = schedule.clip_to_sequence_time(placement, clip_time)?;
+        let frozen = self.bind(program, &graph, sequence_time)?;
+        if !frozen.requires_scene_projection()
+            || !matches!(
+                schedule.clip_content(placement)?,
+                ClipContent::SolidColor { .. }
+            )
+        {
+            return Ok(frozen);
+        }
+
+        let author = program.materialization_contract().author_resolution();
+        let sampled = mondrian_core::Resolution {
+            width: request.frame_extent().width(),
+            height: request.frame_extent().height(),
+        };
+        let matrix = schedule.clip_at_sequence_time(placement, sequence_time)?.transform_matrix;
+        let projection =
+            project_affine_to_sampled_extents(matrix, author, sampled, author, sampled)
+                .and_then(|projected| {
+                    mondrian_effects::SceneProjection::from_layer(projected, request.sampling())
+                        .ok()
+                })
+                .ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
+                    reason: format!("invalid scene projection at {sequence_time:?}"),
+                })?;
+        Ok(frozen.bind_scene_lighting(None, Some(projection)))
+    }
+
+    pub(crate) fn bind(
+        &mut self,
+        program: &PreparedVisualProgram,
+        graph: &Arc<CompiledEffectGraph>,
+        time: TimelineTime,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        let graph = if graph.requires_scene_camera() {
+            graph.bind_scene_camera(program.scene_camera_at(time)?)
+        } else {
+            Arc::clone(graph)
+        };
+        if !graph.requires_scene_lighting() {
+            return Ok(graph);
+        }
+        if self.0.as_ref().is_none_or(|(cached_time, _)| *cached_time != time) {
+            let samples = program.scene_lights_at(time)?;
+            let lighting = mondrian_effects::SceneLighting::freeze(&samples).map_err(|error| {
+                MondrianError::EffectGraphEvaluationFailed {
+                    reason: format!("composition lighting at {time:?}: {error}"),
+                }
+            })?;
+            self.0 = Some((time, Arc::new(lighting)));
+        }
+        Ok(graph.bind_scene_lighting(self.0.as_ref().map(|(_, lighting)| lighting), None))
+    }
+}
+
+struct AuxiliaryPreviewClipEffectResolver<'a> {
+    program: &'a PreparedVisualProgram,
+    unavailable: &'a [mondrian_core::VisualSourceReference],
+    lighting: FrameSceneLighting,
+}
+
+impl ClipEffectResolver for AuxiliaryPreviewClipEffectResolver<'_> {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
+    }
+
+    fn scene_lighting(
+        &mut self,
+        graph: &Arc<CompiledEffectGraph>,
+        sequence_time: TimelineTime,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        self.lighting.bind(self.program, graph, sequence_time)
+    }
+
+    fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
+        self.program.evaluate_clip_effects_for_auxiliary_preview(
+            clip.clip_id,
+            clip.clip_time,
+            self.unavailable,
+        )
+    }
+
+    fn evaluate_timeline_grade(
+        &mut self,
+        sequence_time: TimelineTime,
+    ) -> Result<Option<Arc<CompiledEffectGraph>>> {
+        self.program
+            .evaluate_timeline_grade_for_auxiliary_preview(sequence_time, self.unavailable)
+    }
+
+    fn admit_transition(&mut self, transition: &FlatVideoTransition) -> Result<()> {
+        self.program.ensure_transition_ready(transition.transition_id)
+    }
+}
+
 #[cfg(test)]
 struct DirectClipEffectResolver {
     working_color_space: WorkingColorSpace,
@@ -800,6 +1199,10 @@ struct DirectClipEffectResolver {
 
 #[cfg(test)]
 impl ClipEffectResolver for DirectClipEffectResolver {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        None
+    }
+
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
         mondrian_effects::compile_clip_effect_graph(
             &clip.effects,
@@ -824,9 +1227,14 @@ impl ClipEffectResolver for DirectClipEffectResolver {
 
 struct PreparedClipEffectResolver<'a> {
     program: &'a PreparedVisualProgram,
+    lighting: FrameSceneLighting,
 }
 
 impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
+    }
+
     fn requires_source_image(
         &self,
         placement: TimelineClipExecutionRef,
@@ -834,6 +1242,15 @@ impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
     ) -> Result<bool> {
         self.program.clip_requires_source_image(placement, graph)
     }
+
+    fn scene_lighting(
+        &mut self,
+        graph: &Arc<CompiledEffectGraph>,
+        sequence_time: TimelineTime,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        self.lighting.bind(self.program, graph, sequence_time)
+    }
+
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
         self.program.evaluate_clip_effects(clip.clip_id, clip.clip_time)
     }
@@ -867,9 +1284,73 @@ impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
 struct SessionPreparedClipEffectResolver<'a> {
     program: &'a PreparedVisualProgram,
     session: &'a mut EffectExecutionSession,
+    lighting: FrameSceneLighting,
+}
+
+pub(crate) fn compile_clip_effect_input_sample(
+    program: &PreparedVisualProgram,
+    input: &crate::PreparedClipEffectInputSample,
+    title_assets: Option<&mondrian_core::TitleAssetMetadata>,
+) -> Result<TimelineRenderPlanElement> {
+    let sample = input.sample();
+    let mut source =
+        sample
+            .source()
+            .cloned()
+            .ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
+                reason: "historical Clip input has no source picture".into(),
+            })?;
+    let placement = sample.placement();
+    let schedule = program.schedule();
+    let time = schedule.clip_to_sequence_time(placement, placement.clip_time)?;
+    // This plan prepares the source-local value. Placement blending happens
+    // only when the current Clip is composited in its parent.
+    source.opacity = 1.0;
+    source.blend_mode = mondrian_core::BlendMode::Normal;
+    compile_flat_clip(
+        source,
+        placement.endpoint,
+        schedule,
+        VisualEvaluationFrame { time, seed: input.frame_seed(), title_assets },
+        &mut TimelineEvaluationDiagnostics::default(),
+        &mut BoundClipEffectInput { program, graph: input.graph() },
+    )?
+    .ok_or_else(|| MondrianError::EffectGraphEvaluationFailed {
+        reason: "historical Clip input is unavailable in the prepared schedule".into(),
+    })
+}
+
+struct BoundClipEffectInput<'a> {
+    program: &'a PreparedVisualProgram,
+    graph: &'a Arc<CompiledEffectGraph>,
+}
+
+impl ClipEffectResolver for BoundClipEffectInput<'_> {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
+    }
+
+    fn evaluate(&mut self, _: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
+        Ok(Arc::clone(self.graph))
+    }
+
+    fn evaluate_timeline_grade(
+        &mut self,
+        _: TimelineTime,
+    ) -> Result<Option<Arc<CompiledEffectGraph>>> {
+        Ok(None)
+    }
+
+    fn admit_transition(&mut self, _: &FlatVideoTransition) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl ClipEffectResolver for SessionPreparedClipEffectResolver<'_> {
+    fn prepared_program(&self) -> Option<&PreparedVisualProgram> {
+        Some(self.program)
+    }
+
     fn requires_source_image(
         &self,
         placement: TimelineClipExecutionRef,
@@ -877,6 +1358,15 @@ impl ClipEffectResolver for SessionPreparedClipEffectResolver<'_> {
     ) -> Result<bool> {
         self.program.clip_requires_source_image(placement, graph)
     }
+
+    fn scene_lighting(
+        &mut self,
+        graph: &Arc<CompiledEffectGraph>,
+        sequence_time: TimelineTime,
+    ) -> Result<Arc<CompiledEffectGraph>> {
+        self.lighting.bind(self.program, graph, sequence_time)
+    }
+
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
         self.program
             .evaluate_clip_effects_with_session(clip.clip_id, clip.clip_time, self.session)
@@ -951,27 +1441,36 @@ pub(crate) fn validate_timeline_evaluation_position(
     Ok(TimelineTime::from_frame_position(position)?)
 }
 
+#[derive(Clone, Copy)]
+struct VisualEvaluationFrame<'a> {
+    time: TimelineTime,
+    seed: i64,
+    title_assets: Option<&'a mondrian_core::TitleAssetMetadata>,
+}
+
 fn evaluate_timeline_render_plan_with_effects(
     source: &dyn RenderPlanSource,
     request: TimelineEvaluationRequest,
     effects: &mut dyn ClipEffectResolver,
+    title_assets: Option<&mondrian_core::TitleAssetMetadata>,
 ) -> Result<TimelineRenderPlan> {
     let current_time = validate_timeline_evaluation_position(source, request.position)?;
+    let frame = VisualEvaluationFrame {
+        time: current_time,
+        seed: request.position.frame,
+        title_assets,
+    };
     let active = source.flat_visual_items_at(current_time)?;
     let mut diagnostics = TimelineEvaluationDiagnostics {
         active_visual_items: active.len(),
         ..Default::default()
     };
-    let mut elements = compile_visual_items(
-        active,
-        source,
-        current_time,
-        request.position.frame,
-        &mut diagnostics,
-        effects,
-    )?;
+    let mut elements = compile_visual_items(active, source, frame, &mut diagnostics, effects)?;
+
+    apply_timecode_original_compositing(&mut elements);
 
     if let Some(effect_graph) = effects.evaluate_timeline_grade(current_time)? {
+        let effect_graph = effects.scene_lighting(&effect_graph, current_time)?;
         elements.push(TimelineRenderPlanElement::TimelineGrade(
             TimelineGradePlan { effect_graph, frame_seed: request.position.frame },
         ));
@@ -988,11 +1487,63 @@ fn evaluate_timeline_render_plan_with_effects(
     })
 }
 
+fn apply_timecode_original_compositing(elements: &mut Vec<TimelineRenderPlanElement>) {
+    let mut exclusions = HashMap::<ClipId, f64>::new();
+    let mut exclude = |title: &TimelineBasicTitlePlan,
+                       amount: f64,
+                       other_endpoint: Option<&TimelineTransitionInputPlan>| {
+        // A transition already attenuates its other endpoint.
+        if let Some(id) = title.original_media_to_hide
+            && amount > 0.0
+            && !matches!(other_endpoint, Some(TimelineTransitionInputPlan::Media(media)) if media.placement.clip_id == id)
+        {
+            *exclusions.entry(id).or_default() += amount;
+        }
+    };
+    for element in elements.iter() {
+        match element {
+            TimelineRenderPlanElement::BasicTitle(title) => exclude(title, 1.0, None),
+            TimelineRenderPlanElement::CrossDissolve(transition) => {
+                if let TimelineTransitionInputPlan::BasicTitle(title) = &transition.left {
+                    exclude(title, 1.0 - transition.progress, Some(&transition.right));
+                }
+                if let TimelineTransitionInputPlan::BasicTitle(title) = &transition.right {
+                    exclude(title, transition.progress, Some(&transition.left));
+                }
+            }
+            _ => {}
+        }
+    }
+    if exclusions.is_empty() {
+        return;
+    }
+
+    let adjust_media = |media: &mut TimelineMediaPlan| {
+        if let Some(&amount) = exclusions.get(&media.placement.clip_id) {
+            media.opacity *= ((1.0 - amount).max(0.0)) as f32;
+        }
+        media.opacity > 0.0
+    };
+    elements.retain_mut(|element| match element {
+        TimelineRenderPlanElement::Media(media) => adjust_media(media),
+        TimelineRenderPlanElement::CrossDissolve(transition) => {
+            for input in [&mut transition.left, &mut transition.right] {
+                if let TimelineTransitionInputPlan::Media(media) = input
+                    && !adjust_media(media)
+                {
+                    *input = TimelineTransitionInputPlan::Transparent;
+                }
+            }
+            true
+        }
+        _ => true,
+    });
+}
+
 fn compile_visual_items(
     active: Vec<FlatVisualItem>,
     source: &dyn RenderPlanSource,
-    sequence_time: TimelineTime,
-    frame_seed: i64,
+    frame: VisualEvaluationFrame<'_>,
     diagnostics: &mut TimelineEvaluationDiagnostics,
     effects: &mut dyn ClipEffectResolver,
 ) -> Result<Vec<TimelineRenderPlanElement>> {
@@ -1004,7 +1555,7 @@ fn compile_visual_items(
                     clip,
                     TimelineClipEndpointContext::Ordinary,
                     source,
-                    frame_seed,
+                    frame,
                     diagnostics,
                     effects,
                 )? {
@@ -1015,8 +1566,7 @@ fn compile_visual_items(
                 elements.push(compile_transition(
                     *transition,
                     source,
-                    sequence_time,
-                    frame_seed,
+                    frame,
                     diagnostics,
                     effects,
                 )?);
@@ -1030,8 +1580,7 @@ fn compile_visual_items(
 fn compile_transition(
     transition: FlatVideoTransition,
     source: &dyn RenderPlanSource,
-    sequence_time: TimelineTime,
-    timeline_frame: i64,
+    frame: VisualEvaluationFrame<'_>,
     diagnostics: &mut TimelineEvaluationDiagnostics,
     effects: &mut dyn ClipEffectResolver,
 ) -> Result<TimelineRenderPlanElement> {
@@ -1052,7 +1601,7 @@ fn compile_transition(
                     transition_id: transition.transition_id,
                 },
                 source,
-                timeline_frame,
+                frame,
                 diagnostics,
                 effects,
             )?;
@@ -1062,7 +1611,7 @@ fn compile_transition(
                     transition_id: transition.transition_id,
                 },
                 source,
-                timeline_frame,
+                frame,
                 diagnostics,
                 effects,
             )?;
@@ -1086,11 +1635,7 @@ fn compile_transition(
         }
         FlatVideoTransitionDefinition::External { .. } => {
             Ok(TimelineRenderPlanElement::RegisteredTransition(Box::new(
-                effects.registered_transition(
-                    transition.transition_id,
-                    sequence_time,
-                    timeline_frame,
-                )?,
+                effects.registered_transition(transition.transition_id, frame.time, frame.seed)?,
             )))
         }
     }
@@ -1132,18 +1677,17 @@ fn compile_transition_input(
     clip: FlatActiveClip,
     endpoint: TimelineClipEndpointContext,
     source: &dyn RenderPlanSource,
-    timeline_frame: i64,
+    frame: VisualEvaluationFrame<'_>,
     diagnostics: &mut TimelineEvaluationDiagnostics,
     effects: &mut dyn ClipEffectResolver,
 ) -> Result<TimelineTransitionInputPlan> {
     if clip.is_disabled || clip.opacity.clamp(0.0, 1.0) <= 0.0 {
         return Ok(TimelineTransitionInputPlan::Transparent);
     }
-    let element = compile_flat_clip(clip, endpoint, source, timeline_frame, diagnostics, effects)?
-        .ok_or_else(|| MondrianError::WorkflowStepFailed {
-            step_id: "compile_video_transition".to_owned(),
-            reason: "Transition endpoint did not produce a visual input".to_owned(),
-        })?;
+    let Some(element) = compile_flat_clip(clip, endpoint, source, frame, diagnostics, effects)?
+    else {
+        return Ok(TimelineTransitionInputPlan::Transparent);
+    };
     match element {
         TimelineRenderPlanElement::Media(media) => Ok(TimelineTransitionInputPlan::Media(media)),
         TimelineRenderPlanElement::SolidColor(solid) => {
@@ -1173,7 +1717,7 @@ fn compile_flat_clip(
     ac: FlatActiveClip,
     endpoint: TimelineClipEndpointContext,
     source: &dyn RenderPlanSource,
-    timeline_frame: i64,
+    frame: VisualEvaluationFrame<'_>,
     diagnostics: &mut TimelineEvaluationDiagnostics,
     effects: &mut dyn ClipEffectResolver,
 ) -> Result<Option<TimelineRenderPlanElement>> {
@@ -1182,7 +1726,7 @@ fn compile_flat_clip(
         diagnostics.skipped_zero_opacity += 1;
         return Ok(None);
     }
-    lower_flat_clip(ac, endpoint, source, timeline_frame, opacity, effects).map(Some)
+    lower_flat_clip(ac, endpoint, source, frame, opacity, diagnostics, effects)
 }
 
 /// Compile the original Clip image while the source service is borrowed.
@@ -1195,26 +1739,41 @@ pub(crate) fn evaluate_clip_image(
 ) -> Result<TimelineRenderPlanElement> {
     let schedule = program.schedule();
     let clip = schedule.clip_at_sequence_time(placement, sequence_time)?;
-    lower_flat_clip(
+    let Some(element) = lower_flat_clip(
         clip,
         placement.endpoint,
         schedule,
-        frame_seed,
+        VisualEvaluationFrame {
+            time: sequence_time,
+            seed: frame_seed,
+            title_assets: None,
+        },
         1.0,
-        &mut PreparedClipEffectResolver { program },
-    )
+        &mut TimelineEvaluationDiagnostics::default(),
+        &mut PreparedClipEffectResolver { program, lighting: FrameSceneLighting::default() },
+    )?
+    else {
+        return Err(MondrianError::WorkflowStepFailed {
+            step_id: "evaluate_clip_image".into(),
+            reason: "Clip image produced no renderable visual element".into(),
+        });
+    };
+    Ok(element)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_flat_clip(
     ac: FlatActiveClip,
     endpoint: TimelineClipEndpointContext,
     source: &dyn RenderPlanSource,
-    timeline_frame: i64,
+    frame: VisualEvaluationFrame<'_>,
     opacity: f32,
+    diagnostics: &mut TimelineEvaluationDiagnostics,
     effects: &mut dyn ClipEffectResolver,
-) -> Result<TimelineRenderPlanElement> {
+) -> Result<Option<TimelineRenderPlanElement>> {
     let effect_graph = effects.evaluate(&ac)?;
-    let frame_seed = timeline_frame;
+    let effect_graph = effects.scene_lighting(&effect_graph, frame.time)?;
+    let frame_seed = frame.seed;
     let placement = TimelineClipExecutionRef {
         sequence_id: source.source_sequence_id(),
         sequence_revision: source.source_sequence_revision(),
@@ -1227,13 +1786,26 @@ fn lower_flat_clip(
     // Reuse the existing canvas staging path only when no reachable value can
     // observe it. Temporal source waves keep their producer-specific image
     // binding: current Source reachability is not proof about sampled times.
+    // Source-grid observations have the same ownership rule: grain sample
+    // boxes and preview windows consume a fixed/clip-grid media source even
+    // when their graph no longer reaches the ordinary Source edge. Projecting
+    // such a Clip to transparent SolidColor would erase the only media
+    // placement able to supply that source.
     // Adjustment keeps its distinct lower-stack blend semantics.
-    if !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
+    let analysis = effects
+        .prepared_program()
+        .and_then(|program| program.clip_analysis_evidence(ac.clip_id));
+    if analysis.is_none()
+        && !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
         && !effects.requires_source_image(placement, &effect_graph)?
+        && !effect_graph.uses_source_grid_observation()
+        // A fixed original-frame calibration also owns media even when the
+        // current picture has been replaced by a generator upstream.
+        && effect_graph.grain_calibration_requests().next().is_none()
         && effect_graph.execution_envelope().aggregate().temporal_input
             == mondrian_effects::EffectTemporalInputExtent::CURRENT_FRAME
     {
-        return Ok(TimelineRenderPlanElement::SolidColor(
+        return Ok(Some(TimelineRenderPlanElement::SolidColor(
             TimelineSolidColorPlan {
                 placement,
                 color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
@@ -1243,9 +1815,9 @@ fn lower_flat_clip(
                 effect_graph,
                 frame_seed,
             },
-        ));
+        )));
     }
-    Ok(match ac.content {
+    Ok(Some(match ac.content {
         ClipContent::NestedSequence { sequence_id, color_processing } => {
             TimelineRenderPlanElement::NestedSequence(TimelineNestedSequencePlan {
                 placement,
@@ -1282,10 +1854,75 @@ fn lower_flat_clip(
             })
         }
         ClipContent::BasicTitle { title } => {
-            let title = title.evaluate(ac.clip_time)?;
+            let time_base = source.source_time_base();
+            let original_media_to_hide = title.timecode_original_media_to_hide()?;
+            let media_sample = match title.timecode()? {
+                Some(TitleTimecode {
+                    source: TitleTimecodeSource::Media { reference }, ..
+                }) => {
+                    let sample = match reference {
+                        VisualSourceReference::Clip { clip_id, retime } => {
+                            source.sample_title_media_timecode(clip_id, frame.time, retime)?
+                        }
+                        VisualSourceReference::Unbound => None,
+                        VisualSourceReference::Asset { .. }
+                        | VisualSourceReference::Sequence { .. } => {
+                            unreachable!("validated Timecode Title source is a Clip or unbound")
+                        }
+                    };
+                    let Some(sample) = sample else {
+                        diagnostics.skipped_unrenderable += 1;
+                        return Ok(None);
+                    };
+                    Some(sample)
+                }
+                _ => None,
+            };
+            let mut title = if let Some(info) = title.clip_info()? {
+                let Some(label) =
+                    source.title_clip_info_at(frame.time, info, frame.title_assets)?
+                else {
+                    diagnostics.skipped_unrenderable += 1;
+                    return Ok(None);
+                };
+                title.evaluate_clip_info_for_render(
+                    ac.clip_time,
+                    info,
+                    label,
+                    source.source_resolution(),
+                )?
+            } else if let Some(lines) = title.metadata_lines()? {
+                let mut resolved = Vec::with_capacity(lines.len());
+                for line in lines.into_iter().filter(|line| line.enabled) {
+                    if let Some(label) = metadata_line_label(source, &frame, line)? {
+                        resolved.push((line, label));
+                    }
+                }
+                if resolved.is_empty() {
+                    diagnostics.skipped_unrenderable += 1;
+                    return Ok(None);
+                }
+                title.evaluate_metadata_for_render(
+                    ac.clip_time,
+                    resolved,
+                    source.source_resolution(),
+                )?
+            } else {
+                title.evaluate_for_render(
+                    ac.clip_time,
+                    frame.time,
+                    mondrian_core::Rational::new(time_base.den, time_base.num),
+                    source.source_timeline_display(),
+                    media_sample,
+                )?
+            };
+            if let Some(program) = effects.prepared_program() {
+                title.vector_transform = program.title_geometry(placement, ac.clip_time)?;
+            }
             TimelineRenderPlanElement::BasicTitle(TimelineBasicTitlePlan {
                 placement,
                 title,
+                original_media_to_hide,
                 opacity,
                 blend_mode: ac.blend_mode,
                 transform: ac.transform_matrix,
@@ -1296,6 +1933,7 @@ fn lower_flat_clip(
         ClipContent::Media { asset_id, interpretation } => {
             let source_sample = interpretation.resolve_source_sample(ac.source_sample)?;
             TimelineRenderPlanElement::Media(TimelineMediaPlan {
+                analysis,
                 placement,
                 asset_id,
                 color_space_override: interpretation.color_space_override,
@@ -1312,11 +1950,72 @@ fn lower_flat_clip(
                 auto_tone_map: source.auto_tone_map_media(),
             })
         }
-    })
+    }))
 }
 
-pub fn mat3_to_affine(cols: [f32; 9]) -> [f32; 6] {
-    [cols[0], cols[3], cols[6], cols[1], cols[4], cols[7]]
+fn metadata_line_label(
+    source: &dyn RenderPlanSource,
+    frame: &VisualEvaluationFrame<'_>,
+    line: TitleMetadataLine,
+) -> Result<Option<String>> {
+    let label = match line.field {
+        TitleMetadataField::Clip(field) => {
+            return Ok(source
+                .title_clip_info_at(
+                    frame.time,
+                    TitleClipInfo {
+                        field,
+                        track_id: line.track_id,
+                        position: line.position,
+                    },
+                    frame.title_assets,
+                )?
+                .map(str::to_owned));
+        }
+        TitleMetadataField::SequenceTimecode => {
+            let grid = source.source_time_base();
+            let rate = Rational::new(grid.den, grid.num);
+            let display = source.source_timeline_display();
+            let mode = match display.format {
+                TimelineDisplayFormat::Timecode(mode) => mode,
+                TimelineDisplayFormat::Frames => SmpteCountingMode::NonDropFrame,
+            };
+            line.format_timeline_time(rate, mode, display.timecode_start_frame, frame.time)
+        }
+        TitleMetadataField::SourceTimecode => {
+            let Some(sample) = source.metadata_source_timecode_at(frame.time, line.track_id)?
+            else {
+                return Ok(None);
+            };
+            line.format_timecode(
+                sample.reference.frame_rate(),
+                sample.reference.mode(),
+                sample.reference.start_frame(),
+                sample.frame,
+            )
+        }
+        TitleMetadataField::SoundTimecode => {
+            let Some(assets) = frame.title_assets else {
+                return Ok(None);
+            };
+            let Some(sample) =
+                source.metadata_sound_timecode_at(frame.time, line.track_id, assets)?
+            else {
+                return Ok(None);
+            };
+            let grid = source.source_time_base();
+            let rate = Rational::new(grid.den, grid.num);
+            let mode = match source.source_timeline_display().format {
+                TimelineDisplayFormat::Timecode(mode) => mode,
+                TimelineDisplayFormat::Frames => SmpteCountingMode::NonDropFrame,
+            };
+            line.format_sound_timecode(sample.recording, sample.source, rate, mode)
+        }
+    };
+    label.map(Some).map_err(|error| MondrianError::WorkflowStepFailed {
+        step_id: "metadata_burn_in".to_owned(),
+        reason: error.to_string(),
+    })
 }
 
 /// Project an authoring-space affine transform into reduced-resolution render extents.
@@ -1596,6 +2295,46 @@ mod tests {
     }
 
     #[test]
+    fn auxiliary_clip_plan_retains_source_processing_and_retimed_media() {
+        use mondrian_effects::{EffectExecutionSessionConfig, EffectType};
+
+        let mut sequence = Sequence::new("retimed auxiliary Clip");
+        let grid = sequence.time_base();
+        let source_asset = AssetId::new();
+        let mut source = Clip::new(source_asset, tt(2, grid), tt(5, grid)).unwrap();
+        source.set_source_origin(tt(11, grid)).unwrap();
+        source
+            .add_effect_node(mondrian_effects::instantiate_effect_node(EffectType::Fill).unwrap());
+        let source_id = source.id;
+        sequence.video_tracks[0].add_clip(source).unwrap();
+        let consumer = Clip::new(AssetId::new(), tt(0, grid), tt(30, grid)).unwrap();
+        let placement = TimelineClipExecutionRef {
+            sequence_id: sequence.id,
+            sequence_revision: sequence.revision,
+            clip_id: consumer.id,
+            clip_time: tt(9, grid),
+            endpoint: TimelineClipEndpointContext::Ordinary,
+        };
+        sequence.video_tracks[1].add_clip(consumer).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let mut session = EffectExecutionSession::new(EffectExecutionSessionConfig::default());
+        let retime = VisualSourceRetime { time_offset: tt(-5, grid), ..Default::default() };
+        let prepared =
+            prepare_auxiliary_clip_source(&program, placement, source_id, retime, &mut session)
+                .unwrap();
+        assert_eq!(prepared.time.requested_time, tt(4, grid));
+        assert_eq!(prepared.placement.clip_id, source_id);
+        let Some(TimelineRenderPlanElement::Media(media)) = prepared.element else {
+            panic!("expected a prepared source media Clip");
+        };
+        assert_eq!(media.placement, prepared.placement);
+        assert_eq!(media.asset_id, source_asset);
+        assert_eq!(media.frame_seed, 4);
+        assert_eq!(media.source_sample.time(), tt(13, grid));
+        assert!(!media.effect_graph.graph().is_identity());
+    }
+
+    #[test]
     fn evaluation_request_preview_carries_interactive_contract() {
         let position = fp(42, Rational::new(1, 24));
         let request = TimelineEvaluationRequest::preview(position, 0.5);
@@ -1769,6 +2508,73 @@ mod tests {
     }
 
     #[test]
+    fn vector_motion_stays_in_title_geometry_on_preview_and_export() {
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+        let mut sequence = Sequence::new("Vector group");
+        sequence.settings.resolution = Resolution { width: 640, height: 360 };
+        let tb = sequence.time_base();
+        let mut title = Clip::new_basic_title("Animated", "Sans", tt(10, tb), tt(24, tb)).unwrap();
+        title.set_source_origin(tt(100, tb)).unwrap();
+        let mut motion = EffectNode::with_defaults(EffectType::VectorMotion);
+        for (t, v) in [(0, 100.), (20, 200.)] {
+            motion
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: EffectType::VectorMotion.property_path("scale"),
+                    keyframe: Keyframe::linear(tt(t, tb), PropertyValue::Float(v)),
+                })
+                .unwrap();
+        }
+        title.add_effect_node(motion);
+        sequence.video_tracks[0].add_clip(title).unwrap();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        for request in [
+            TimelineEvaluationRequest::preview(fp(20, tb), 0.25),
+            TimelineEvaluationRequest::export(fp(20, tb)),
+        ] {
+            let plan = evaluate_prepared_visual_program(&program, request).unwrap();
+            let [TimelineRenderPlanElement::BasicTitle(title)] = plan.elements.as_slice() else {
+                panic!("expected an editable title")
+            };
+            assert_eq!(
+                title.title.vector_transform.coefficients(),
+                [1.5, 0., -160., 0., 1.5, -90.]
+            );
+            assert!(title.effect_graph.graph().is_identity());
+        }
+    }
+
+    #[test]
+    fn vector_motion_blocks_saved_non_title_and_late_geometry() {
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+        for (mut clip, expected) in [
+            (
+                Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap(),
+                "editable title geometry",
+            ),
+            (
+                Clip::new_basic_title("Title", "Sans", TimelineTime::ZERO, TimelineTime::ONE)
+                    .unwrap(),
+                "precede raster effects",
+            ),
+        ] {
+            let mut sequence = Sequence::new("Invalid vector stack");
+            if clip.is_basic_title() {
+                clip.add_effect_node(EffectNode::with_defaults(EffectType::Sharpen));
+            }
+            clip.add_effect_node(EffectNode::with_defaults(EffectType::VectorMotion));
+            sequence.video_tracks[0].add_clip(clip).unwrap();
+            let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+            assert_eq!(program.diagnostics().blocked_clips, 1);
+            let failure = evaluate_prepared_visual_program(
+                &program,
+                TimelineEvaluationRequest::export(fp(0, sequence.time_base())),
+            )
+            .unwrap_err();
+            assert!(failure.to_string().contains(expected), "{failure}");
+        }
+    }
+
+    #[test]
     fn render_plan_evaluates_transform_and_title_in_one_clip_local_domain() {
         let mut seq = Sequence::new("clip-local-render-plan");
         let tb = seq.time_base();
@@ -1810,6 +2616,755 @@ mod tests {
 
         assert!((title.opacity - 0.5).abs() < 1.0e-6);
         assert!((title.title.font_size - 60.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn metadata_burn_in_resolves_each_line_on_its_own_track_and_clock() {
+        use mondrian_core::timeline_data::EditorialSourceIdentity;
+        use mondrian_core::{SmpteTimecodeReference, TITLE_METADATA_LINE_PATHS};
+
+        let mut sequence = Sequence::new("Metadata line sources");
+        sequence.settings.frame_rate = Rational::FPS_24;
+        let grid = sequence.time_base();
+        let mut media = Clip::new(AssetId::new(), tt(0, grid), tt(10, grid)).unwrap();
+        media.label = Some("Camera edit".into());
+        media.media_interpretation_mut().unwrap().editorial_source = Some(
+            EditorialSourceIdentity::new(
+                None,
+                Some(
+                    SmpteTimecodeReference::new(
+                        Rational::FPS_25,
+                        SmpteCountingMode::NonDropFrame,
+                        24,
+                    )
+                    .unwrap(),
+                ),
+                None,
+            )
+            .unwrap(),
+        );
+        sequence.video_tracks[0].add_clip(media).unwrap();
+        let track_id = sequence.video_tracks[0].id;
+        let mut title =
+            Clip::new_metadata_burn_in_title("Segoe UI", tt(0, grid), tt(10, grid)).unwrap();
+        let [first, second, third, fourth, ..] = TITLE_METADATA_LINE_PATHS;
+        for (path, value) in [
+            (first.offset, PropertyValue::Int(5)),
+            (second.enabled, PropertyValue::Bool(true)),
+            (second.field, PropertyValue::Enum("source_timecode".into())),
+            (second.track, PropertyValue::Text(track_id.to_string())),
+            (third.enabled, PropertyValue::Bool(true)),
+            (third.field, PropertyValue::Enum("clip_name".into())),
+            (third.track, PropertyValue::Text(track_id.to_string())),
+            (third.scale, PropertyValue::Float(200.0)),
+            (fourth.enabled, PropertyValue::Bool(true)),
+            (fourth.field, PropertyValue::Enum("file_name".into())),
+        ] {
+            title
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: path.into(),
+                    value,
+                })
+                .unwrap();
+        }
+        sequence.video_tracks[1].add_clip(title).unwrap();
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let plan = evaluate_prepared_visual_program(
+            &prepared,
+            TimelineEvaluationRequest::export(fp(1, grid)),
+        )
+        .unwrap();
+        let Some(TimelineRenderPlanElement::BasicTitle(title)) = plan.elements.last() else {
+            panic!("expected populated metadata lines");
+        };
+        let lines = &title.title.positioned_lines;
+        assert_eq!(
+            lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            ["00:00:00:06", "00:00:01:00", "Camera edit"]
+        );
+        assert_eq!(
+            lines.iter().map(|line| line.font_size).collect::<Vec<_>>(),
+            [15.0, 15.0, 30.0]
+        );
+        assert_ne!(lines[1].anchor, lines[2].anchor);
+    }
+
+    #[test]
+    fn metadata_burn_in_stream_fields_observe_track_cuts_and_skip_absent_evidence() {
+        use mondrian_core::{TitleAssetNames, TITLE_METADATA_LINE_PATHS};
+        let mut sequence = Sequence::new("Metadata track cuts");
+        let grid = sequence.time_base();
+        let track = sequence.video_tracks[0].id;
+        let mut assets = HashMap::new();
+        for (start, codec, grid_label) in [
+            (0, Some("AV1"), Some("1080 x 1920")),
+            (2, None, Some("720 x 480")),
+            (4, None, None),
+        ] {
+            let id = AssetId::new();
+            let mut names = TitleAssetNames::from_source(None, std::path::Path::new("source.mov"));
+            names.video_codec = codec.map(str::to_owned);
+            names.encoded_resolution = grid_label.map(str::to_owned);
+            if start == 2 {
+                names.production.scene = Some("12B".to_owned().try_into().unwrap());
+                names.production.reel = Some("A007".to_owned().try_into().unwrap());
+            }
+            assets.insert(id, names);
+            sequence.video_tracks[0]
+                .add_clip(Clip::new(id, tt(start, grid), tt(2, grid)).unwrap())
+                .unwrap();
+        }
+        let decoy = AssetId::new();
+        let mut names = TitleAssetNames::from_source(None, std::path::Path::new("other.mov"));
+        names.video_codec = Some("VP9".to_owned());
+        assets.insert(decoy, names);
+        sequence.video_tracks[1]
+            .add_clip(Clip::new(decoy, tt(0, grid), tt(6, grid)).unwrap())
+            .unwrap();
+
+        let mut title = Clip::new_metadata_burn_in_title(
+            mondrian_core::default_basic_title_font_family(),
+            tt(0, grid),
+            tt(6, grid),
+        )
+        .unwrap();
+        for (paths, field) in TITLE_METADATA_LINE_PATHS.into_iter().zip([
+            "video_codec",
+            "encoded_resolution",
+            "scene",
+            "reel_name",
+        ]) {
+            for (path, value) in [
+                (paths.enabled, PropertyValue::Bool(true)),
+                (paths.field, PropertyValue::Enum(field.into())),
+                (paths.track, PropertyValue::Text(track.to_string())),
+            ] {
+                title
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: path.into(),
+                        value,
+                    })
+                    .unwrap();
+            }
+        }
+        sequence.video_tracks[2].add_clip(title).unwrap();
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let mut session = EffectExecutionSession::default();
+        for (frame, expected) in [
+            (1, vec!["AV1", "1080 x 1920"]),
+            (2, vec!["720 x 480", "12B", "A007"]),
+            (4, vec![]),
+            (0, vec!["AV1", "1080 x 1920"]),
+        ] {
+            let plan = evaluate_prepared_visual_program_with_title_assets(
+                &prepared,
+                TimelineEvaluationRequest::export(fp(frame, grid)),
+                &mut session,
+                Some(&assets),
+            )
+            .unwrap();
+            let actual: Vec<_> = plan
+                .elements
+                .iter()
+                .filter_map(|item| {
+                    let TimelineRenderPlanElement::BasicTitle(layer) = item else {
+                        return None;
+                    };
+                    Some(&layer.title.positioned_lines)
+                })
+                .flatten()
+                .map(|line| line.text.as_str())
+                .collect();
+            assert_eq!(actual, expected, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn sound_timecode_follows_the_selected_audio_track_and_half_open_component_cut() {
+        use mondrian_core::{
+            AudioSourceComponentId, AudioSourceTimecode, TitleAssetNames, TITLE_METADATA_LINE_PATHS,
+        };
+        let mut sequence = Sequence::new("Sound clock cuts");
+        sequence.settings.frame_rate = Rational::FPS_25;
+        let time_base = sequence.time_base();
+        let asset = AssetId::new();
+        let a1 = sequence.audio_tracks[0].id;
+        let a2 = sequence.add_audio_track();
+        let first_id = AudioSourceComponentId::primary();
+        let second_id = AudioSourceComponentId::new();
+        for (track, start, end, id) in [
+            (a1, 0, 6, first_id),
+            (a2, 0, 3, first_id),
+            (a2, 3, 6, second_id),
+        ] {
+            let mut clip =
+                Clip::new(asset, tt(start, time_base), tt(end - start, time_base)).unwrap();
+            clip.set_source_origin(tt(1, time_base)).unwrap();
+            sequence.add_media_audio_clip(track, clip, id).unwrap();
+        }
+        let mut title =
+            Clip::new_metadata_burn_in_title("Segoe UI", tt(0, time_base), tt(8, time_base))
+                .unwrap();
+        let first = TITLE_METADATA_LINE_PATHS[0];
+        for (path, value) in [
+            (first.field, PropertyValue::Enum("sound_timecode".into())),
+            (first.track, PropertyValue::Text(a2.to_string())),
+            (first.format, PropertyValue::Enum("frames".into())),
+        ] {
+            title
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: path.into(),
+                    value,
+                })
+                .unwrap();
+        }
+        sequence.video_tracks[0].add_clip(title).unwrap();
+        let mut labels = TitleAssetNames::from_source(None, std::path::Path::new("sound.wav"));
+        for (id, seconds) in [(first_id, 10), (second_id, 20)] {
+            labels.sound_timecodes.insert(
+                id,
+                AudioSourceTimecode::from_sample_count(seconds * 48_000, 48_000, None).unwrap(),
+            );
+        }
+        let names = HashMap::from([(asset, labels)]);
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        for (frame, expected) in [(2, Some("253")), (3, Some("501")), (6, None)] {
+            let plan = evaluate_prepared_visual_program_with_title_assets(
+                &prepared,
+                TimelineEvaluationRequest::export(fp(frame, time_base)),
+                &mut EffectExecutionSession::default(),
+                Some(&names),
+            )
+            .unwrap();
+            let label = plan.elements.iter().find_map(|element| {
+                let TimelineRenderPlanElement::BasicTitle(title) = element else {
+                    return None;
+                };
+                Some(title.title.positioned_lines[0].text.as_str())
+            });
+            assert_eq!(label, expected, "timecode at frame {frame}");
+        }
+        let mut stale = sequence.clone();
+        stale.audio_track_mut(a2).unwrap().clips[1].audio_components[0].enabled = false;
+        assert_ne!(
+            crate::prepared_visual_program::prepared_visual_author_fingerprint(&stale).unwrap(),
+            prepared.visual_author_fingerprint(),
+        );
+    }
+
+    #[test]
+    fn clip_info_title_projects_distinct_asset_and_file_names_from_the_frozen_host() {
+        use mondrian_core::{BasicTitle, TitleAssetNames};
+
+        let mut sequence = Sequence::new("Independent asset labels");
+        let grid = sequence.time_base();
+        let asset_id = AssetId::new();
+        let mut picture = Clip::new(asset_id, tt(0, grid), tt(10, grid)).unwrap();
+        picture.label = Some("Timeline name".to_owned());
+        sequence.video_tracks[0].add_clip(picture).unwrap();
+        let mut title = Clip::new_clip_info_title("Segoe UI", tt(0, grid), tt(10, grid)).unwrap();
+        let names = HashMap::from([(
+            asset_id,
+            TitleAssetNames::from_source(
+                Some("Library name"),
+                std::path::Path::new("original/camera.mov"),
+            ),
+        )]);
+        for (mode, expected) in [
+            ("clip_name", "Timeline name"),
+            ("asset_name", "Library name"),
+            ("file_name", "camera.mov"),
+        ] {
+            title
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: BasicTitle::CLIP_INFO_FIELD_PATH.to_owned(),
+                    value: PropertyValue::Enum(mode.to_owned()),
+                })
+                .unwrap();
+            sequence.video_tracks[1].clips = vec![title.clone()].into();
+            let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+            let request = TimelineEvaluationRequest::export(fp(0, grid));
+            let plan = evaluate_prepared_visual_program_with_title_assets(
+                &prepared,
+                request,
+                &mut EffectExecutionSession::default(),
+                Some(&names),
+            )
+            .unwrap();
+            let Some(TimelineRenderPlanElement::BasicTitle(title)) = plan.elements.last() else {
+                panic!("expected a Clip Info Title with host metadata");
+            };
+            assert_eq!(title.title.text, expected);
+            if mode != "clip_name" {
+                let plan = evaluate_prepared_visual_program(&prepared, request).unwrap();
+                assert_eq!(plan.elements.len(), 1);
+                assert_eq!(plan.diagnostics.skipped_unrenderable, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn clip_info_title_follows_the_edit_cut_and_stable_track_identity() {
+        use mondrian_core::timeline_data::EditorialSourceIdentity;
+        use mondrian_core::{BasicTitle, TimelineTimeRange};
+
+        let mut sequence = Sequence::new("Clip info cut");
+        sequence.settings.resolution = Resolution { width: 400, height: 100 };
+        let grid = sequence.time_base();
+        let asset_id = AssetId::new();
+        let make_source = |start, label: &str, reel: &str| {
+            let mut clip = Clip::new(asset_id, tt(start, grid), tt(8, grid)).unwrap();
+            clip.set_source_origin(tt(10, grid)).unwrap();
+            clip.label = Some(label.to_owned());
+            clip.media_interpretation_mut().unwrap().editorial_source =
+                Some(EditorialSourceIdentity::new(Some(reel.to_owned()), None, None).unwrap());
+            clip
+        };
+        let left = make_source(0, "Opening", "REEL-A");
+        let right = make_source(8, "Detail", "REEL-B");
+        let (left_id, right_id) = (left.id, right.id);
+        sequence.video_tracks[0].add_clip(left).unwrap();
+        sequence.video_tracks[0].add_clip(right).unwrap();
+        sequence.video_transitions.push(VideoTransition::cross_dissolve(
+            left_id,
+            right_id,
+            TimelineTimeRange::new(tt(6, grid), tt(4, grid)).unwrap(),
+        ));
+        sequence.video_tracks[1].add_clip(make_source(0, "Upper", "REEL-C")).unwrap();
+        let source_track = sequence.video_tracks[0].id;
+        let mut title = Clip::new_clip_info_title("Segoe UI", tt(0, grid), tt(16, grid)).unwrap();
+        let title_id = title.id;
+        let set = |title: &mut Clip, path: &str, value| {
+            title
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: path.into(),
+                    value,
+                })
+                .unwrap();
+        };
+        set(
+            &mut title,
+            BasicTitle::CLIP_INFO_TRACK_PATH,
+            PropertyValue::Text(source_track.to_string()),
+        );
+        sequence.video_tracks[2].add_clip(title).unwrap();
+
+        let label = |elements: Vec<TimelineRenderPlanElement>| {
+            elements.into_iter().find_map(|item| {
+                let TimelineRenderPlanElement::BasicTitle(title) = item else {
+                    return None;
+                };
+                assert_eq!(title.title.font_size, 120.0);
+                assert_eq!(title.title.appearance.opacity, 0.4);
+                assert_eq!(title.title.layout_anchor, Some([200.0, 88.0]));
+                Some(title.title.text)
+            })
+        };
+        let evaluate = |sequence: &Sequence, frame| {
+            let prepared = PreparedVisualProgram::prepare(sequence).unwrap();
+            let result = evaluate_prepared_visual_program(
+                &prepared,
+                TimelineEvaluationRequest::export(fp(frame, grid)),
+            )
+            .unwrap();
+            let expected = label(analysis_elements(sequence, frame));
+            let actual = label(result.elements);
+            assert_eq!(actual, expected);
+            actual
+        };
+        assert_eq!(evaluate(&sequence, 7).as_deref(), Some("Opening"));
+        assert_eq!(evaluate(&sequence, 8).as_deref(), Some("Detail"));
+
+        let frozen = PreparedVisualProgram::prepare(&sequence).unwrap();
+        sequence.find_clip_mut(right_id).unwrap().label = Some("Renamed".to_owned());
+        sequence.video_tracks.swap(0, 1);
+        assert_eq!(evaluate(&sequence, 8).as_deref(), Some("Renamed"));
+        let result = evaluate_prepared_visual_program(
+            &frozen,
+            TimelineEvaluationRequest::export(fp(8, grid)),
+        )
+        .unwrap();
+        assert_eq!(label(result.elements).as_deref(), Some("Detail"));
+
+        let mut duplicated = sequence.clone();
+        duplicated.fork_author_identities_for_sequence_duplicate();
+        assert_eq!(evaluate(&duplicated, 8).as_deref(), Some("Renamed"));
+
+        set(
+            sequence.find_clip_mut(title_id).unwrap(),
+            BasicTitle::CLIP_INFO_FIELD_PATH,
+            PropertyValue::Enum("reel_name".to_owned()),
+        );
+        assert_eq!(evaluate(&sequence, 8).as_deref(), Some("REEL-B"));
+        sequence.video_tracks[1].is_visible = false;
+        assert_eq!(evaluate(&sequence, 7), None);
+        set(
+            sequence.find_clip_mut(title_id).unwrap(),
+            BasicTitle::CLIP_INFO_TRACK_PATH,
+            PropertyValue::Text(String::new()),
+        );
+        assert_eq!(evaluate(&sequence, 7).as_deref(), Some("REEL-C"));
+        assert_eq!(evaluate(&sequence, 10), None);
+    }
+
+    #[test]
+    fn numbers_title_uses_the_same_authored_frame_before_and_after_split() {
+        use mondrian_core::{BasicTitle, TimelineDisplaySettings};
+        use mondrian_timeline::{apply_split_edit, SplitEditRequest};
+
+        let mut sequence = Sequence::new("Numbers author time");
+        sequence.settings.frame_rate = Rational::FPS_24;
+        sequence.settings.timeline_display = TimelineDisplaySettings::frames(5000);
+        let grid = sequence.time_base();
+        let mut title = Clip::new_numbers_title("Segoe UI", tt(24, grid), tt(8, grid)).unwrap();
+        title
+            .set_constant_source_time_map(tt(10, grid), TimeScale::NEGATIVE_ONE)
+            .unwrap();
+        for (path, value) in [
+            (
+                BasicTitle::NUMBERS_START_PATH,
+                PropertyValue::Double(10.125),
+            ),
+            (BasicTitle::NUMBERS_STEP_PATH, PropertyValue::Double(0.125)),
+            (BasicTitle::NUMBERS_DECIMALS_PATH, PropertyValue::Int(3)),
+            (
+                BasicTitle::HORIZONTAL_ALIGN_PATH,
+                PropertyValue::Enum("right".to_owned()),
+            ),
+        ] {
+            title
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: path.to_owned(),
+                    value,
+                })
+                .unwrap();
+        }
+        let id = title.id;
+        sequence.video_tracks[0].add_clip(title).unwrap();
+        let before = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let split = apply_split_edit(
+            &mut sequence,
+            &SplitEditRequest { clip_id: id, at: tt(28, grid) },
+        )
+        .unwrap();
+        let after = PreparedVisualProgram::prepare(&sequence).unwrap();
+
+        for (frame, expected) in [
+            (24, "10.125"),
+            (27, "10.500"),
+            (28, "10.625"),
+            (31, "11.000"),
+        ] {
+            for (program, expected_id) in [
+                (&before, id),
+                (&after, if frame < 28 { id } else { split.right_clip_id }),
+            ] {
+                let plan = evaluate_prepared_visual_program(
+                    program,
+                    TimelineEvaluationRequest::export(fp(frame, grid)),
+                )
+                .unwrap();
+                let [TimelineRenderPlanElement::BasicTitle(title)] = plan.elements.as_slice()
+                else {
+                    panic!("expected one Numbers Title");
+                };
+                assert_eq!(title.placement.clip_id, expected_id);
+                assert_eq!(title.title.text, expected);
+                assert_eq!(title.title.font_size, 72.0);
+                assert_eq!(
+                    title.title.horizontal_align,
+                    mondrian_core::BasicTitleHorizontalAlign::Right
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timecode_title_plan_uses_frozen_sequence_and_clip_clocks() {
+        use mondrian_core::{
+            TimelineDisplaySettings, TitleTimecode, TitleTimecodeFormat, TitleTimecodeSource,
+        };
+
+        let mut sequence = Sequence::new("timecode title owner");
+        sequence.settings.timeline_display = TimelineDisplaySettings::frames(1000);
+        let grid = sequence.time_base();
+        let at = tt(10, grid);
+        let mut custom = Clip::new_timecode_title(
+            TitleTimecode {
+                format: TitleTimecodeFormat::Frames,
+                source: TitleTimecodeSource::Custom {
+                    frames_per_second: 24,
+                    drop_frame: false,
+                    start_frame: -2,
+                },
+                position: [40.0, 50.0],
+            },
+            "Segoe UI",
+            at,
+            tt(20, grid),
+        )
+        .unwrap();
+        custom.clip_time_in = TimelineTime::new(1, 1).unwrap();
+        custom.set_source_origin(TimelineTime::new(12, 1).unwrap()).unwrap();
+        let owner = Clip::new_timecode_title(
+            TitleTimecode {
+                format: TitleTimecodeFormat::Frames,
+                ..TitleTimecode::default()
+            },
+            "Segoe UI",
+            at,
+            tt(20, grid),
+        )
+        .unwrap();
+        sequence.video_tracks[0].add_clip(owner).unwrap();
+        sequence.video_tracks[1].add_clip(custom).unwrap();
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        sequence.settings.timeline_display = TimelineDisplaySettings::frames(9999);
+
+        for request in [
+            TimelineEvaluationRequest::preview(fp(10, grid), 0.5),
+            TimelineEvaluationRequest::export(fp(10, grid)),
+        ] {
+            let plan = evaluate_prepared_visual_program(&prepared, request).unwrap();
+            let titles: Vec<_> = plan
+                .elements
+                .iter()
+                .map(|element| {
+                    let TimelineRenderPlanElement::BasicTitle(title) = element else {
+                        panic!("test contains only Timecode Titles");
+                    };
+                    (title.title.text.as_str(), title.title.layout_anchor)
+                })
+                .collect();
+            assert_eq!(
+                titles,
+                [("1010", Some([25.6, 25.6])), ("22", Some([40.0, 50.0]))]
+            );
+        }
+
+        let plan = evaluate_prepared_visual_program(
+            &prepared,
+            TimelineEvaluationRequest::export(fp(15, grid)),
+        )
+        .unwrap();
+        let TimelineRenderPlanElement::BasicTitle(owner) = &plan.elements[0] else {
+            panic!("expected timecode title")
+        };
+        assert_eq!(owner.title.text, "1015");
+    }
+
+    #[test]
+    fn timecode_title_samples_exact_editorial_media_placement() {
+        use mondrian_core::timeline_data::EditorialSourceIdentity;
+        use mondrian_core::{
+            SmpteCountingMode, SmpteTimecodeReference, TitleTimecodeFormat, VisualSourceBoundary,
+        };
+
+        let mut sequence = Sequence::new("media timecode");
+        sequence.settings.frame_rate = Rational::FPS_24;
+        let grid = sequence.time_base();
+        let asset_id = AssetId::new();
+        let mut add_media = |start_frame, origin, scale, rate_override| {
+            let mut clip = Clip::new(asset_id, tt(0, grid), tt(8, grid)).unwrap();
+            clip.is_disabled = true;
+            clip.set_constant_source_time_map(tt(origin, grid), scale).unwrap();
+            let interpretation = clip.media_interpretation_mut().unwrap();
+            interpretation.editorial_source = Some(
+                EditorialSourceIdentity::new(
+                    None,
+                    Some(
+                        SmpteTimecodeReference::new(
+                            Rational::FPS_24,
+                            SmpteCountingMode::NonDropFrame,
+                            start_frame,
+                        )
+                        .unwrap(),
+                    ),
+                    None,
+                )
+                .unwrap(),
+            );
+            interpretation.frame_rate_override = rate_override;
+            let id = clip.id;
+            sequence.add_video_track();
+            sequence.video_tracks.last_mut().unwrap().add_clip(clip).unwrap();
+            id
+        };
+        let forward = add_media(100, 2, TimeScale::new(3, 2).unwrap(), None);
+        let reverse = add_media(200, 8, TimeScale::NEGATIVE_ONE, None);
+        let held = add_media(
+            300,
+            5,
+            TimeScale::new(0, 1).unwrap(),
+            Some(Rational::new(12, 1)),
+        );
+        let mut add_title = |clip_id, mode| {
+            let title = Clip::new_timecode_title(
+                TitleTimecode {
+                    format: TitleTimecodeFormat::Frames,
+                    source: TitleTimecodeSource::Media {
+                        reference: VisualSourceReference::Clip {
+                            clip_id,
+                            retime: VisualSourceRetime { mode, ..VisualSourceRetime::default() },
+                        },
+                    },
+                    ..TitleTimecode::default()
+                },
+                "Segoe UI",
+                TimelineTime::ZERO,
+                tt(12, grid),
+            )
+            .unwrap();
+            let id = title.id;
+            sequence.add_video_track();
+            sequence.video_tracks.last_mut().unwrap().add_clip(title).unwrap();
+            id
+        };
+        let first_title = add_title(forward, VisualSourceBoundary::Transparent);
+        add_title(reverse, VisualSourceBoundary::Clamp);
+        add_title(held, VisualSourceBoundary::Hold);
+
+        let labels = |elements: Vec<TimelineRenderPlanElement>| {
+            elements
+                .into_iter()
+                .map(|element| match element {
+                    TimelineRenderPlanElement::BasicTitle(title) => title.title.text,
+                    _ => panic!("disabled media must only contribute metadata"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let mut duplicated = sequence.clone();
+        duplicated.fork_author_identities_for_sequence_duplicate();
+        for (frame, expected) in [
+            (0, &["102", "207", "304"][..]),
+            (1, &["103", "206", "304"]),
+            (8, &["200", "304"]),
+        ] {
+            let position = fp(frame, grid);
+            assert_eq!(labels(analysis_elements(&sequence, frame)), expected);
+            assert_eq!(labels(analysis_elements(&duplicated, frame)), expected);
+            assert_eq!(
+                labels(
+                    evaluate_prepared_visual_program(
+                        &prepared,
+                        TimelineEvaluationRequest::export(position),
+                    )
+                    .unwrap()
+                    .elements
+                ),
+                expected
+            );
+        }
+
+        sequence
+            .video_tracks
+            .iter_mut()
+            .for_each(|track| track.clips.retain(|clip| clip.id != forward));
+        let error = evaluate_timeline_render_plan(
+            &sequence,
+            TimelineEvaluationRequest::analysis(fp(1, grid)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&forward.to_string()));
+        assert!(sequence.find_clip(first_title).is_some());
+    }
+
+    #[test]
+    fn timecode_title_original_switch_only_changes_the_bound_picture() {
+        use mondrian_core::BasicTitle;
+
+        let mut sequence = Sequence::new("timecode original picture");
+        let grid = sequence.time_base();
+        let asset = AssetId::new();
+        let bound = Clip::new(asset, tt(0, grid), tt(10, grid)).unwrap();
+        let next = Clip::new(asset, tt(10, grid), tt(10, grid)).unwrap();
+        let unaffected = Clip::new(asset, tt(0, grid), tt(20, grid)).unwrap();
+        let (bound_id, next_id, unaffected_id) = (bound.id, next.id, unaffected.id);
+        sequence.video_tracks[0].add_clip(bound).unwrap();
+        sequence.video_tracks[0].add_clip(next).unwrap();
+        sequence.video_tracks[1].add_clip(unaffected).unwrap();
+        sequence.video_transitions.push(VideoTransition::cross_dissolve(
+            bound_id,
+            next_id,
+            mondrian_core::TimelineTimeRange::new(tt(8, grid), tt(4, grid)).unwrap(),
+        ));
+
+        let mut title = Clip::new_timecode_title(
+            TitleTimecode::default(),
+            "Segoe UI",
+            tt(0, grid),
+            tt(20, grid),
+        )
+        .unwrap();
+        let title_id = title.id;
+        let set = |clip: &mut Clip, path: &str, value| {
+            clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: path.to_owned(),
+                value,
+            })
+            .unwrap();
+        };
+        set(
+            &mut title,
+            BasicTitle::TIMECODE_MEDIA_CLIP_PATH,
+            PropertyValue::VisualSource(VisualSourceReference::Clip {
+                clip_id: bound_id,
+                retime: VisualSourceRetime::default(),
+            }),
+        );
+        sequence.add_video_track();
+        sequence.video_tracks.last_mut().unwrap().add_clip(title).unwrap();
+        assert_eq!(analysis_elements(&sequence, 7).len(), 3);
+
+        set(
+            sequence.find_clip_mut(title_id).unwrap(),
+            BasicTitle::TIMECODE_COMPOSITE_ORIGINAL_PATH,
+            PropertyValue::Bool(false),
+        );
+        let before_cut = analysis_elements(&sequence, 7);
+        let [TimelineRenderPlanElement::Media(unaffected), TimelineRenderPlanElement::BasicTitle(_)] =
+            before_cut.as_slice()
+        else {
+            panic!("only the bound media placement should be excluded");
+        };
+        assert_eq!(unaffected.placement.clip_id, unaffected_id);
+
+        let prepared = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let transition_frame = evaluate_prepared_visual_program(
+            &prepared,
+            TimelineEvaluationRequest::export(fp(10, grid)),
+        )
+        .unwrap();
+        let TimelineRenderPlanElement::CrossDissolve(transition) = &transition_frame.elements[0]
+        else {
+            panic!("transition should remain in the ordered plan");
+        };
+        assert!(matches!(
+            transition.left,
+            TimelineTransitionInputPlan::Transparent
+        ));
+        let TimelineTransitionInputPlan::Media(next) = &transition.right else {
+            panic!("the other endpoint remains visible");
+        };
+        assert_eq!((next.placement.clip_id, next.opacity), (next_id, 1.0));
+
+        let mut title = sequence.video_tracks.last_mut().unwrap().remove_clip(title_id).unwrap();
+        title.position = tt(10, grid);
+        sequence.video_tracks[0].remove_clip(next_id).unwrap();
+        sequence.video_tracks[0].add_clip(title).unwrap();
+        sequence.video_transitions[0].right = title_id;
+        let direct_dissolve = analysis_elements(&sequence, 10);
+        let TimelineRenderPlanElement::CrossDissolve(transition) = &direct_dissolve[0] else {
+            panic!("expected direct dissolve between the media and its timecode title");
+        };
+        let TimelineTransitionInputPlan::Media(bound) = &transition.left else {
+            panic!("media in the same transition should keep its normal crossfade");
+        };
+        assert_eq!(
+            (bound.placement.clip_id, bound.opacity, transition.progress),
+            (bound_id, 1.0, 0.5)
+        );
     }
 
     #[test]
@@ -2088,6 +3643,69 @@ mod tests {
         assert_eq!(
             preview_semantic_signature(&preview),
             preview_semantic_signature(&export)
+        );
+    }
+
+    #[test]
+    fn glass_preview_and_export_freeze_the_same_lights_at_the_exact_frame() {
+        use mondrian_core::{ExactAutomationCurve, ExactAutomationKeyframe};
+        use mondrian_effects::{instantiate_effect_node, EffectType};
+        use mondrian_timeline::scene_light::{SceneLight, SceneLightParameter, SceneLightSample};
+
+        let mut seq = Sequence::new("Glass lighting");
+        let tb = seq.time_base();
+        let mut clip =
+            Clip::new_solid_color(AssetId::new(), Color::WHITE, tt(2, tb), tt(20, tb)).unwrap();
+        let mut glass = instantiate_effect_node(EffectType::Glass).unwrap();
+        glass
+            .set_static_value_by_parameter(
+                &EffectType::Glass.parameter_id("lighting").unwrap(),
+                PropertyValue::Enum("composition".to_owned()),
+            )
+            .unwrap();
+        clip.add_effect_node(glass);
+        seq.video_tracks[0].add_clip(clip).unwrap();
+        let mut light = SceneLight::new("Key", SceneLightSample::default());
+        let intensity = SceneLightParameter::Intensity;
+        let mut curve = ExactAutomationCurve::new(intensity.parameter_id(), 100.0).unwrap();
+        curve.set_keyframe(ExactAutomationKeyframe::linear(tt(2, tb), 20.0)).unwrap();
+        curve.set_keyframe(ExactAutomationKeyframe::linear(tt(12, tb), 140.0)).unwrap();
+        light.automation.insert(intensity, curve);
+        seq.scene_lights.push(light);
+        let program = PreparedVisualProgram::prepare(&seq).unwrap();
+        let mut session = EffectExecutionSession::default();
+        let mut evaluate = |program: &PreparedVisualProgram, request| {
+            let plan =
+                evaluate_prepared_visual_program_with_session(program, request, &mut session)
+                    .unwrap();
+            let [TimelineRenderPlanElement::SolidColor(layer)] = plan.elements.as_slice() else {
+                panic!("expected one Glass layer");
+            };
+            layer.effect_graph.semantic_fingerprint()
+        };
+        let first = evaluate(
+            &program,
+            TimelineEvaluationRequest::preview(fp(3, tb), 0.25),
+        );
+        let later = evaluate(
+            &program,
+            TimelineEvaluationRequest::preview(fp(11, tb), 0.5),
+        );
+        assert_ne!(first, later);
+        assert_eq!(
+            later,
+            evaluate(&program, TimelineEvaluationRequest::export(fp(11, tb)))
+        );
+        assert_eq!(
+            first,
+            evaluate(&program, TimelineEvaluationRequest::preview(fp(3, tb), 1.0))
+        );
+
+        seq.scene_lights[0].name = "Renamed key".to_owned();
+        let renamed = PreparedVisualProgram::prepare(&seq).unwrap();
+        assert_eq!(
+            first,
+            evaluate(&renamed, TimelineEvaluationRequest::export(fp(3, tb)))
         );
     }
 
@@ -2444,7 +4062,7 @@ mod tests {
             let kind = mondrian_effects::EffectType::BasicCorrection;
             let mut node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
             node.set_static_value_by_parameter(
-                &kind.parameter_id("exposure").unwrap(),
+                &kind.parameter_id("master_exposure").unwrap(),
                 PropertyValue::Float(0.5),
             )
             .unwrap();
@@ -2841,7 +4459,7 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq)]
-    enum RenderPlanSemanticElement {
+    enum RenderPlanSemanticElement<'a> {
         Media {
             asset_id: AssetId,
             color_space_override: Option<ColorSpace>,
@@ -2868,7 +4486,7 @@ mod tests {
             frame_seed: i64,
         },
         BasicTitle {
-            title: EvaluatedBasicTitle,
+            title: &'a EvaluatedBasicTitle,
             opacity: f32,
             blend_mode: BlendMode,
             transform: [f32; 6],
@@ -2891,8 +4509,8 @@ mod tests {
             frame_seed: i64,
         },
         CrossDissolve {
-            left: RenderPlanSemanticTransitionInput,
-            right: RenderPlanSemanticTransitionInput,
+            left: RenderPlanSemanticTransitionInput<'a>,
+            right: RenderPlanSemanticTransitionInput<'a>,
             progress: f64,
         },
         TimelineGrade {
@@ -2902,7 +4520,7 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq)]
-    enum RenderPlanSemanticTransitionInput {
+    enum RenderPlanSemanticTransitionInput<'a> {
         Transparent,
         Media {
             asset_id: AssetId,
@@ -2912,7 +4530,7 @@ mod tests {
             color: Color,
         },
         BasicTitle {
-            title: EvaluatedBasicTitle,
+            title: &'a EvaluatedBasicTitle,
         },
         NestedSequence {
             sequence_id: SequenceId,
@@ -2920,7 +4538,7 @@ mod tests {
         },
     }
 
-    fn preview_semantic_signature(plan: &TimelineRenderPlan) -> Vec<RenderPlanSemanticElement> {
+    fn preview_semantic_signature(plan: &TimelineRenderPlan) -> Vec<RenderPlanSemanticElement<'_>> {
         plan.elements
             .iter()
             .map(|element| match element {
@@ -2964,7 +4582,7 @@ mod tests {
                 }
                 TimelineRenderPlanElement::BasicTitle(title) => {
                     RenderPlanSemanticElement::BasicTitle {
-                        title: title.title.clone(),
+                        title: &title.title,
                         opacity: title.opacity,
                         blend_mode: title.blend_mode,
                         transform: title.transform,
@@ -3001,7 +4619,7 @@ mod tests {
 
     fn transition_input_signature(
         input: &TimelineTransitionInputPlan,
-    ) -> RenderPlanSemanticTransitionInput {
+    ) -> RenderPlanSemanticTransitionInput<'_> {
         match input {
             TimelineTransitionInputPlan::Transparent => {
                 RenderPlanSemanticTransitionInput::Transparent
@@ -3014,7 +4632,7 @@ mod tests {
                 RenderPlanSemanticTransitionInput::SolidColor { color: solid.color }
             }
             TimelineTransitionInputPlan::BasicTitle(title) => {
-                RenderPlanSemanticTransitionInput::BasicTitle { title: title.title.clone() }
+                RenderPlanSemanticTransitionInput::BasicTitle { title: &title.title }
             }
             TimelineTransitionInputPlan::NestedSequence(nested) => {
                 RenderPlanSemanticTransitionInput::NestedSequence {

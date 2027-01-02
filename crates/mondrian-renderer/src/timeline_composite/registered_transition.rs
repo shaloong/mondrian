@@ -121,7 +121,7 @@ pub(super) fn execute(
     backdrop: EffectFloatFrame,
     working_space: WorkingColorSpace,
     scratch_bytes: usize,
-    graphs: &mut FloatGraphExecution<'_, '_>,
+    graphs: &mut FloatGraphExecution<'_, '_, '_>,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
     inputs: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
 ) -> Result<EffectFloatFrame, EffectFloatExecutionError> {

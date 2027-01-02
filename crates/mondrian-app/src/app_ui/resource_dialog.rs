@@ -11,7 +11,7 @@ use crate::app_ui::panels::{InspectorEffectPropertyModel, InspectorPanelModel};
 use mondrian_core::{
     AnimationParameterAddress, AssetId, ClipId, EffectId, MaskId, ParameterResourceKind,
     ParameterResourceReference, ParameterSchema, PropertyValue, ResourcePathKind,
-    ResourcePathSelection, SequenceId, VideoTransitionId,
+    ResourcePathSelection, SequenceId, VideoTransitionId, VisualSourceReference,
 };
 use mondrian_editor_state::{Action, AuthoringSessionId};
 use mondrian_ui_core::types::*;
@@ -21,6 +21,8 @@ use mondrian_ui_widgets::{Button, DialogSurface, Dropdown, Label, MenuItem, Text
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Weak;
+
+mod visual_layers;
 
 /// Connection identity and revision of the chooser's last library projection.
 #[derive(Clone)]
@@ -204,6 +206,7 @@ pub(crate) enum ResourceKind {
     ExternalFile,
     ProjectAsset,
     Uri,
+    VisualLayer,
 }
 impl ResourceKind {
     fn message(self) -> &'static str {
@@ -212,6 +215,7 @@ impl ResourceKind {
             Self::ExternalFile => "resource-file",
             Self::ProjectAsset => "resource-project-asset",
             Self::Uri => "resource-uri",
+            Self::VisualLayer => "visual-source-layer-kind",
         }
     }
 }
@@ -220,7 +224,33 @@ pub(crate) enum ResourceUpdate {
     Kind(ResourceKind),
     Text(String),
     Asset(AssetId),
+    VisualLayer(VisualLayerAddress),
     Search(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum VisualLayerAddress {
+    Clip(ClipId),
+    Sequence(SequenceId),
+}
+
+impl VisualLayerAddress {
+    fn from_reference(source: VisualSourceReference) -> Option<Self> {
+        match source {
+            VisualSourceReference::Clip { clip_id, .. } => Some(Self::Clip(clip_id)),
+            VisualSourceReference::Sequence { sequence_id, .. } => {
+                Some(Self::Sequence(sequence_id))
+            }
+            VisualSourceReference::Unbound | VisualSourceReference::Asset { .. } => None,
+        }
+    }
+
+    fn reference(self, retime: mondrian_core::VisualSourceRetime) -> VisualSourceReference {
+        match self {
+            Self::Clip(clip_id) => VisualSourceReference::Clip { clip_id, retime },
+            Self::Sequence(sequence_id) => VisualSourceReference::Sequence { sequence_id, retime },
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum ResourceEditorAction {
@@ -276,6 +306,8 @@ pub(crate) struct ResourceDraft {
     project_file: Option<PathBuf>,
     pub(crate) target: InspectorPropertyTarget,
     pub(crate) original: ParameterResourceReference,
+    visual_original: Option<VisualSourceReference>,
+    visual_layer: Option<VisualLayerAddress>,
     pub(crate) schema: ParameterSchema,
     kind: ResourceKind,
     file: Option<mondrian_core::NativePath>,
@@ -317,6 +349,8 @@ impl ResourceDraft {
             project_file,
             target,
             original,
+            visual_original: None,
+            visual_layer: None,
             schema,
             kind,
             file,
@@ -325,13 +359,101 @@ impl ResourceDraft {
             search: String::new(),
         }
     }
+
+    /// Reuse the cancellable Project Asset picker without turning visual inputs
+    /// into file-path resources or permitting arbitrary URI addresses.
+    pub(crate) fn for_visual_source(
+        target: InspectorPropertyTarget,
+        original: VisualSourceReference,
+        schema: ParameterSchema,
+        session: Option<AuthoringSessionId>,
+        sequence: Option<SequenceId>,
+        project_file: Option<PathBuf>,
+    ) -> Self {
+        let address = match original {
+            VisualSourceReference::Asset { asset_id, .. } => {
+                ParameterResourceReference::ProjectAsset { asset_id }
+            }
+            VisualSourceReference::Unbound
+            | VisualSourceReference::Clip { .. }
+            | VisualSourceReference::Sequence { .. } => ParameterResourceReference::Unbound,
+        };
+        let mut draft = Self::new(target, address, schema, session, sequence, project_file);
+        draft.visual_original = Some(original);
+        draft.visual_layer = VisualLayerAddress::from_reference(original);
+        if draft.visual_layer.is_some() || draft.is_timecode_media_clip() {
+            draft.kind = ResourceKind::VisualLayer;
+        }
+        draft
+    }
+
+    pub(crate) fn is_visual_source(&self) -> bool {
+        self.visual_original.is_some()
+    }
+
+    fn is_timecode_media_clip(&self) -> bool {
+        self.schema.parameter_id.as_str() == mondrian_core::BasicTitle::TIMECODE_MEDIA_CLIP_ID
+    }
+
+    pub(crate) fn is_visual_layer_mode(&self) -> bool {
+        self.kind == ResourceKind::VisualLayer
+    }
+
+    pub(crate) fn confirmed_visual_layer(
+        &self,
+    ) -> Result<Option<VisualLayerAddress>, &'static str> {
+        let address = self.visual_layer.ok_or("visual-source-select-layer")?;
+        let original = self.visual_original.and_then(VisualLayerAddress::from_reference);
+        Ok((original != Some(address)).then_some(address))
+    }
+
+    pub(crate) fn author_visual_layer_action(&self, address: VisualLayerAddress) -> Option<Action> {
+        let retime = self.visual_original?.retime().unwrap_or_default();
+        self.write_property_action(PropertyValue::VisualSource(address.reference(retime)))
+    }
+
+    fn original_property_value(&self) -> PropertyValue {
+        self.visual_original.map_or_else(
+            || PropertyValue::Resource(self.original.clone()),
+            PropertyValue::VisualSource,
+        )
+    }
+
+    fn property_value(&self, reference: ParameterResourceReference) -> Option<PropertyValue> {
+        let Some(original) = self.visual_original else {
+            return Some(PropertyValue::Resource(reference));
+        };
+        let source = match reference {
+            ParameterResourceReference::Unbound => VisualSourceReference::Unbound,
+            ParameterResourceReference::ProjectAsset { asset_id } => VisualSourceReference::Asset {
+                asset_id,
+                retime: original.retime().unwrap_or_default(),
+            },
+            ParameterResourceReference::ExternalFile { .. }
+            | ParameterResourceReference::Uri { .. } => return None,
+        };
+        Some(PropertyValue::VisualSource(source))
+    }
+
     /// Whether the provider admits this reference kind in its authoring schema.
     pub(crate) fn allows_kind(&self, kind: ResourceKind) -> bool {
+        if self.is_timecode_media_clip() {
+            return matches!(kind, ResourceKind::Unbound | ResourceKind::VisualLayer);
+        }
+        if self.is_visual_source() {
+            return match kind {
+                ResourceKind::Unbound | ResourceKind::ProjectAsset | ResourceKind::VisualLayer => {
+                    true
+                }
+                ResourceKind::ExternalFile | ResourceKind::Uri => false,
+            };
+        }
         let binding = match kind {
             ResourceKind::Unbound => return true,
             ResourceKind::ExternalFile => ParameterResourceKind::ExternalFile,
             ResourceKind::ProjectAsset => ParameterResourceKind::ProjectAsset,
             ResourceKind::Uri => ParameterResourceKind::Uri,
+            ResourceKind::VisualLayer => return false,
         };
         self.schema
             .resource
@@ -359,7 +481,9 @@ impl ResourceDraft {
         &self,
     ) -> Result<Option<ParameterResourceReference>, &'static str> {
         let unchanged = match (self.kind, &self.original) {
-            (ResourceKind::Unbound, ParameterResourceReference::Unbound) => true,
+            (ResourceKind::Unbound, ParameterResourceReference::Unbound) => {
+                self.visual_original.and_then(VisualLayerAddress::from_reference).is_none()
+            }
             (ResourceKind::ExternalFile, ParameterResourceReference::ExternalFile { path }) => {
                 self.file.as_ref() == Some(path)
             }
@@ -386,7 +510,10 @@ impl ResourceDraft {
                 return Err("resource-not-admitted");
             }
         }
-        Ok((value != self.original).then_some(value))
+        Ok(
+            (self.property_value(value.clone()).as_ref() != Some(&self.original_property_value()))
+                .then_some(value),
+        )
     }
     pub(crate) fn allows_browse(&self, folder: bool) -> bool {
         self.kind == ResourceKind::ExternalFile
@@ -418,6 +545,7 @@ impl ResourceDraft {
     fn input_message(&self) -> &'static str {
         match self.kind {
             ResourceKind::ProjectAsset => "resource-search-assets",
+            ResourceKind::VisualLayer => "visual-source-search-layers",
             ResourceKind::ExternalFile => match self.path_selection() {
                 Some(ResourcePathSelection::Existing) => "resource-path-existing",
                 Some(ResourcePathSelection::ExistingOrNew) => "resource-path-existing-or-new",
@@ -432,9 +560,12 @@ impl ResourceDraft {
                 self.file.as_ref().map_or_else(String::new, |path| path.display().to_string())
             }
             ResourceKind::Uri => self.uri.clone(),
-            ResourceKind::ProjectAsset => self.search.clone(),
+            ResourceKind::ProjectAsset | ResourceKind::VisualLayer => self.search.clone(),
             ResourceKind::Unbound => String::new(),
         }
+    }
+    fn input_enabled(&self) -> bool {
+        self.kind != ResourceKind::Unbound
     }
     fn update(&mut self, update: ResourceUpdate) {
         match update {
@@ -448,12 +579,17 @@ impl ResourceDraft {
                 _ => {}
             },
             ResourceUpdate::Asset(asset) => self.asset = Some(asset),
+            ResourceUpdate::VisualLayer(address) if self.is_visual_layer_mode() => {
+                self.visual_layer = Some(address);
+            }
+            ResourceUpdate::VisualLayer(_) => {}
             ResourceUpdate::Search(search) => self.search = search,
         }
     }
     pub(crate) fn value(&self) -> Result<ParameterResourceReference, &'static str> {
         let value = match self.kind {
             ResourceKind::Unbound => Ok(ParameterResourceReference::Unbound),
+            ResourceKind::VisualLayer => Err("resource-not-admitted"),
             ResourceKind::ExternalFile => self
                 .file
                 .as_ref()
@@ -487,7 +623,14 @@ impl ResourceDraft {
                 Ok(ParameterResourceReference::Uri { uri: self.uri.clone() })
             }
         }?;
-        if self.schema.resource.as_ref().is_none_or(|contract| !contract.admits(&value)) {
+        let admitted = if self.is_visual_source() {
+            self.schema.value_type == mondrian_core::PropertyValueType::VisualSource
+                && self.schema.validate().is_ok()
+                && self.property_value(value.clone()).is_some()
+        } else {
+            self.schema.resource.as_ref().is_some_and(|contract| contract.admits(&value))
+        };
+        if !admitted {
             return Err("resource-not-admitted");
         }
         Ok(value)
@@ -508,7 +651,7 @@ impl ResourceDraft {
         let matches = |bag: &mondrian_core::automation::PropertyBag, parameter| {
             bag.property_by_address(parameter).is_some_and(|(_, property)| {
                 property.descriptor.schema == self.schema
-                    && matches!(property.static_value(), PropertyValue::Resource(reference) if reference == &self.original)
+                    && &self.original_property_value() == property.static_value()
             })
         };
         if let InspectorPropertyTarget::VideoTransition { transition_id, parameter } = &self.target
@@ -555,21 +698,33 @@ impl ResourceDraft {
 
     pub(crate) fn matches_model(&self, model: &InspectorPanelModel) -> bool {
         self.target.property(model).is_some_and(|property| {
-            property.schema == self.schema
-                && matches!(&property.value, PropertyValue::Resource(reference) if reference == &self.original)
+            property.schema == self.schema && self.original_property_value() == property.value
         })
     }
     pub(crate) fn author_action(&self, value: ParameterResourceReference) -> Option<Action> {
-        if value == self.original {
+        self.write_property_action(self.property_value(value)?)
+    }
+
+    fn write_property_action(&self, value: PropertyValue) -> Option<Action> {
+        if value == self.original_property_value() {
             return None;
         }
         Some(
-            self.target.write_action(|parameter| ParameterValueWrite::Value {
-                parameter,
-                value: PropertyValue::Resource(value),
-            }),
+            self.target
+                .write_action(|parameter| ParameterValueWrite::Value { parameter, value }),
         )
     }
+}
+
+/// The auxiliary color contract currently accepts file-backed, color-managed
+/// pictures. Generated, audio-only and data-texture Assets need other resolvers.
+pub(crate) fn visual_source_asset_is_admitted(asset: &mondrian_assets::AssetRecord) -> bool {
+    matches!(
+        asset.kind,
+        mondrian_assets::AssetKind::Video | mondrian_assets::AssetKind::StillImage
+    ) && !asset.interpretation.payload.is_non_color_data()
+        && !asset.membership.is_retired()
+        && asset.file_path().is_some()
 }
 
 /// Modal editing a resource reference without altering project or library state.
@@ -580,6 +735,8 @@ pub struct ResourceDialog {
     pub(crate) asset_catalog_revision: Option<ResourceAssetCatalogRevision>,
     assets: Vec<ResourceAssetChoice>,
     asset_search_keys: Vec<String>,
+    visual_layers: Vec<visual_layers::VisualLayerChoice>,
+    visual_author_generation: Option<u64>,
     error_key: Option<String>,
     localizer: Localizer,
     surface: DialogSurface,
@@ -615,6 +772,8 @@ impl ResourceDialog {
             asset_catalog_revision,
             assets,
             asset_search_keys,
+            visual_layers: Vec::new(),
+            visual_author_generation: None,
             error_key: None,
             surface: DialogSurface::new(Size::new(320.0, 340.0), Size::new(560.0, 340.0))
                 .with_content_padding(2.0 * theme.spacing.md),
@@ -652,6 +811,7 @@ impl ResourceDialog {
             ResourceKind::Unbound,
             ResourceKind::ExternalFile,
             ResourceKind::ProjectAsset,
+            ResourceKind::VisualLayer,
             ResourceKind::Uri,
         ]
         .into_iter()
@@ -669,14 +829,14 @@ impl ResourceDialog {
             items,
         );
         if replace_input {
-            let asset = self.draft.kind == ResourceKind::ProjectAsset;
+            let search = self.uses_choices();
             self.input = TextInput::new(self.localizer.text(self.draft.input_message()))
                 .with_text(self.draft.text())
-                .enabled(self.draft.kind != ResourceKind::Unbound)
+                .enabled(self.draft.input_enabled())
                 .on_change(move |text| {
                     ResourceEditorAction::Update {
                         id,
-                        update: if asset {
+                        update: if search {
                             ResourceUpdate::Search(text.to_owned())
                         } else {
                             ResourceUpdate::Text(text.to_owned())
@@ -685,8 +845,96 @@ impl ResourceDialog {
                     .action()
                 });
         }
-        self.rebuild_asset_choices();
+        self.rebuild_choices();
         self.layout(self.bounds);
+    }
+
+    pub(crate) fn refresh_visual_layers(
+        &mut self,
+        state: &crate::app::AppState,
+    ) -> mondrian_core::Result<()> {
+        let generation = state.project_author_generation();
+        if self.draft.is_visual_source() && self.visual_author_generation != Some(generation) {
+            // Transition properties have no consuming clip. Only a real
+            // placement can be admitted by the sequence's visual schedule.
+            self.visual_layers = match (state.active_sequence(), self.draft.target.clip_id()) {
+                (Some(sequence), Some(clip_id)) if self.draft.is_timecode_media_clip() => {
+                    let clock = sequence
+                        .find_clip(clip_id)
+                        .and_then(|clip| clip.content.basic_title())
+                        .map(|title| title.timecode())
+                        .transpose()?
+                        .flatten();
+                    let needs_timecode = clock.is_some_and(|clock| {
+                        matches!(
+                            clock.source,
+                            mondrian_core::TitleTimecodeSource::Media { .. }
+                        )
+                    });
+                    visual_layers::timecode_media_clip_choices(sequence, clip_id, needs_timecode)
+                }
+                (Some(sequence), Some(clip_id)) => {
+                    visual_layers::visual_layer_choices(sequence, state.sequences(), clip_id)?
+                }
+                (None, _) | (_, None) => Vec::new(),
+            };
+            self.visual_author_generation = Some(generation);
+            self.rebuild_choices();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admits_visual_layer(&self, address: VisualLayerAddress) -> bool {
+        self.visual_layers.iter().any(|choice| choice.address == address)
+    }
+
+    fn rebuild_choices(&mut self) {
+        if self.draft.is_visual_layer_mode() {
+            self.rebuild_visual_layer_choices();
+        } else {
+            self.rebuild_asset_choices();
+        }
+    }
+
+    fn rebuild_visual_layer_choices(&mut self) {
+        let id = self.draft.id;
+        let query = self.draft.search.to_lowercase();
+        let mut selected_label = None;
+        let mut items = Vec::new();
+        for choice in &self.visual_layers {
+            let label = choice.label(&self.localizer);
+            let selected = self.draft.visual_layer == Some(choice.address);
+            if selected {
+                selected_label = Some(label.clone());
+            }
+            if label.to_lowercase().contains(&query) {
+                items.push(
+                    MenuItem::new(
+                        label,
+                        ResourceEditorAction::Update {
+                            id,
+                            update: ResourceUpdate::VisualLayer(choice.address),
+                        }
+                        .action(),
+                    )
+                    .checked(selected),
+                );
+            }
+        }
+        if !query.is_empty() && items.is_empty() {
+            self.set_error("visual-source-no-layers-match");
+        } else if self.error_key.as_deref() == Some("visual-source-no-layers-match") {
+            self.error_key = None;
+            self.error.set_text(String::new());
+        }
+        let label = selected_label.unwrap_or_else(|| {
+            self.localizer.text(if self.draft.visual_layer.is_some() {
+                "visual-source-unavailable-layer"
+            } else {
+                "visual-source-select-layer"
+            })
+        });
+        self.choices.set_model(label, items);
     }
     fn rebuild_asset_choices(&mut self) {
         let id = self.draft.id;
@@ -705,7 +953,7 @@ impl ResourceDialog {
                 .checked(self.draft.asset == Some(asset.id))
             })
             .collect();
-        if self.asset_mode() && !query.is_empty() && items.is_empty() {
+        if self.draft.kind == ResourceKind::ProjectAsset && !query.is_empty() && items.is_empty() {
             self.set_error("resource-no-assets-match");
         } else if self.error_key.as_deref() == Some("resource-no-assets-match") {
             self.error_key = None;
@@ -733,12 +981,15 @@ impl ResourceDialog {
         self.asset_search_keys = assets.iter().map(|asset| asset.label.to_lowercase()).collect();
         self.assets = assets;
         self.asset_catalog_revision = revision;
-        self.rebuild_asset_choices();
+        self.rebuild_choices();
     }
     pub(crate) fn apply_update(&mut self, update: ResourceUpdate) {
         self.clear_inspection();
         let replace_input = matches!(update, ResourceUpdate::Kind(_));
-        let search = matches!(update, ResourceUpdate::Search(_) | ResourceUpdate::Asset(_));
+        let search = matches!(
+            update,
+            ResourceUpdate::Search(_) | ResourceUpdate::Asset(_) | ResourceUpdate::VisualLayer(_)
+        );
         self.draft.update(update);
         self.error_key = None;
         self.error.set_text(String::new());
@@ -800,8 +1051,8 @@ impl ResourceDialog {
     pub(crate) fn is_composing(&self) -> bool {
         self.input.is_composing()
     }
-    fn asset_mode(&self) -> bool {
-        self.draft.kind == ResourceKind::ProjectAsset
+    fn uses_choices(&self) -> bool {
+        self.draft.kind == ResourceKind::ProjectAsset || self.draft.is_visual_layer_mode()
     }
 }
 impl Widget for ResourceDialog {
@@ -860,7 +1111,7 @@ impl Widget for ResourceDialog {
         if self.kind.is_open() && self.kind.event(event, ctx) == EventResult::Handled {
             return EventResult::Handled;
         }
-        if self.asset_mode()
+        if self.uses_choices()
             && self.choices.is_open()
             && self.choices.event(event, ctx) == EventResult::Handled
         {
@@ -930,8 +1181,8 @@ impl Widget for ResourceDialog {
         match index {
             0 => Some(&self.title),
             1 => Some(&self.kind),
-            2 if self.draft.kind != ResourceKind::Unbound => Some(&self.input),
-            3 if self.asset_mode() => Some(&self.choices),
+            2 if self.draft.input_enabled() => Some(&self.input),
+            3 if self.uses_choices() => Some(&self.choices),
             4 if self.draft.allows_browse(false) => Some(&self.file),
             5 if self.draft.allows_browse(true) => Some(&self.folder),
             6 => Some(&self.error),
@@ -944,8 +1195,8 @@ impl Widget for ResourceDialog {
         match index {
             0 => Some(&mut self.title),
             1 => Some(&mut self.kind),
-            2 if self.draft.kind != ResourceKind::Unbound => Some(&mut self.input),
-            3 if self.asset_mode() => Some(&mut self.choices),
+            2 if self.draft.input_enabled() => Some(&mut self.input),
+            3 if self.uses_choices() => Some(&mut self.choices),
             4 if self.draft.allows_browse(false) => Some(&mut self.file),
             5 if self.draft.allows_browse(true) => Some(&mut self.folder),
             6 => Some(&mut self.error),
@@ -980,6 +1231,172 @@ mod tests {
             None,
             Some(std::env::temp_dir().join("resource-unit.mdp")),
         )
+    }
+
+    fn visual_draft(reference: mondrian_core::VisualSourceReference) -> ResourceDraft {
+        let schema = ParameterSchema::v1(
+            ParameterId::new_static("test.visual_source"),
+            PropertyValue::VisualSource(reference),
+        );
+        ResourceDraft::for_visual_source(
+            InspectorPropertyTarget::Clip {
+                clip_id: ClipId::new(),
+                parameter: AnimationParameterAddress {
+                    animation_track_id: AnimationTrackId::new(),
+                    parameter_id: schema.parameter_id.clone(),
+                },
+            },
+            reference,
+            schema,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn an_existing_clip_or_sequence_reference_requires_an_explicit_clear() {
+        for reference in [
+            VisualSourceReference::Clip { clip_id: ClipId::new(), retime: Default::default() },
+            VisualSourceReference::Sequence {
+                sequence_id: SequenceId::new(),
+                retime: Default::default(),
+            },
+        ] {
+            let mut draft = visual_draft(reference);
+            assert_eq!(draft.confirmed_visual_layer(), Ok(None));
+            assert_eq!(
+                draft.original_property_value(),
+                PropertyValue::VisualSource(reference)
+            );
+            draft.update(ResourceUpdate::Kind(ResourceKind::Unbound));
+            let clear = draft.confirmed_value().unwrap().unwrap();
+            assert_eq!(
+                draft.property_value(clear.clone()),
+                Some(PropertyValue::VisualSource(VisualSourceReference::Unbound))
+            );
+            assert!(draft.author_action(clear).is_some());
+        }
+    }
+
+    #[test]
+    fn visual_source_picker_admits_typed_addresses_and_keeps_retime() {
+        use mondrian_core::{VisualSourceBoundary, VisualSourceReference, VisualSourceRetime};
+        let retime = VisualSourceRetime {
+            time_offset: mondrian_core::TimelineTime::new(-1001, 24000).unwrap(),
+            mode: VisualSourceBoundary::Transparent,
+        };
+        let original = AssetId::new();
+        let mut input = visual_draft(VisualSourceReference::Asset { asset_id: original, retime });
+        assert!(input.is_visual_source());
+        assert!(input.allows_kind(ResourceKind::Unbound));
+        assert!(input.allows_kind(ResourceKind::ProjectAsset));
+        assert!(input.allows_kind(ResourceKind::VisualLayer));
+        assert!(!input.allows_kind(ResourceKind::ExternalFile));
+        assert!(!input.allows_kind(ResourceKind::Uri));
+        assert!(!input.allows_browse(false));
+        assert!(!input.allows_browse(true));
+        assert_eq!(input.confirmed_value(), Ok(None));
+        input.update(ResourceUpdate::Kind(ResourceKind::Uri));
+        assert_eq!(input.kind, ResourceKind::ProjectAsset);
+        let selected = AssetId::new();
+        input.update(ResourceUpdate::Asset(selected));
+        let value = input.confirmed_value().unwrap().unwrap();
+        let Action::Custom { payload, .. } =
+            input.author_action(value).expect("typed author write")
+        else {
+            panic!("canonical action");
+        };
+        let write: ClipWriteParameterValuesPayload = serde_json::from_value(payload).unwrap();
+        let InspectorPropertyTarget::Clip { clip_id, .. } = input.target else {
+            panic!("visual source target is Clip-scoped");
+        };
+        assert_eq!(write.clip_id, clip_id);
+        assert_eq!(write.writes.len(), 1);
+        let ParameterValueWrite::Value { value, .. } = &write.writes[0] else {
+            panic!("value write");
+        };
+        assert_eq!(
+            *value,
+            PropertyValue::VisualSource(VisualSourceReference::Asset {
+                asset_id: selected,
+                retime,
+            })
+        );
+        input.update(ResourceUpdate::Kind(ResourceKind::Unbound));
+        let value = input.confirmed_value().unwrap().unwrap();
+        assert_eq!(
+            input.property_value(value),
+            Some(PropertyValue::VisualSource(VisualSourceReference::Unbound))
+        );
+        input.update(ResourceUpdate::Kind(ResourceKind::ProjectAsset));
+        assert_eq!(
+            input.property_value(input.value().unwrap()),
+            Some(PropertyValue::VisualSource(VisualSourceReference::Asset {
+                asset_id: selected,
+                retime
+            }))
+        );
+    }
+
+    #[test]
+    fn visual_source_picker_defaults_new_sources_without_coercing_path_resources() {
+        use mondrian_core::{VisualSourceReference, VisualSourceRetime};
+        let mut input = visual_draft(VisualSourceReference::Unbound);
+        input.update(ResourceUpdate::Kind(ResourceKind::ProjectAsset));
+        assert_eq!(input.confirmed_value(), Err("resource-asset-required"));
+        let selected = AssetId::new();
+        input.update(ResourceUpdate::Asset(selected));
+        assert_eq!(
+            input.property_value(input.value().unwrap()),
+            Some(PropertyValue::VisualSource(VisualSourceReference::Asset {
+                asset_id: selected,
+                retime: VisualSourceRetime::default()
+            }))
+        );
+        assert!(input
+            .author_action(ParameterResourceReference::ExternalFile {
+                path: PathBuf::from("unexpected.png").into(),
+            })
+            .is_none());
+        assert!(input
+            .author_action(ParameterResourceReference::Uri {
+                uri: "https://example.test/unexpected.png".into(),
+            })
+            .is_none());
+        // Wrong schema families must not be accepted just because the selector
+        // happens to hold an Asset ID.
+        input.schema.value_type = mondrian_core::PropertyValueType::Resource;
+        assert_eq!(input.value(), Err("resource-not-admitted"));
+    }
+
+    #[test]
+    fn visual_source_picker_filters_audio_generated_and_data_assets() {
+        use mondrian_assets::{AssetKind, AssetLibrary, AssetLibraryMembership};
+        let root = tempfile::tempdir().unwrap();
+        let library = AssetLibrary::open(root.path().join("library")).unwrap();
+        let id = library.create_solid_color_asset(Some("classification fixture")).unwrap();
+        let mut asset = library.get_asset(id).unwrap().unwrap();
+        assert!(!visual_source_asset_is_admitted(&asset));
+        asset.kind = AssetKind::Video;
+        assert!(
+            !visual_source_asset_is_admitted(&asset),
+            "generated source is not file-backed"
+        );
+        asset.source = mondrian_core::AssetSource::File(root.path().join("picture.mov"));
+        assert!(visual_source_asset_is_admitted(&asset));
+        asset.kind = AssetKind::StillImage;
+        assert!(visual_source_asset_is_admitted(&asset));
+        asset.interpretation.payload =
+            mondrian_core::timeline_data::AssetColorPayload::NonColorData;
+        assert!(!visual_source_asset_is_admitted(&asset));
+        asset.interpretation.payload =
+            mondrian_core::timeline_data::AssetColorPayload::ColorManaged;
+        asset.kind = AssetKind::Audio;
+        assert!(!visual_source_asset_is_admitted(&asset));
+        asset.kind = AssetKind::Video;
+        asset.membership = AssetLibraryMembership::Retired { at: "fixture".into() };
+        assert!(!visual_source_asset_is_admitted(&asset));
     }
 
     #[test]

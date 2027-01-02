@@ -63,6 +63,7 @@ fn program(
         mondrian_core::WorkingColorSpace::LinearRec709,
         None,
         EffectPreparationContext::new(&cache).with_image_inputs(layouts),
+        false,
     )
 }
 

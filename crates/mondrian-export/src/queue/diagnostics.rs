@@ -152,6 +152,12 @@ pub struct ExportJobVisualDiagnostics {
     pub gpu_visual_data_texture_uploads: u64,
     /// Final GPU visual outputs read back exactly at the encoder-pipe boundary.
     pub gpu_visual_output_readbacks: u64,
+    /// Spatial effect layers recorded by the GPU visual compositor.
+    #[serde(default)]
+    pub gpu_visual_spatial_effect_layers: u64,
+    /// Deliverable frames retried on CPU after a source-local spatial route refusal.
+    #[serde(default)]
+    pub gpu_visual_spatial_cpu_retries: u64,
     /// High-water logical active texture bytes admitted by the GPU Visual Module.
     pub gpu_visual_peak_active_bytes: u64,
     /// High-water active texture count admitted by the GPU Visual Module.
@@ -180,6 +186,18 @@ pub struct ExportJobVisualDiagnostics {
     pub heterogeneous_upload_bytes: u64,
     /// Aggregate completed GPU-to-CPU readback bytes.
     pub heterogeneous_readback_bytes: u64,
+    /// Temporal demand batches completed as one device schedule.
+    #[serde(default)]
+    pub temporal_gpu_schedules: u64,
+    /// Device passes recorded for completed temporal schedules.
+    #[serde(default)]
+    pub temporal_gpu_dispatches: u64,
+    /// Temporal roots read back exactly once at the host boundary.
+    #[serde(default)]
+    pub temporal_gpu_readbacks: u64,
+    /// Temporal batches that kept the scalar executor after a device refusal.
+    #[serde(default)]
+    pub temporal_gpu_cpu_fallbacks: u64,
     /// Most recent bounded completion summary. Exact upload tokens remain in
     /// the renderer-owned completion for the live attempt.
     pub last_heterogeneous_completion: Option<ExportHeterogeneousCompletionEvidence>,

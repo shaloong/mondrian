@@ -479,7 +479,9 @@ fn keyframe_exposure(state: &mut AppState, clip: ClipId) {
     let exposure = effect(state, clip, correction)
         .properties
         .unique_address_for_parameter_id(
-            &mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap(),
+            &mondrian_effects::EffectType::BasicCorrection
+                .parameter_id("master_exposure")
+                .unwrap(),
         )
         .unwrap();
     for (frame, value) in [(0, 0.), (EXPOSURE_END, 1.)] {

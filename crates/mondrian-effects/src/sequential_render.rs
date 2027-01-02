@@ -239,7 +239,7 @@ impl CompiledEffectGraph {
             EffectProcessingBackend::Cpu,
             EffectWorkingPrecision::Float32,
         )?;
-        envelope.admit_current_frame_input()?;
+        self.admit_resolved_frame_input()?;
         for stage in self.stage_bindings() {
             let contract = stage.contract();
             if contract.state_model == EffectStateModel::StatefulSequential {
@@ -323,7 +323,7 @@ impl CompiledEffectGraph {
             EffectProcessingBackend::Cpu,
             EffectWorkingPrecision::Float32,
         )?;
-        envelope.admit_current_frame_input()?;
+        self.admit_resolved_frame_input()?;
         let mut has_frame = false;
         for stage in self.stage_bindings() {
             if stage.contract().state_model == EffectStateModel::StatefulSequential {

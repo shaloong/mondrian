@@ -11,13 +11,15 @@ use std::sync::Arc;
 
 use mondrian_core::types::{BlendMode, Color, ColorEngine};
 use mondrian_core::WorkingColorSpace;
-use mondrian_effects::{CompiledEffectGpuPlan, EffectColorDomain};
+use mondrian_effects::{
+    AuxiliaryPolicy, CompiledEffectGpuPipeline, CompiledEffectGpuPlan, EffectColorDomain,
+};
 
 use crate::{
     product_gpu_working_bytes_per_pixel, CpuColorFrame, CpuSourceColorFrame, GpuColorFrameHandle,
     GpuCompositeError, GpuCompositeLayer, GpuCompositeLayerSource, GpuCompositeRequest,
-    GpuCompositingDiagnostics, GpuFrameCompositor, GpuWorkingFloatDecision,
-    RenderColorStageDiagnostics, RenderColorTransformGpuOptions,
+    GpuCompositingDiagnostics, GpuFrameCompositor, GpuSpatialAuxiliaryRaster,
+    GpuWorkingFloatDecision, RenderColorStageDiagnostics, RenderColorTransformGpuOptions,
     RenderGpuCompositeGraphRecordError, RenderGpuEffectDomainRecordError,
     RenderGpuInputStageRuntimeRecordError, RenderGpuOutputBoundaryRuntime,
     RenderGpuOutputBoundaryRuntimeOwnedBackendContext, RenderInputTransform,
@@ -65,7 +67,8 @@ pub enum GpuVisualFrameSource {
 }
 
 impl GpuVisualFrameSource {
-    fn extent(&self, canvas_width: u32, canvas_height: u32) -> (u32, u32) {
+    /// Actual source-grid dimensions. Procedural solids use the canvas grid.
+    pub fn extent(&self, canvas_width: u32, canvas_height: u32) -> (u32, u32) {
         match self {
             Self::ColorManaged { source, .. } => {
                 let descriptor = source.descriptor();
@@ -99,8 +102,50 @@ pub struct GpuVisualSourceLayer {
     pub transform: [f32; 6],
     /// Exact homogeneous GPU Effect plan.
     pub effect_plan: Arc<CompiledEffectGpuPlan>,
+    /// Source-local spatial chain. A spatial source uses an identity point plan.
+    pub spatial_plan: Option<GpuVisualSpatialPlan>,
     /// Stable Timeline seed.
     pub frame_seed: i64,
+}
+
+/// Source-local spatial execution and its independent second pictures.
+#[derive(Clone)]
+pub struct GpuVisualSpatialPlan {
+    /// Exact ordered Effect pipeline.
+    pub pipeline: Arc<CompiledEffectGpuPipeline>,
+    /// Frozen external rasters used by the pipeline.
+    pub auxiliary: Vec<GpuVisualAuxiliaryInput>,
+}
+
+/// One frozen second-picture slot.
+#[derive(Clone)]
+pub struct GpuVisualAuxiliaryInput {
+    /// Graph-declared slot index.
+    pub slot: u32,
+    /// Resolved working pixels or an explicit transparent boundary.
+    pub picture: GpuVisualAuxiliaryPicture,
+    /// Exact physical sampling of the retained picture.
+    pub sampling: mondrian_core::ImageSampling,
+    /// Registration relative to the primary grid.
+    pub policy: AuxiliaryPolicy,
+    /// Normalized affine transform for graph nodes that use it.
+    pub transform: [f32; 6],
+}
+
+/// Storage of one independently resolved working-space second picture.
+#[derive(Clone)]
+pub enum GpuVisualAuxiliaryPicture {
+    /// Frozen source decoded to CPU working pixels, pending upload.
+    Cpu(Arc<CpuColorFrame>),
+    /// Working texture already owned by this frame closure.
+    Gpu(GpuColorFrameHandle),
+    /// Transparent retime boundary on an admitted raster grid.
+    Transparent {
+        /// Actual raster width.
+        width: u32,
+        /// Actual raster height.
+        height: u32,
+    },
 }
 
 /// One input to a two-source visual transition.
@@ -218,6 +263,20 @@ pub enum GpuVisualFrameActiveWorkingSetEstimateError {
     /// The request carried invalid raster geometry.
     #[error("GPU visual frame dimensions must both be non-zero")]
     EmptyCanvas,
+    /// A source chain cannot be admitted at the source grid.
+    #[error("GPU visual spatial chain cannot run on its {width}x{height} source grid")]
+    InvalidSpatialChain {
+        /// Actual source width.
+        width: u32,
+        /// Actual source height.
+        height: u32,
+    },
+    /// A spatial pipeline already includes any point stages in execution order.
+    #[error("GPU visual source cannot carry both a spatial chain and a nonidentity point plan")]
+    ConflictingSourceEffects,
+    /// Spatial execution currently takes working-linear sources.
+    #[error("GPU visual spatial chain requires the scene-linear effect domain")]
+    UnsupportedSpatialDomain,
     /// Existing renderer frame-table residency could not be represented.
     #[error("GPU visual retained frame-table residency overflowed")]
     RetainedResidencyOverflow,
@@ -344,6 +403,9 @@ pub enum GpuVisualFrameExecutionError {
     /// Shared GPU source-to-working input transform failed.
     #[error("GPU visual input color stage failed: {0:?}")]
     InputColor(Box<RenderGpuInputStageRuntimeRecordError>),
+    /// A frozen second picture could not be uploaded.
+    #[error("GPU visual auxiliary upload failed: {0:?}")]
+    AuxiliaryUpload(Box<crate::RenderGpuWorkingFrameUploadError>),
     /// A source Effect required an external color-domain round trip that failed.
     #[error("GPU visual source Effect-domain execution failed: {0:?}")]
     SourceEffectDomain(Box<RenderGpuEffectDomainRecordError>),
@@ -377,6 +439,15 @@ pub struct GpuVisualFrameExecutor {
 }
 
 impl GpuVisualFrameExecutor {
+    /// Swap a frame owner's active grant between submitted turns. Detached
+    /// stage execution deducts the parent's live images before recording.
+    pub fn replace_resource_grant(
+        &mut self,
+        grant: GpuVisualFrameExecutionResourceGrant,
+    ) -> GpuVisualFrameExecutionResourceGrant {
+        std::mem::replace(&mut self.resource_grant, grant)
+    }
+
     /// Create the retained compositor pipelines for one device lifetime.
     pub fn new(
         device: &wgpu::Device,
@@ -405,6 +476,47 @@ impl GpuVisualFrameExecutor {
         }
     }
 
+    /// Record a temporal picture in the visual owner's resource table. The
+    /// returned root can be sampled by a later node on the same queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_temporal_picture(
+        &self,
+        session: &mut crate::color::GpuColorExecutionSession,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        schedule: &mondrian_effects::PreparedEffectTemporalGpuExecution,
+        frames: &mut dyn mondrian_effects::EffectTemporalFrameProvider,
+        auxiliary: &mut dyn mondrian_effects::EffectTemporalAuxiliaryProvider,
+        working_color_space: WorkingColorSpace,
+        deadline: std::time::Instant,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+        resident_auxiliary: &[crate::temporal_gpu::TemporalGpuResidentAuxiliary],
+    ) -> Result<(GpuColorFrameHandle, usize), crate::temporal_gpu::TemporalGpuExecutionError> {
+        let runtime = session.runtime_mut();
+        let pool = runtime.resource_pool();
+        let (table, ids) = runtime.frame_table_and_ids_mut();
+        crate::temporal_gpu::record_resident_temporal_root(
+            crate::temporal_gpu::TemporalGpuDevice {
+                device,
+                queue,
+                compositor: &self.compositor,
+                ids,
+                table,
+                resource_pool: &pool,
+            },
+            encoder,
+            schedule,
+            frames,
+            auxiliary,
+            working_color_space,
+            deadline,
+            cancellation,
+            self.resource_grant,
+            resident_auxiliary,
+        )
+    }
+
     /// Record a complete working-space visual graph without readback.
     pub fn record(
         &self,
@@ -412,8 +524,52 @@ impl GpuVisualFrameExecutor {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        native_import: Option<&mut crate::NativeVideoImportRuntime>,
+        request: GpuVisualFrameRequest<'_>,
+    ) -> Result<GpuVisualFrameRecord, GpuVisualFrameExecutionError> {
+        self.record_inner(
+            session,
+            device,
+            queue,
+            encoder,
+            native_import,
+            request,
+            false,
+        )
+    }
+
+    /// Record the entering value of one Effect on its own source grid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_effect_input(
+        &self,
+        session: &mut crate::color::GpuColorExecutionSession,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        native_import: Option<&mut crate::NativeVideoImportRuntime>,
+        request: GpuVisualFrameRequest<'_>,
+    ) -> Result<GpuVisualFrameRecord, GpuVisualFrameExecutionError> {
+        self.record_inner(
+            session,
+            device,
+            queue,
+            encoder,
+            native_import,
+            request,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inner(
+        &self,
+        session: &mut crate::color::GpuColorExecutionSession,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
         mut native_import: Option<&mut crate::NativeVideoImportRuntime>,
         request: GpuVisualFrameRequest<'_>,
+        effect_input: bool,
     ) -> Result<GpuVisualFrameRecord, GpuVisualFrameExecutionError> {
         let runtime = session.runtime_mut();
         let mut retained_textures = u64::try_from(runtime.frame_table().len()).map_err(|_| {
@@ -439,13 +595,22 @@ impl GpuVisualFrameExecutor {
                 .ok_or(GpuVisualFrameActiveWorkingSetEstimateError::RetainedResidencyOverflow)
                 .map_err(GpuVisualFrameActiveWorkingSetAdmissionError::from)?;
         }
-        let active_working_set = estimate_gpu_visual_frame_active_working_set(
-            &request,
-            GpuVisualFrameActiveTextureDemand {
-                bytes: retained_bytes,
-                textures: retained_textures,
-            },
-        )
+        let retained = GpuVisualFrameActiveTextureDemand {
+            bytes: retained_bytes,
+            textures: retained_textures,
+        };
+        let active_working_set = if effect_input {
+            let [GpuVisualFrameElement::Source(source)] = request.elements else {
+                return Err(GpuCompositeError::SpatialChainFailed {
+                    pass: "effect_input",
+                    detail: "historical Effect input requires one source".into(),
+                }
+                .into());
+            };
+            estimate_effect_input(&request, source, retained)
+        } else {
+            estimate_gpu_visual_frame_active_working_set(&request, retained)
+        }
         .map_err(GpuVisualFrameActiveWorkingSetAdmissionError::from)?;
         self.resource_grant.admit(active_working_set)?;
         let mut prepared = Vec::with_capacity(request.elements.len());
@@ -526,15 +691,112 @@ impl GpuVisualFrameExecutor {
                         blend_mode: BlendMode::Normal,
                         transform: IDENTITY_AFFINE,
                         effect_plan: None,
+                        spatial_plan: None,
+                        auxiliary: Vec::new(),
                         frame_seed: 0,
                     }));
                 }
             }
         }
 
+        if effect_input {
+            let [PreparedElement::Source(source)] = prepared.as_slice() else {
+                unreachable!("the effect input request admitted exactly one source")
+            };
+            let input = match &source.source {
+                GpuVisualFrameSource::GpuWorking(frame) => frame.clone(),
+                GpuVisualFrameSource::Working(frame) => {
+                    let record = runtime.upload_wgpu_working_frame(device, queue, frame).map_err(
+                        |error| GpuVisualFrameExecutionError::AuxiliaryUpload(Box::new(error)),
+                    )?;
+                    color_stage_diagnostics.accumulate(record.stage_diagnostics);
+                    record.output
+                }
+                GpuVisualFrameSource::Solid(color) => {
+                    runtime
+                        .record_wgpu_solid_source(
+                            &self.compositor,
+                            device,
+                            queue,
+                            encoder,
+                            request.width,
+                            request.height,
+                            request.working_color_space,
+                            *color,
+                        )?
+                        .output
+                }
+                _ => {
+                    return Err(GpuCompositeError::SpatialChainFailed {
+                        pass: "effect_input",
+                        detail: "historical Effect source has no working picture".into(),
+                    }
+                    .into())
+                }
+            };
+            let output = if let Some(pipeline) = &source.spatial_plan {
+                let record = runtime.record_wgpu_spatial_effect_input(
+                    &self.compositor,
+                    device,
+                    queue,
+                    encoder,
+                    &input,
+                    pipeline,
+                    source.frame_seed,
+                    &source.auxiliary_bindings(),
+                )?;
+                compositing_diagnostics.accumulate(record.diagnostics);
+                record.output
+            } else if let Some(plan) = &source.effect_plan {
+                runtime.record_wgpu_point_effect_input(
+                    &self.compositor,
+                    device,
+                    queue,
+                    encoder,
+                    &input,
+                    plan,
+                    source.frame_seed,
+                )?
+            } else {
+                input
+            };
+            return Ok(GpuVisualFrameRecord {
+                output,
+                compact_yuv_sources: u64::from(matches!(
+                    request.elements,
+                    [GpuVisualFrameElement::Source(source)]
+                        if matches!(source.source, GpuVisualFrameSource::CompactYuv { .. })
+                )),
+                working_float_decision: PRODUCT_GPU_WORKING_FLOAT_DECISION,
+                compositing_diagnostics,
+                color_stage_diagnostics,
+                external_adjustment_passes: 0,
+                active_working_set,
+            });
+        }
+
         let layers = prepared.iter().map(PreparedElement::as_composite_layer).collect::<Vec<_>>();
+        let spatial_plans = prepared
+            .iter()
+            .map(|element| match element {
+                PreparedElement::Source(source) => source.spatial_plan.as_deref(),
+                PreparedElement::Adjustment { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        let auxiliary = prepared
+            .iter()
+            .map(|element| match element {
+                PreparedElement::Source(source) => source.auxiliary_bindings(),
+                PreparedElement::Adjustment { .. } => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let auxiliary_groups = if auxiliary.iter().any(|group| !group.is_empty()) {
+            auxiliary.iter().map(Vec::as_slice).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let graph = runtime
-            .record_wgpu_composite_graph(
+            .record_wgpu_composite_graph_with_auxiliary(
                 &self.compositor,
                 device,
                 queue,
@@ -545,6 +807,8 @@ impl GpuVisualFrameExecutor {
                     working_color_space: request.working_color_space,
                     layers: &layers,
                 },
+                &spatial_plans,
+                &auxiliary_groups,
                 request.color_engine,
                 RenderColorTransformGpuOptions::default(),
             )
@@ -662,11 +926,34 @@ impl GpuVisualFrameExecutor {
                 color_stage_diagnostics.accumulate(record.stage_diagnostics);
                 GpuVisualFrameSource::GpuWorking(record.output)
             }
+            GpuVisualFrameSource::Solid(color) if source.spatial_plan.is_some() => {
+                let record = runtime.record_wgpu_solid_source(
+                    &self.compositor,
+                    device,
+                    queue,
+                    encoder,
+                    request.width,
+                    request.height,
+                    request.working_color_space,
+                    *color,
+                )?;
+                GpuVisualFrameSource::GpuWorking(record.output)
+            }
             other => other.clone(),
         };
         if source.effect_plan.is_identity()
             || source.effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb
         {
+            let auxiliary = prepare_visual_auxiliary_inputs(
+                source.spatial_plan.as_ref(),
+                request.working_color_space,
+                &self.compositor,
+                runtime,
+                device,
+                queue,
+                encoder,
+                color_stage_diagnostics,
+            )?;
             return Ok(PreparedSourceLayer {
                 source: prepared_source,
                 opacity: source.opacity,
@@ -674,6 +961,8 @@ impl GpuVisualFrameExecutor {
                 transform: source.transform,
                 effect_plan: (!source.effect_plan.is_identity())
                     .then(|| Arc::clone(&source.effect_plan)),
+                spatial_plan: source.spatial_plan.as_ref().map(|plan| Arc::clone(&plan.pipeline)),
+                auxiliary,
                 frame_seed: source.frame_seed,
             });
         }
@@ -685,6 +974,8 @@ impl GpuVisualFrameExecutor {
             blend_mode: BlendMode::Normal,
             transform: IDENTITY_AFFINE,
             effect_plan: None,
+            spatial_plan: None,
+            auxiliary: Vec::new(),
             frame_seed: source.frame_seed,
         };
         let source_composite_layer = source_layer.as_composite_layer();
@@ -699,6 +990,7 @@ impl GpuVisualFrameExecutor {
                 working_color_space: request.working_color_space,
                 layers: std::slice::from_ref(&source_composite_layer),
             },
+            &[],
         )?;
         compositing_diagnostics.accumulate(materialized.diagnostics);
         let effect = runtime
@@ -725,6 +1017,8 @@ impl GpuVisualFrameExecutor {
             blend_mode: source.blend_mode,
             transform: source.transform,
             effect_plan: None,
+            spatial_plan: None,
+            auxiliary: Vec::new(),
             frame_seed: source.frame_seed,
         })
     }
@@ -761,7 +1055,13 @@ impl GpuVisualFrameExecutor {
             .map(PreparedSourceLayer::as_composite_layer)
             .into_iter()
             .collect::<Vec<_>>();
-        let frame = runtime.record_wgpu_working_composite(
+        let spatial_plan = prepared.as_ref().and_then(|source| source.spatial_plan.as_deref());
+        let auxiliary = prepared
+            .as_ref()
+            .map(PreparedSourceLayer::auxiliary_bindings)
+            .unwrap_or_default();
+        let auxiliary_group = [auxiliary.as_slice()];
+        let frame = runtime.record_wgpu_working_composite_with_auxiliary(
             &self.compositor,
             device,
             queue,
@@ -772,10 +1072,48 @@ impl GpuVisualFrameExecutor {
                 working_color_space: request.working_color_space,
                 layers: &layers,
             },
+            if spatial_plan.is_some() {
+                std::slice::from_ref(&spatial_plan)
+            } else {
+                &[]
+            },
+            if auxiliary.is_empty() {
+                &[]
+            } else {
+                &auxiliary_group
+            },
         )?;
         compositing_diagnostics.accumulate(frame.diagnostics);
         Ok(frame.output)
     }
+}
+
+fn estimate_effect_input(
+    request: &GpuVisualFrameRequest<'_>,
+    source: &GpuVisualSourceLayer,
+    retained: GpuVisualFrameActiveTextureDemand,
+) -> Result<GpuVisualFrameActiveWorkingSetEstimate, GpuVisualFrameActiveWorkingSetEstimateError> {
+    let mut estimate =
+        GpuVisualFrameActiveWorkingSetEstimate { retained_closure: retained, ..Default::default() };
+    estimate_visual_source(request, source, &mut estimate)?;
+    let (width, height) = source.source.extent(request.width, request.height);
+    let stage = GpuVisualFrameActiveWorkingSetStage::Effects;
+    let extra = u64::from(
+        matches!(source.source, GpuVisualFrameSource::Solid(_)) && source.spatial_plan.is_none(),
+    ) + u64::from(
+        !source.effect_plan.is_identity()
+            && source.effect_plan.processing_domain() == EffectColorDomain::SceneLinearRgb,
+    );
+    estimate
+        .effects
+        .checked_add(repeated_texture_demand(width, height, extra, stage)?, stage)?;
+    estimate.total = retained;
+    estimate.total.checked_add(
+        estimate.source_materialization,
+        GpuVisualFrameActiveWorkingSetStage::SourceMaterialization,
+    )?;
+    estimate.total.checked_add(estimate.effects, stage)?;
+    Ok(estimate)
 }
 
 /// Estimate one complete visual node plus GPU frames retained by earlier
@@ -905,10 +1243,20 @@ fn estimate_visual_source(
     estimate: &mut GpuVisualFrameActiveWorkingSetEstimate,
 ) -> Result<(), GpuVisualFrameActiveWorkingSetEstimateError> {
     let (width, height) = source.source.extent(request.width, request.height);
+    if let Some(spatial) = &source.spatial_plan {
+        if !source.effect_plan.is_identity() {
+            return Err(GpuVisualFrameActiveWorkingSetEstimateError::ConflictingSourceEffects);
+        }
+        let stage = GpuVisualFrameActiveWorkingSetStage::Effects;
+        estimate
+            .effects
+            .checked_add(estimate_visual_spatial_plan(spatial, width, height)?, stage)?;
+    }
     let upload_textures = match source.source {
         GpuVisualFrameSource::ColorManaged { .. } | GpuVisualFrameSource::Native { .. } => 2,
         GpuVisualFrameSource::CompactYuv { .. } => 1,
         GpuVisualFrameSource::Working(_) | GpuVisualFrameSource::DataTexture(_) => 1,
+        GpuVisualFrameSource::Solid(_) if source.spatial_plan.is_some() => 1,
         GpuVisualFrameSource::GpuWorking(_) | GpuVisualFrameSource::Solid(_) => 0,
     };
     if upload_textures > 0 {
@@ -949,6 +1297,80 @@ fn estimate_visual_source(
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn estimate_visual_spatial_plan(
+    spatial: &GpuVisualSpatialPlan,
+    width: u32,
+    height: u32,
+) -> Result<GpuVisualFrameActiveTextureDemand, GpuVisualFrameActiveWorkingSetEstimateError> {
+    estimate_segment_spatial_plan(spatial, width, height, None)
+}
+
+/// Destinations already charged to one ordered compositor segment, by grid.
+#[derive(Default)]
+pub(crate) struct SegmentSpatialOutputs(
+    std::collections::HashMap<mondrian_effects::EffectFrameExtent, u64>,
+);
+
+pub(crate) fn estimate_segment_spatial_plan(
+    spatial: &GpuVisualSpatialPlan,
+    width: u32,
+    height: u32,
+    segment: Option<&mut SegmentSpatialOutputs>,
+) -> Result<GpuVisualFrameActiveTextureDemand, GpuVisualFrameActiveWorkingSetEstimateError> {
+    if spatial.pipeline.processing_domain() != EffectColorDomain::SceneLinearRgb {
+        return Err(GpuVisualFrameActiveWorkingSetEstimateError::UnsupportedSpatialDomain);
+    }
+    let slots = spatial.auxiliary.iter().map(|input| input.slot).collect::<Vec<_>>();
+    let plan = crate::spatial_driver::gpu_spatial_chain_plan_with_auxiliary(
+        &spatial.pipeline,
+        width,
+        height,
+        &slots,
+    )
+    .map_err(
+        |_| GpuVisualFrameActiveWorkingSetEstimateError::InvalidSpatialChain { width, height },
+    )?;
+    let stage = GpuVisualFrameActiveWorkingSetStage::Effects;
+    let textures = plan
+        .scratch_texture_demand()
+        .ok_or(GpuVisualFrameActiveWorkingSetEstimateError::ArithmeticOverflow { stage })?;
+    let mut demand = GpuVisualFrameActiveTextureDemand { bytes: plan.scratch_bytes, textures };
+    let outputs = if let Some(segment) = segment
+        && let Some(extent) = plan.alternating_output_extent()
+    {
+        let resident = segment.0.entry(extent).or_default();
+        let required = plan.stage_outputs.textures.min(2);
+        let additional = required.saturating_sub(*resident);
+        *resident = (*resident).max(required);
+        repeated_texture_demand(extent.width(), extent.height(), additional, stage)?
+    } else {
+        plan.stage_outputs
+    };
+    demand.checked_add(outputs, stage)?;
+    let mut uploads = std::collections::HashSet::new();
+    let mut transparent = std::collections::HashSet::new();
+    for input in &spatial.auxiliary {
+        let (width, height) = match &input.picture {
+            GpuVisualAuxiliaryPicture::Cpu(frame) => {
+                if !uploads.insert(frame.rgba_f32() as *const _) {
+                    continue;
+                }
+                let descriptor = frame.descriptor();
+                (descriptor.width, descriptor.height)
+            }
+            GpuVisualAuxiliaryPicture::Transparent { width, height } => {
+                if !transparent.insert((*width, *height)) {
+                    continue;
+                }
+                (*width, *height)
+            }
+            GpuVisualAuxiliaryPicture::Gpu(_) => continue,
+        };
+        demand.checked_add(repeated_texture_demand(width, height, 1, stage)?, stage)?;
+    }
+    Ok(demand)
 }
 
 fn repeated_texture_demand(
@@ -1003,10 +1425,23 @@ struct PreparedSourceLayer {
     blend_mode: BlendMode,
     transform: [f32; 6],
     effect_plan: Option<Arc<CompiledEffectGpuPlan>>,
+    spatial_plan: Option<Arc<CompiledEffectGpuPipeline>>,
+    auxiliary: Vec<PreparedAuxiliaryInput>,
     frame_seed: i64,
 }
 
+pub(crate) struct PreparedAuxiliaryInput {
+    slot: u32,
+    frame: GpuColorFrameHandle,
+    sampling: mondrian_core::ImageSampling,
+    policy: AuxiliaryPolicy,
+    transform: [f32; 6],
+}
+
 impl PreparedSourceLayer {
+    fn auxiliary_bindings(&self) -> Vec<GpuSpatialAuxiliaryRaster<'_>> {
+        visual_auxiliary_bindings(&self.auxiliary)
+    }
     fn as_composite_layer(&self) -> GpuCompositeLayer<'_> {
         GpuCompositeLayer {
             source: match &self.source {
@@ -1027,6 +1462,204 @@ impl PreparedSourceLayer {
             transform: self.transform,
             effect_plan: self.effect_plan.as_deref(),
             frame_seed: self.frame_seed,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_visual_auxiliary_inputs(
+    plan: Option<&GpuVisualSpatialPlan>,
+    working_color_space: WorkingColorSpace,
+    compositor: &GpuFrameCompositor,
+    runtime: &mut RenderGpuOutputBoundaryRuntime,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+    diagnostics: &mut RenderColorStageDiagnostics,
+) -> Result<Vec<PreparedAuxiliaryInput>, GpuVisualFrameExecutionError> {
+    let Some(plan) = plan else {
+        return Ok(Vec::new());
+    };
+    let mut uploads = std::collections::HashMap::<_, GpuColorFrameHandle>::new();
+    let mut transparent = std::collections::HashMap::<_, GpuColorFrameHandle>::new();
+    plan.auxiliary
+        .iter()
+        .map(|input| {
+            let frame = match &input.picture {
+                GpuVisualAuxiliaryPicture::Gpu(frame) => frame.clone(),
+                GpuVisualAuxiliaryPicture::Cpu(frame) => {
+                    let key = frame.rgba_f32() as *const _;
+                    if let Some(existing) = uploads.get(&key) {
+                        existing.clone()
+                    } else {
+                        let record = runtime
+                            .upload_wgpu_working_frame(device, queue, frame)
+                            .map_err(|error| {
+                                GpuVisualFrameExecutionError::AuxiliaryUpload(Box::new(error))
+                            })?;
+                        diagnostics.accumulate(record.stage_diagnostics);
+                        uploads.insert(key, record.output.clone());
+                        record.output
+                    }
+                }
+                GpuVisualAuxiliaryPicture::Transparent { width, height } => {
+                    let key = (*width, *height);
+                    if let Some(existing) = transparent.get(&key) {
+                        existing.clone()
+                    } else {
+                        let output = runtime
+                            .record_wgpu_solid_source(
+                                compositor,
+                                device,
+                                queue,
+                                encoder,
+                                *width,
+                                *height,
+                                working_color_space,
+                                Color::TRANSPARENT,
+                            )?
+                            .output;
+                        transparent.insert(key, output.clone());
+                        output
+                    }
+                }
+            };
+            Ok(PreparedAuxiliaryInput {
+                slot: input.slot,
+                frame,
+                sampling: input.sampling,
+                policy: input.policy,
+                transform: input.transform,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn visual_auxiliary_bindings(
+    auxiliary: &[PreparedAuxiliaryInput],
+) -> Vec<GpuSpatialAuxiliaryRaster<'_>> {
+    auxiliary
+        .iter()
+        .map(|input| GpuSpatialAuxiliaryRaster {
+            slot: input.slot,
+            frame: &input.frame,
+            sampling: input.sampling,
+            transform: input.transform,
+            policy: input.policy,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod spatial_grant_tests {
+    use super::*;
+    use mondrian_effects::{
+        compile_reference_render_graph, lower_effect_graph_to_gpu_pipeline,
+        EffectGraphBuilderState, EffectRenderOp, ShadowHighlightGrade,
+    };
+
+    #[test]
+    fn mixed_spatial_grant_tracks_actual_stage_rasters_and_private_storage() {
+        use mondrian_effects::{DetailPreservingUpscaleGrade, InvertChannels, UpscaleAlpha};
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::Invert {
+            channels: InvertChannels::RedGreenAlpha,
+            blend_with_original: 0.25,
+        });
+        graph.append_unary(EffectRenderOp::DetailPreservingUpscale {
+            grade: DetailPreservingUpscaleGrade::new(200., 0., 50., UpscaleAlpha::Bicubic).unwrap(),
+        });
+        graph.append_unary(EffectRenderOp::GaussianBlur { radius: 3. });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let plan = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 320, 180).unwrap();
+        assert_eq!(plan.stage_outputs.textures, 3);
+        let spatial = GpuVisualSpatialPlan {
+            pipeline: Arc::new(pipeline),
+            auxiliary: Vec::new(),
+        };
+        let demand = estimate_visual_spatial_plan(&spatial, 320, 180).unwrap();
+        // The first output is still 320×180. The two remaining outputs
+        // and the private blur ping-pong plane are at 640×360.
+        assert_eq!(demand.textures, 4);
+        assert_eq!(
+            demand.bytes,
+            16 * (320 * 180 + 2 * 640 * 360) + plan.scratch_bytes
+        );
+        assert_exact_grant(demand);
+    }
+
+    #[test]
+    fn shadow_highlight_grant_covers_the_output_and_private_window() {
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::ShadowHighlight {
+            grade: ShadowHighlightGrade::default(),
+        });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let spatial = GpuVisualSpatialPlan {
+            pipeline: Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap()),
+            auxiliary: vec![],
+        };
+        let effects = estimate_visual_spatial_plan(&spatial, 640, 360).unwrap();
+        assert_eq!(effects.textures, 2);
+        assert_eq!(effects.bytes, 640 * 360 * 32 + 20_960);
+        assert_exact_grant(effects);
+    }
+
+    #[test]
+    fn mixed_private_resources_exhaust_both_grants_at_the_admitted_limit() {
+        use mondrian_effects::{IntegratedColorGrade, IntegratedColorParameters, PrismBlurGrade};
+        let mut graph = EffectGraphBuilderState::new();
+        let grade = IntegratedColorGrade::new(
+            IntegratedColorParameters {
+                hsl_set_color: [0.8, 0.25, 0.1, 1.],
+                hsl_blur: 12.,
+                hsl_show_mask: true,
+                ..Default::default()
+            },
+            mondrian_core::WorkingColorSpace::LinearRec709,
+        )
+        .unwrap();
+        graph.append_unary(EffectRenderOp::IntegratedColor { grade });
+        graph.append_unary(EffectRenderOp::PrismBlur { grade: PrismBlurGrade::default() });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let spatial = GpuVisualSpatialPlan {
+            pipeline: Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap()),
+            auxiliary: Vec::new(),
+        };
+        let demand = estimate_visual_spatial_plan(&spatial, 1280, 720).unwrap();
+        // Two stage outputs, one grading image and two masks, one optical intermediate.
+        assert_eq!(demand.textures, 6);
+        assert_exact_grant(demand);
+    }
+
+    fn assert_exact_grant(effects: GpuVisualFrameActiveTextureDemand) {
+        // Input materialization is admitted by its own stage. Isolate the
+        // amount this stage adds to the enclosing visual frame.
+        let estimate = GpuVisualFrameActiveWorkingSetEstimate {
+            effects,
+            total: effects,
+            ..Default::default()
+        };
+        let admit = |bytes, textures| {
+            GpuVisualFrameExecutionResourceGrant::new(bytes, textures).admit(estimate)
+        };
+        assert!(admit(effects.bytes, effects.textures).is_ok());
+        for (bytes, textures) in [
+            (effects.bytes - 1, effects.textures),
+            (effects.bytes, effects.textures - 1),
+        ] {
+            assert_eq!(
+                admit(bytes, textures),
+                Err(
+                    GpuVisualFrameActiveWorkingSetAdmissionError::GrantExceeded {
+                        required_bytes: effects.bytes,
+                        required_textures: effects.textures,
+                        granted_bytes: bytes,
+                        granted_textures: textures,
+                    }
+                )
+            );
         }
     }
 }

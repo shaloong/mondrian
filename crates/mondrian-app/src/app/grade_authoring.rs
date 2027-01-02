@@ -137,6 +137,14 @@ impl AppState {
     }
 
     fn add_grade_effect(&mut self, payload: GradeAddEffectPayload) -> Result<()> {
+        if payload.effect_type.requires_title_geometry() {
+            return Err(grade_error("Vector Motion belongs to an editable title"));
+        }
+        if payload.effect_type.requires_clip_media() {
+            return Err(grade_error(
+                "Motion analysis belongs to an individual video Clip",
+            ));
+        }
         let mut effect = self.instantiate_effect_for_active_sequence(
             payload.effect_type.clone(),
             "add_grade_effect",

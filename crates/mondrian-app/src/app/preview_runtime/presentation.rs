@@ -104,7 +104,22 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         if carrier == PreviewPresentationCarrier::ExternalGpu
             && !transport.is_playing()
             && matches!(generation_binding, PreviewGenerationBinding::Current(_))
-            && let Some((_, output)) = self.registered_exact_current_gpu_output_artifact()
+            && let Some((key, output)) = self.registered_exact_current_gpu_output_artifact()
+            && (!key.requires_auxiliary_revalidation
+                || color_context
+                    .output_color_space()
+                    .color()
+                    .and_then(|program_output| {
+                        RenderMonitorAdaptation::new(
+                            program_output,
+                            display_color_space,
+                            color_context.engine().clone(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|adaptation| {
+                        self.can_reuse_auxiliary_gpu_output(snapshot, &key, &adaptation)
+                    }))
         {
             // The Window already owns the final output for this exact still
             // generation. Resolving its retired decoder inputs again would
@@ -295,6 +310,34 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         ));
                     }
                     let render_cache_hit = cached_working.is_some();
+                    let _auxiliary_work_reservation = if cached_working.is_none() {
+                        let required =
+                            match crate::app::preview_auxiliary::resolved_auxiliary_working_bytes(
+                                &evaluation.elements,
+                            ) {
+                                Ok(required) => required,
+                                Err(error) => {
+                                    return self.observe_preview_state(
+                                        PreviewPresentationState::Unavailable(
+                                            error.unavailability(),
+                                        ),
+                                    )
+                                }
+                            };
+                        match crate::app::preview_auxiliary::reserve_auxiliary_working_set(
+                            &mut self.frame_store.borrow_mut(),
+                            required,
+                        ) {
+                            Ok(reservation) => reservation,
+                            Err(reason) => {
+                                return self.observe_preview_state(
+                                    PreviewPresentationState::Unavailable(reason),
+                                )
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let cancellation = self.execution.borrow().generation_cancellation();
                     let mut checkpoint = || {
                         cancellation

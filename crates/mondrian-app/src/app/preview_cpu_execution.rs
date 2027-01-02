@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use mondrian_core::types::{BlendMode, ColorSpace};
 use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError};
 use mondrian_effects::{
-    CompiledEffectGraph, EffectExecutionError, EffectFloatExecutionError,
-    EffectFloatUnsupportedReason,
+    mask_path_stroke::MaskPathStrokeError, AutoCorrectError, CompiledEffectGraph,
+    EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
+    ShadowHighlightError,
 };
 use mondrian_renderer::{
     color::{
@@ -34,6 +35,8 @@ use super::preview_viewer_plan::{ResolvedPreviewElement, ResolvedPreviewTransiti
 /// Typed failure from the shared CPU Preview execution path.
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum PreviewCpuExecutionError {
+    #[error("auxiliary source registration is blocked: {detail}")]
+    AuxiliaryRegistration { detail: String },
     #[error(transparent)]
     WorkingFrame(#[from] MediaPreviewWorkingFrameError),
     #[error("Timeline composition failed: {0}")]
@@ -54,6 +57,14 @@ pub(crate) enum PreviewCpuExecutionError {
         #[source]
         source: std::sync::Arc<mondrian_renderer::color::CpuSignalMonitoringError>,
     },
+}
+
+impl From<mondrian_effects::EffectFloatFrameError> for PreviewCpuExecutionError {
+    fn from(error: mondrian_effects::EffectFloatFrameError) -> Self {
+        Self::TimelineComposite(TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::FrameContract(error),
+        })
+    }
 }
 
 impl PreviewCpuExecutionError {
@@ -94,6 +105,10 @@ impl PreviewCpuExecutionError {
             .with_exclusive_instance_wait(Some(origin));
         }
         match self {
+            Self::AuxiliaryRegistration { .. } => PreviewUnavailability::blocked(
+                PreviewOutputStage::InputAdaptation,
+                self.to_string(),
+            ),
             Self::WorkingFrame(MediaPreviewWorkingFrameError::NativeSurfaceRequiresGpu {
                 ..
             })
@@ -106,22 +121,28 @@ impl PreviewCpuExecutionError {
             Self::WorkingFrame(MediaPreviewWorkingFrameError::InputColorTransform { .. }) => {
                 PreviewUnavailability::failed(PreviewOutputStage::InputAdaptation, self.to_string())
             }
-            Self::TimelineComposite(TimelineCompositeError::FloatEffect {
-                reason: EffectFloatExecutionError::Stopped { .. },
-            }) => PreviewUnavailability::stopped(
-                PreviewOutputStage::TimelineComposite,
-                self.to_string(),
-            ),
-            Self::TimelineComposite(error) if timeline_composite_is_blocked(error) => {
-                PreviewUnavailability::blocked(
-                    PreviewOutputStage::TimelineComposite,
-                    self.to_string(),
-                )
+            Self::TimelineComposite(error) => {
+                let stage = PreviewOutputStage::TimelineComposite;
+                let (detail, stopped) = match error {
+                    TimelineCompositeError::FloatEffect {
+                        reason: EffectFloatExecutionError::MaskPathStroke(reason),
+                    } => (reason.to_string(), *reason == MaskPathStrokeError::Canceled),
+                    TimelineCompositeError::FloatEffect {
+                        reason: EffectFloatExecutionError::ParticleSystem(reason),
+                    } => (reason.to_string(), false),
+                    TimelineCompositeError::FloatEffect {
+                        reason: EffectFloatExecutionError::Stopped { .. },
+                    } => (self.to_string(), true),
+                    _ => (self.to_string(), false),
+                };
+                if stopped {
+                    PreviewUnavailability::stopped(stage, detail)
+                } else if timeline_composite_is_blocked(error) {
+                    PreviewUnavailability::blocked(stage, detail)
+                } else {
+                    PreviewUnavailability::failed(stage, detail)
+                }
             }
-            Self::TimelineComposite(_) => PreviewUnavailability::failed(
-                PreviewOutputStage::TimelineComposite,
-                self.to_string(),
-            ),
             Self::ProgramOutputIdentity { .. } | Self::ProgramOutputTransform(_) => {
                 PreviewUnavailability::blocked(PreviewOutputStage::ProgramOutput, self.to_string())
             }
@@ -152,11 +173,15 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
                 | EffectExecutionError::ProcessorUserBlocked { .. }
                 | EffectExecutionError::ImageScaleNotAdmitted { .. }
                 | EffectExecutionError::InputUnavailable { .. }
+                | EffectExecutionError::AuxiliaryFrameMissing { .. }
+                | EffectExecutionError::InvalidAuxiliaryFrame { .. }
+                | EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded { .. }
+                | EffectExecutionError::AuxiliaryRequiresFloat32
         ),
         TimelineCompositeError::FloatEffect { reason } => float_execution_is_blocked(reason),
         TimelineCompositeError::MediaFrameContractMismatch { .. }
         | TimelineCompositeError::MediaFrameStorageLengthMismatch { .. } => false,
-        TimelineCompositeError::CpuWorkingSet(_) => false,
+        TimelineCompositeError::CpuWorkingSet(_) => true,
     }
 }
 
@@ -188,6 +213,82 @@ fn float_execution_is_blocked(mut error: &EffectFloatExecutionError) -> bool {
                         | EffectExecutionError::InputUnavailable { .. }
                 )
             }
+            EffectFloatExecutionError::AuxiliaryInput(error) => {
+                return matches!(
+                    error,
+                    EffectExecutionError::ColorDomainConversionRequired { .. }
+                        | EffectExecutionError::ColorDomainBlocked { .. }
+                        | EffectExecutionError::InvalidColorDomainPlan
+                        | EffectExecutionError::CustomProcessorUnavailable { .. }
+                        | EffectExecutionError::ProcessorUserBlocked { .. }
+                        | EffectExecutionError::ImageScaleNotAdmitted { .. }
+                        | EffectExecutionError::InputUnavailable { .. }
+                        | EffectExecutionError::AuxiliaryFrameMissing { .. }
+                        | EffectExecutionError::InvalidAuxiliaryFrame { .. }
+                        | EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded { .. }
+                        | EffectExecutionError::AuxiliaryRequiresFloat32
+                )
+            }
+            EffectFloatExecutionError::GlassFailed { .. } => return true,
+            EffectFloatExecutionError::MaskPathStroke(reason) => {
+                return matches!(
+                    reason,
+                    MaskPathStrokeError::InvalidGeometry { .. }
+                        | MaskPathStrokeError::InvalidControl { .. }
+                        | MaskPathStrokeError::BudgetExceeded { .. }
+                        | MaskPathStrokeError::DabPhaseLimitExceeded
+                        | MaskPathStrokeError::RegionOutsideExtent
+                )
+            }
+            EffectFloatExecutionError::MotionWarp(reason) => {
+                use mondrian_effects::MotionWarpError;
+                return matches!(
+                    reason,
+                    MotionWarpError::Coordinates
+                        | MotionWarpError::Grid
+                        | MotionWarpError::Degenerate
+                );
+            }
+            EffectFloatExecutionError::PointTrails(reason) => {
+                use mondrian_effects::PointTrailsError;
+                return matches!(
+                    reason,
+                    PointTrailsError::Budget
+                        | PointTrailsError::Geometry
+                        | PointTrailsError::Smoothing
+                );
+            }
+            EffectFloatExecutionError::ParticleSystem(reason) => {
+                return matches!(
+                    reason,
+                    mondrian_effects::particle_system::ParticleError::InvalidControl(_)
+                        | mondrian_effects::particle_system::ParticleError::Time(_)
+                        | mondrian_effects::particle_system::ParticleError::IndexBudget
+                )
+            }
+            EffectFloatExecutionError::AutoCorrect(AutoCorrectError::TemporalWindowRequired)
+            | EffectFloatExecutionError::ShadowHighlight(
+                ShadowHighlightError::TemporalWindowRequired,
+            ) => return true,
+            EffectFloatExecutionError::OcioColorSpaceTransform(_)
+            | EffectFloatExecutionError::AutoCorrect(_)
+            | EffectFloatExecutionError::ShadowHighlight(_)
+            | EffectFloatExecutionError::PaintBucket(_)
+            | EffectFloatExecutionError::PixelBurst(_)
+            | EffectFloatExecutionError::SphereGrid(_)
+            | EffectFloatExecutionError::Plasma(_)
+            | EffectFloatExecutionError::ContourLights(_)
+            | EffectFloatExecutionError::Paint(_)
+            | EffectFloatExecutionError::Liquify(_)
+            | EffectFloatExecutionError::DeadPixelFixer(_)
+            | EffectFloatExecutionError::Caustics(_)
+            | EffectFloatExecutionError::WaveWorld(_)
+            | EffectFloatExecutionError::Fog3D(_)
+            | EffectFloatExecutionError::TimeDisplacement(_)
+            | EffectFloatExecutionError::CardField(_)
+            | EffectFloatExecutionError::Shatter(_)
+            | EffectFloatExecutionError::Foam(_)
+            | EffectFloatExecutionError::VideoCollage(_) => return false,
             EffectFloatExecutionError::FrameContract(_)
             | EffectFloatExecutionError::ImageSupport(_)
             | EffectFloatExecutionError::Stopped { .. }
@@ -311,9 +412,53 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
     let mut input_color_diagnostics = Vec::new();
     let mut input_color_stage_diagnostics = RenderColorStageDiagnostics::default();
 
+    let mut auxiliary_bindings = Vec::new();
+    let mut auxiliary_occurrences = Vec::new();
+    for (index, mut element) in resolved.iter().enumerate() {
+        while let ResolvedPreviewElement::WithAuxiliary { element: inner, inputs } = element {
+            for input in inputs {
+                auxiliary_bindings.push(input);
+                if !input.sources.is_empty() {
+                    auxiliary_occurrences.push((index, input.side));
+                }
+            }
+            element = inner;
+        }
+    }
+    super::preview_auxiliary::preflight_auxiliary_composite(
+        width,
+        height,
+        resolved,
+        &auxiliary_bindings,
+        scratch,
+    )?;
+    let auxiliary_rasters = super::preview_auxiliary::prepare_auxiliary_rasters(
+        &auxiliary_bindings,
+        scratch,
+        control,
+        &mut input_color_diagnostics,
+        &mut input_color_stage_diagnostics,
+    )?;
+    let auxiliary_inputs = auxiliary_rasters.iter().map(|set| set.inputs()).collect::<Vec<_>>();
+    let auxiliary_sets = auxiliary_rasters
+        .iter()
+        .zip(&auxiliary_inputs)
+        .zip(auxiliary_occurrences)
+        .map(|((set, inputs), (index, side))| {
+            mondrian_renderer::TimelineAuxiliaryInputs::new(
+                &set.binding.graph,
+                set.binding.primary_extent,
+                inputs,
+            )
+            .for_occurrence(index, side)
+        })
+        .collect::<Vec<_>>();
+
     for element in resolved {
         preview_processor_checkpoint(control)?;
+        let element = element.without_auxiliary();
         match element {
+            ResolvedPreviewElement::WithAuxiliary { .. } => unreachable!("context was peeled"),
             ResolvedPreviewElement::SolidColor(layer) => {
                 working_elements.push(PreviewWorkingElement::SolidColor(layer.clone()));
             }
@@ -433,7 +578,8 @@ pub(crate) fn composite_resolved_preview_working_with_inputs(
                 color_context.engine(),
                 color_context.working_color_space(),
                 sampling,
-            ),
+            )
+            .with_auxiliary_inputs(&auxiliary_sets),
             scratch,
             control,
             inputs,
@@ -690,6 +836,222 @@ fn duration_us(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use crate::app::preview_unavailability::PreviewUnavailabilityDisposition;
+    use mondrian_effects::{
+        ContourLightsError, PaintBucketError, PixelBurstError, SphereGridError,
+    };
+
+    #[test]
+    fn auxiliary_input_refusals_are_blocked_without_processor_feedback() {
+        for error in [
+            EffectExecutionError::AuxiliaryFrameMissing { slot: 2 },
+            EffectExecutionError::InvalidAuxiliaryFrame { slot: 2, reason: "format_mismatch" },
+            EffectExecutionError::AuxiliaryWorkingSetBudgetExceeded {
+                required_bytes: 80,
+                budget_bytes: 79,
+            },
+        ] {
+            for error in [
+                TimelineCompositeError::EncodedEffect(error.clone()),
+                TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::AuxiliaryInput(error.clone()),
+                },
+            ] {
+                let error = PreviewCpuExecutionError::TimelineComposite(error);
+                assert!(error.processor_blocked().is_none());
+                let unavailable = error.unavailability();
+                assert_eq!(
+                    unavailable.disposition(),
+                    PreviewUnavailabilityDisposition::Blocked
+                );
+                assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+                assert_eq!(unavailable.code(), "preview.blocked.timeline_composite");
+            }
+        }
+        assert!(timeline_composite_is_blocked(
+            &TimelineCompositeError::EncodedEffect(EffectExecutionError::AuxiliaryRequiresFloat32,)
+        ));
+    }
+
+    #[test]
+    fn auto_correct_temporal_window_is_blocked_but_invalid_authored_fields_fail() {
+        use AutoCorrectError::{NonFinite, OutOfRange, TemporalWindowRequired};
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+
+        for (reason, disposition, detail) in [
+            (TemporalWindowRequired, Blocked, "TemporalWindowRequired"),
+            (NonFinite("trim_black"), Failed, "NonFinite(\"trim_black\")"),
+            (
+                OutOfRange("trim_black"),
+                Failed,
+                "OutOfRange(\"trim_black\")",
+            ),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::AutoCorrect(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn shadow_highlight_temporal_window_is_blocked_but_invalid_authored_fields_fail() {
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+        use ShadowHighlightError::{NonFinite, OutOfRange, TemporalWindowRequired, WrongType};
+
+        for (reason, disposition, detail) in [
+            (TemporalWindowRequired, Blocked, "TemporalWindowRequired"),
+            (
+                NonFinite { parameter: "temporal_smoothing" },
+                Failed,
+                "NonFinite",
+            ),
+            (
+                OutOfRange { parameter: "scene_detection" },
+                Failed,
+                "OutOfRange",
+            ),
+            (WrongType { parameter: "auto_amounts" }, Failed, "WrongType"),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::ShadowHighlight(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn paint_bucket_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            PaintBucketError::NonFinite("tolerance"),
+            PaintBucketError::OutOfRange("opacity"),
+            PaintBucketError::InvalidOption { field: "stroke", code: 0 },
+            PaintBucketError::InvalidPixelBuffer,
+            PaintBucketError::ExtentOverflow,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::PaintBucket(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn pixel_burst_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            PixelBurstError::NonFinite("force"),
+            PixelBurstError::OutOfRange("grid_spacing"),
+            PixelBurstError::InvalidOption { field: "object", code: 9 },
+            PixelBurstError::InvalidFrameRate,
+            PixelBurstError::InvalidPixelBuffer,
+            PixelBurstError::ExtentOverflow,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::PixelBurst(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn sphere_grid_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            SphereGridError::NonFinite("scatter"),
+            SphereGridError::OutOfRange("ball_size"),
+            SphereGridError::InvalidOption { field: "coloring", code: 9 },
+            SphereGridError::InvalidPixelBuffer,
+            SphereGridError::ExtentOverflow,
+            SphereGridError::AllocationFailed,
+            SphereGridError::NonFiniteInput,
+            SphereGridError::NonFiniteOutput,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::SphereGrid(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn point_trails_preserve_budget_blockers_and_broken_frame_failures() {
+        use mondrian_effects::PointTrailsError;
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+        for (reason, disposition) in [
+            (PointTrailsError::Budget, Blocked),
+            (PointTrailsError::Geometry, Blocked),
+            (PointTrailsError::Smoothing, Blocked),
+            (PointTrailsError::FrameLength, Failed),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::PointTrails(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn contour_lights_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            ContourLightsError::NonFinite("width"),
+            ContourLightsError::OutOfRange("segments"),
+            ContourLightsError::InvalidPixelBuffer,
+            ContourLightsError::ExtentOverflow,
+            ContourLightsError::AllocationFailed { resource: "preblur" },
+            ContourLightsError::NonFiniteInput,
+            ContourLightsError::MissingAuxiliary,
+            ContourLightsError::InvalidMaskGeometry(MaskPathStrokeError::InvalidGeometry {
+                reason: "test",
+            }),
+            ContourLightsError::BudgetExceeded { resource: "mask vertices", limit: 1 },
+            ContourLightsError::InvalidBoundary,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::ContourLights(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
 
     #[test]
     fn unit_scale_admission_is_a_blocked_capability_in_both_error_paths() {
@@ -867,6 +1229,69 @@ mod tests {
         );
         assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
         assert!(unavailable.detail().contains("worker exited"));
+    }
+
+    #[test]
+    fn mask_path_stroke_projects_admission_failure_and_cancellation() {
+        use PreviewUnavailabilityDisposition::{Blocked, Failed, Stopped};
+
+        for (reason, disposition, detail) in [
+            (
+                MaskPathStrokeError::InvalidGeometry { reason: "invalid curve" },
+                Blocked,
+                "invalid curve",
+            ),
+            (
+                MaskPathStrokeError::BudgetExceeded { resource: "dabs", limit: 12 },
+                Blocked,
+                "dabs budget exceeded (limit 12)",
+            ),
+            (
+                MaskPathStrokeError::InvalidPixelBuffer,
+                Failed,
+                "RGBA buffer",
+            ),
+            (MaskPathStrokeError::Canceled, Stopped, "was canceled"),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::MaskPathStroke(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn particle_preview_errors_keep_their_typed_detail() {
+        use mondrian_effects::particle_system::ParticleError;
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+
+        for (reason, disposition, detail) in [
+            (
+                ParticleError::InvalidControl("rate"),
+                Blocked,
+                "invalid particle emitter control rate",
+            ),
+            (
+                ParticleError::Allocation,
+                Failed,
+                "could not allocate particle raster storage",
+            ),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::ParticleSystem(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
     }
 
     #[test]

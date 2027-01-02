@@ -1,4 +1,14 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
+
+fn worker_launcher() -> mondrian_extension_runtime::WorkerLauncher {
+    #[cfg(windows)]
+    return mondrian_extension_runtime::WorkerLauncher::with_handle_guard(
+        mondrian_core::native_child_launch::private_handles,
+    );
+    #[cfg(not(windows))]
+    mondrian_extension_runtime::WorkerLauncher::default()
+}
+
 mod access;
 mod activity;
 mod admission;

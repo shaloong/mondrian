@@ -28,8 +28,16 @@ use super::preview_media_task::{media_preview_frame_identity, MediaPreviewDecode
 use super::preview_media_residency::PreviewMediaResidencyGuard;
 
 #[derive(Debug, Clone)]
+pub(crate) struct PreviewTemporalPicture {
+    pub(crate) device: Arc<mondrian_renderer::temporal_gpu::ViewerTemporalPicture>,
+    pub(crate) lease: Arc<mondrian_playback::ViewerFrameWorkLease>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct MediaPreviewFrame {
     payload: MediaPreviewPayload,
+    temporal_picture: Option<PreviewTemporalPicture>,
+    native_plane: Option<mondrian_playback::ViewerFrameResourceLease>,
     /// Complete key admitted with this allocation; no later Asset lookup may
     /// replace its file/stream, RAW, picture or input-color interpretation.
     source_key: Option<Arc<super::preview_access_mode::MediaPreviewKey>>,
@@ -61,6 +69,27 @@ enum MediaPreviewPayload {
 }
 
 impl MediaPreviewFrame {
+    pub(crate) fn temporal_picture(&self) -> Option<&PreviewTemporalPicture> {
+        self.temporal_picture.as_ref()
+    }
+
+    pub(crate) fn with_temporal_picture(mut self, picture: Option<PreviewTemporalPicture>) -> Self {
+        self.temporal_picture = picture;
+        self
+    }
+
+    pub(super) fn has_native_plane_lease(&self) -> bool {
+        self.native_plane.is_some()
+    }
+
+    pub(super) fn with_native_plane_lease(
+        mut self,
+        lease: mondrian_playback::ViewerFrameResourceLease,
+    ) -> Self {
+        self.native_plane = Some(lease);
+        self
+    }
+
     pub(crate) fn with_source_key(
         mut self,
         key: super::preview_access_mode::MediaPreviewKey,
@@ -83,6 +112,8 @@ impl MediaPreviewFrame {
         let descriptor = frame.descriptor();
         Self {
             payload: MediaPreviewPayload::Working(frame),
+            temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution: Resolution { width: descriptor.width, height: descriptor.height },
             logical_resolution,
@@ -108,6 +139,8 @@ impl MediaPreviewFrame {
         let (width, height) = source.prepared_source.source().extent();
         Self {
             payload: MediaPreviewPayload::Source(Box::new(source)),
+            temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution: Resolution { width, height },
             logical_resolution,
@@ -133,6 +166,8 @@ impl MediaPreviewFrame {
     ) -> Self {
         Self {
             payload: MediaPreviewPayload::Native(source),
+            temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution,
             logical_resolution,
@@ -158,6 +193,8 @@ impl MediaPreviewFrame {
     ) -> Self {
         Self {
             payload: MediaPreviewPayload::CpuYuv(source),
+            temporal_picture: None,
+            native_plane: None,
             source_key: None,
             sampled_resolution,
             logical_resolution,
@@ -296,7 +333,8 @@ impl MediaPreviewFrame {
         let mut frame = self.for_decoded_target(key)?;
         frame.residency_protection = None;
         match intent {
-            MediaPreviewRequestIntent::Current(id) => frame.protect_for_demand(id).ok(),
+            MediaPreviewRequestIntent::Current(id)
+            | MediaPreviewRequestIntent::CurrentReference(id) => frame.protect_for_demand(id).ok(),
             MediaPreviewRequestIntent::Prefetch => Some(frame),
         }
     }
@@ -364,6 +402,8 @@ impl MediaPreviewFrame {
     pub(crate) fn retains_media_residency(&self) -> bool {
         self.residency_resource.is_some()
             || self.residency_protection.is_some()
+            || self.temporal_picture.is_some()
+            || self.native_plane.is_some()
             || self.decoder_resource_units() != 0
     }
 
@@ -412,13 +452,23 @@ impl MediaPreviewFrame {
 
     /// Retain physical residency without granting speculation Current protection.
     pub(crate) fn residency_guard(&self) -> Option<PreviewMediaResidencyGuard> {
-        if self.residency_resource.is_none() && self.residency_protection.is_none() {
+        let temporal_lease =
+            self.temporal_picture.as_ref().map(|picture| Arc::clone(&picture.lease));
+        if self.residency_resource.is_none()
+            && self.residency_protection.is_none()
+            && temporal_lease.is_none()
+            && self.native_plane.is_none()
+        {
             return None;
         }
-        Some(PreviewMediaResidencyGuard::from_leases(
-            self.residency_resource.clone(),
-            self.residency_protection.clone(),
-        ))
+        Some(
+            PreviewMediaResidencyGuard::from_leases(
+                self.residency_resource.clone(),
+                self.residency_protection.clone(),
+                temporal_lease,
+            )
+            .with_native_plane(self.native_plane.clone()),
+        )
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -455,6 +505,29 @@ impl MediaPreviewFrame {
 
     pub(crate) fn logical_resolution(&self) -> Resolution {
         self.logical_resolution
+    }
+
+    /// Sampling of the exact picture grid materialized for spatial effects.
+    pub(crate) fn spatial_image_sampling(&self) -> Option<mondrian_core::ImageSampling> {
+        if let Some((_, sampling)) = self.cpu_image_domain() {
+            return Some(sampling);
+        }
+        self.source_key()?.picture_geometry.image_sampling(self.sampled_resolution).ok()
+    }
+
+    /// Actual sample geometry for spatial and auxiliary planning, including native inputs.
+    pub(crate) fn spatial_image_domain(
+        &self,
+    ) -> Option<(
+        mondrian_effects::EffectFrameExtent,
+        mondrian_core::ImageSampling,
+    )> {
+        self.cpu_image_domain().or_else(|| {
+            Some((
+                mondrian_effects::EffectFrameExtent::new(self.width(), self.height()),
+                self.spatial_image_sampling()?,
+            ))
+        })
     }
 
     /// Complete semantic identity of the decoded or generated source frame.
@@ -599,6 +672,7 @@ impl MediaPreviewFrame {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn requires_exact_alpha_composition(&self) -> bool {
         let alpha = match &self.payload {
             MediaPreviewPayload::Working(frame) => frame.descriptor().alpha,
@@ -818,6 +892,7 @@ mod sampling_tests {
             PreviewDecodeExecutionSummary::default(),
         )
         .with_picture_geometry(geometry);
+        assert_eq!(frame.spatial_image_sampling(), Some(sampling));
         let first = frame.working_frame().unwrap();
         let cached = frame.working_frame().unwrap();
         assert_eq!(

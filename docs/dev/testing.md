@@ -39,9 +39,19 @@ python scripts/cargo_test.py -p mondrian-ui-events
 python scripts/cargo_test.py -p mondrian-app app_ui
 ```
 
-Build the sibling worker before running App extension tests from a clean tree
-with `cargo build --locked -p mondrian-extension-runtime`. Use the same target
-directory and profile as the tests. Package checks launch the real binary.
+App extension tests launch the real extension worker. Native imports also
+launch the product executable as an isolated media probe. Before running
+these tests, build both executables from the same revision, with the same
+target directory and profile as the test harness.
+
+```bash
+cargo build --locked --profile test -p mondrian-extension-runtime
+cargo build --locked --profile test -p mondrian-app --bin mondrian
+```
+
+Repeat these builds after switching branches or changing the media probe
+payload. A library-only test build can leave a stale sibling executable
+that returns incomplete metadata, even when the file picker succeeds.
 
 Use the Python entry point (python3 on Unix) for local and CI regression runs.
 It forwards Cargo test arguments and gives the child processes a private
@@ -58,11 +68,61 @@ binary directly on Linux, set `VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1`
 before starting the process. Parallel GPU tests can otherwise crash in driver
 discovery while another graphics owner is being destroyed.
 
+Renderer effect parity tests require an integrated or discrete adapter by
+default. For a software correctness run, set `MONDRIAN_EFFECT_TEST_ADAPTER`
+to `llvmpipe` with Mesa Vulkan or `warp` with Microsoft DX12. This selects
+the expected adapter identity for the tests, not the wgpu device. A mismatch
+fails the run. The same kernels, readbacks and pixel budgets apply. Hosted
+software runs provide no physical GPU or realtime qualification. Leave the
+variable unset or use `hardware` when validating on a physical GPU.
+
+Windows CI uses DX12 for native preflight and App tests. For the workspace
+suite on GPU-less Windows runners, `scripts/install-windows-lavapipe.ps1`
+extracts hash-pinned [Mesa](https://github.com/pal1000/mesa-dist-win/releases/tag/26.3.3)
+and [LunarG Vulkan Runtime](https://vulkan.lunarg.com/sdk/home#windows)
+components. The [Windows loader](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)
+ignores driver override variables in elevated processes. Only on disposable
+GitHub runners, the workspace step registers its own manifest in a fresh
+Program Files directory and removes that registration in `finally`. No
+driver ships with Mondrian. The test job reserves 16 MiB of native thread stack at link time
+for large shaders. `RUST_MIN_STACK` alone affects only Rust-created threads.
+Both CI software drivers use `GALLIVM_PERF=nopt` to reduce JIT work on
+cold caches. Use the same setting for local reproduction. Keep the device
+deadlines and readback assertions unchanged.
+
+### Windows native Worker qualification
+
+In an ordinary Medium-integrity developer shell with a trusted checkout,
+activate the [Windows development environment](windows-development.md)
+before running the qualification.
+
+```powershell
+. ./scripts/enter-windows-development.ps1
+python -B scripts/test_windows_native_workers.py
+```
+
+The runner builds the test-profile Worker and App in the same Cargo tree,
+checks the exact three ignored tests for script execution, error retirement
+and temporary editor previews, then runs them serially in a private scratch
+directory. It respects `CARGO_TARGET_DIR` and defaults to
+`%LOCALAPPDATA%\Mondrian\target-windows`. If an inherited target is Low,
+pass `--target-dir` with a separate, trusted local build directory.
+
+Windows uses the [lower of the caller and executable integrity levels](https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control).
+Starting a Low test executable from a normal terminal can still prevent
+AppContainer profile creation. Build the host in its own directory. Keep
+the source sandbox, existing artifacts and Worker confinement intact.
+The default instance-retirement tests do not exercise a real launch.
+
 Ignored performance smoke tests write JSONL output when their env vars are set.
 
 Run `python3 scripts/arch_metrics.py --json` from a Git checkout to inspect
-direct normal workspace dependencies across targets. A forbidden dependency
-returns a nonzero status. Renderer preparation may read an immutable Timeline
+direct and indirect normal workspace dependencies. The check combines all
+declared targets and optional features, excludes build and dev edges, and
+prints a shortest path for each forbidden pair. This describes the workspace
+architecture across configurations. A forbidden dependency returns a nonzero
+status. Run `python -B scripts/test_arch_metrics.py` to verify the checker.
+Renderer preparation may read an immutable Timeline
 revision. Review the boundary with frame evaluation separately. File sizes,
 literal shader includes and Rust text matches include tests and only guide
 inspection. They cannot measure test coverage or prove a shader is unused.

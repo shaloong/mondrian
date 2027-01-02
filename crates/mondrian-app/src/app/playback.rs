@@ -3430,11 +3430,22 @@ impl AppState {
         &self,
     ) -> Option<mondrian_media::AudioPlaybackState> {
         let mode = self.audio_playback_mode();
-        matches!(
+        if !matches!(
             mode,
             AudioPlaybackMode::Preroll | AudioPlaybackMode::Consume
-        )
-        .then(|| self.audio_playback.snapshot(mode).state)
+        ) {
+            return None;
+        }
+        let state = self.audio_playback.snapshot(mode).state;
+        // A silent timeline intentionally installs no renderer and opens no
+        // device. Preserve actual output loss and worker failures, including
+        // processors that generate audio without an authored audio clip.
+        if state == mondrian_media::AudioPlaybackState::DeviceUnavailable
+            && self.native_audio_renderer.is_none()
+        {
+            return None;
+        }
+        Some(state)
     }
 
     /// Return current Audio ownership with cumulative failures from any
@@ -5492,6 +5503,16 @@ pub(in crate::app) mod tests {
             mondrian_media::PreviewPlaybackDirection::Forward
         );
         assert_eq!(state.audio_playback_mode(), AudioPlaybackMode::Preroll);
+    }
+
+    #[test]
+    fn video_only_transport_does_not_report_an_absent_audio_device() {
+        let mut state = state_with_sequence(20);
+        state.play().expect("silent transport");
+        state.pump_audio_output().expect("poll silent transport");
+        assert!(state.native_audio_renderer.is_none());
+        assert_eq!(state.requested_audio_playback_state(), None);
+        state.stop().expect("stop");
     }
 
     #[test]

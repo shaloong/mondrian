@@ -8,13 +8,12 @@ use super::request_scheduler::MediaPreviewRequestAdmission;
 use super::*;
 use crate::app::preview_access_mode::MediaPreviewRequestIntent;
 use crate::app::preview_media_source::{
-    resolve_preview_media_source, PreviewMediaDecodePathResolution, PreviewMediaSourceOutcome,
-    PreviewMediaSourceRequest, PreviewProxyGenerationIntent,
+    PreviewMediaDecodePathResolution, PreviewMediaSourceOutcome, PreviewProxyGenerationIntent,
 };
 use crate::app::preview_quality::preview_representation_quality;
 use crate::app::preview_timeline_execution::{
     OrderedPreviewSources, PreviewTimelineMediaFrame, PreviewTimelineMediaRequest,
-    PreviewTimelineMediaWait,
+    PreviewTimelineMediaWait, TimelineMediaAccess,
 };
 
 /// Classify nonterminal admission outcomes without projecting expected
@@ -42,10 +41,18 @@ pub(super) const fn media_wait_for_admission(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MediaPreviewKeyPurpose {
-    DecodeDemand,
+/// Capturing a processor recipe must not observe an input or enqueue work.
+/// Only a decode demand can carry a proxy sink and diagnostic permissions.
+#[derive(Clone, Copy)]
+pub(super) enum MediaKeyIntent<'a> {
+    Demand {
+        quality: mondrian_media::PreviewRepresentationQuality,
+        proxy_demands: &'a dyn PreviewProxyDemandSink,
+        record_color_rejection: bool,
+        request_missing_proxy_generation: bool,
+    },
     FrozenRecipe,
+    OrderedRecipe,
 }
 
 impl<O: Clone> PreviewProductionRuntime<O> {
@@ -67,15 +74,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         mut observe_key: impl FnMut(&MediaPreviewKey),
     ) -> PreviewTimelineMediaFrame {
         let policy = self.media_source_work_policy(snapshot);
-        let representation_quality = preview_representation_quality(self.execution_scale(snapshot));
-        let key = match self.media_preview_key_for_timeline_request(
-            snapshot,
-            proxy_demands,
-            &request,
-            representation_quality,
-            true,
-            policy.access_mode == PreviewDecodeAccessMode::PlaybackCursor,
-        ) {
+        let intent = self.observed_media_intent(snapshot, proxy_demands, policy.access_mode);
+        let key = match self.media_preview_key_for_timeline_request(snapshot, &request, intent) {
             Ok(key) => key,
             Err(reason) => return PreviewTimelineMediaFrame::Unavailable { reason },
         };
@@ -270,7 +270,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         // payload they actually consume, but cannot acquire Current's protected
         // working-set grant or preempt nearer speculative work under that role.
         let frame = match intent {
-            MediaPreviewRequestIntent::Current(demand_id) => {
+            MediaPreviewRequestIntent::Current(demand_id)
+            | MediaPreviewRequestIntent::CurrentReference(demand_id) => {
                 self.frame_store.borrow_mut().protected_media_frame(key, demand_id)
             }
             MediaPreviewRequestIntent::Prefetch => {
@@ -304,70 +305,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         failures.get(key).map(|(_, reason)| *reason)
     }
 
-    pub(super) fn media_preview_key_for_timeline_request(
-        &self,
-        snapshot: &PreviewExecutionSnapshot<'_>,
-        proxy_demands: &dyn PreviewProxyDemandSink,
-        request: &PreviewTimelineMediaRequest,
-        representation_quality: mondrian_media::PreviewRepresentationQuality,
-        record_color_rejection: bool,
-        request_missing_proxy_generation: bool,
-    ) -> Result<MediaPreviewKey, PreviewUnavailability> {
-        self.media_preview_key_for_asset_with_hardware_admission(
-            snapshot,
-            proxy_demands,
-            &request.asset_id,
-            request.color_space_override,
-            request.alpha_interpretation,
-            request.picture_overrides,
-            request.source_sample,
-            request.target_resolution.width,
-            request.target_resolution.height,
-            &request.input_color,
-            record_color_rejection,
-            request_missing_proxy_generation,
-            self.hardware_decode_admission.get(),
-            request.cpu_working_required || self.viewer_cpu_fallback_active.get(),
-            representation_quality,
-            request.image_scale_requirement,
-            MediaPreviewKeyPurpose::DecodeDemand,
-        )
-    }
-
-    /// Metadata-only physical recipe from this original author/proxy snapshot.
-    /// No source work, proxy generation, or observed-input diagnostics are emitted.
-    pub(super) fn freeze_media_preview_key_for_timeline_request(
-        &self,
-        snapshot: &PreviewExecutionSnapshot<'_>,
-        proxy_demands: &dyn PreviewProxyDemandSink,
-        request: &PreviewTimelineMediaRequest,
-    ) -> Result<MediaPreviewKey, PreviewUnavailability> {
-        self.media_preview_key_for_asset_with_hardware_admission(
-            snapshot,
-            proxy_demands,
-            &request.asset_id,
-            request.color_space_override,
-            request.alpha_interpretation,
-            request.picture_overrides,
-            request.source_sample,
-            request.target_resolution.width,
-            request.target_resolution.height,
-            &request.input_color,
-            false,
-            false,
-            self.hardware_decode_admission.get(),
-            true,
-            preview_representation_quality(self.execution_scale(snapshot)),
-            request.image_scale_requirement,
-            MediaPreviewKeyPurpose::FrozenRecipe,
-        )
-    }
-
-    pub(super) fn capture_ordered_preview_sources(
+    pub(super) fn capture_range_preview_sources(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
         assets: &std::collections::BTreeSet<AssetId>,
-        extent: mondrian_effects::EffectFrameExtent,
+        target: Option<mondrian_effects::EffectFrameExtent>,
     ) -> Result<OrderedPreviewSources, PreviewUnavailability> {
         let blocked =
             |detail| PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, detail);
@@ -387,127 +329,61 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let config = authoring.proxy().config().clone();
         let hardware_admission = self.hardware_decode_admission.get();
         let quality = preview_representation_quality(self.execution_scale(snapshot));
-        let bytes = usize::try_from(extent.width())
-            .ok()
-            .and_then(|width| width.checked_mul(extent.height() as usize))
-            .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()));
-        let result = bytes
-            .and_then(|bytes| self.frame_store.borrow_mut().reserve_working_result(bytes))
-            .ok_or_else(|| {
-                PreviewUnavailability::blocked(
-                    PreviewOutputStage::TimelineComposite,
-                    "ordered Preview target exceeds the Viewer working residency grant",
-                )
-            })?;
+        let result = target
+            .map(|extent| {
+                let bytes = usize::try_from(extent.width())
+                    .ok()
+                    .and_then(|width| width.checked_mul(extent.height() as usize))
+                    .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()));
+                bytes
+                    .and_then(|bytes| self.frame_store.borrow_mut().reserve_working_result(bytes))
+                    .ok_or_else(|| {
+                        PreviewUnavailability::blocked(
+                            PreviewOutputStage::TimelineComposite,
+                            "ordered Preview target exceeds the Viewer working residency grant",
+                        )
+                    })
+            })
+            .transpose()?;
         Ok(OrderedPreviewSources::new(
-            move |request| {
-                let asset = captured.get(&request.asset_id).ok_or_else(|| {
-                    blocked(format!(
-                        "asset {} is missing from the ordered Preview snapshot",
-                        request.asset_id
-                    ))
-                })?;
-                let unit = request.image_scale_requirement
-                    == mondrian_effects::EffectImageScaleRequirement::Unit;
-                let resolved = resolve_preview_media_source(PreviewMediaSourceRequest {
-                    asset,
-                    color_space_override: request.color_space_override,
-                    alpha_interpretation: request.alpha_interpretation,
-                    picture_overrides: request.picture_overrides,
-                    source_sample: request.source_sample,
-                    input_color: &request.input_color,
-                    // An asynchronous proxy promotion must not change the
-                    // physical source halfway through the ordered interval.
-                    prefer_proxy: false,
-                    request_missing_proxy_generation: false,
-                    proxy_config: &config,
-                    proxy_color: None,
-                    hardware_admission,
-                    cpu_working_required: true,
-                    representation_quality: if unit {
-                        mondrian_media::PreviewRepresentationQuality::Full
-                    } else {
-                        quality
-                    },
-                });
-                match resolved {
-                    PreviewMediaSourceOutcome::Ready(source) => Ok(source.key),
-                    PreviewMediaSourceOutcome::ColorRejected(source) => Err(blocked(format!(
-                        "asset {} input color interpretation was rejected: {}",
-                        source.asset_id,
-                        source.diagnostic.summary(),
-                    ))),
-                    PreviewMediaSourceOutcome::Unavailable(source) => Err(blocked(format!(
-                        "asset {} source is unavailable: {}",
-                        source.asset_id, source.reason,
-                    ))),
-                }
-            },
+            captured,
+            hardware_admission,
+            config,
+            quality,
+            self.grain_calibration.borrow().clone(),
             result,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(super) fn media_preview_key_for_asset(
-        &self,
-        snapshot: &PreviewExecutionSnapshot<'_>,
-        proxy_demands: &dyn PreviewProxyDemandSink,
-        asset_id: &AssetId,
-        color_space_override: Option<ColorSpace>,
-        alpha_interpretation: AlphaInterpretation,
-        source_time: mondrian_core::TimelineTime,
-        target_width: u32,
-        target_height: u32,
-        runtime_scale: mondrian_playback::PreviewResolutionScale,
-        input_color: &MediaInputColorContext,
-        record_color_rejection: bool,
-        request_missing_proxy_generation: bool,
-    ) -> Result<MediaPreviewKey, PreviewUnavailability> {
-        self.media_preview_key_for_asset_with_hardware_admission(
-            snapshot,
-            proxy_demands,
-            asset_id,
-            color_space_override,
-            alpha_interpretation,
-            mondrian_core::PictureInterpretationOverrides::default(),
-            mondrian_core::SourceSampleTarget::covering(source_time),
-            target_width,
-            target_height,
-            input_color,
-            record_color_rejection,
-            request_missing_proxy_generation,
-            self.hardware_decode_admission.get(),
-            false,
-            preview_representation_quality(
-                self.raster_requirement.get().execution_scale(runtime_scale),
-            ),
-            mondrian_effects::EffectImageScaleRequirement::Any,
-            MediaPreviewKeyPurpose::DecodeDemand,
         )
+        .with_sparse_proxies(|id| {
+            target.is_none()
+                && self.raster_requirement.get() == PreviewRasterRequirement::Viewer
+                && authoring.proxy().prefers_proxy(id)
+        }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn media_preview_key_for_asset_with_hardware_admission(
+    /// Visible media and Clean Plate samples use the same decode quality,
+    /// input diagnostics and playback-only proxy scheduling policy.
+    pub(super) fn observed_media_intent<'a>(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
-        proxy_demands: &dyn PreviewProxyDemandSink,
-        asset_id: &AssetId,
-        color_space_override: Option<ColorSpace>,
-        alpha_interpretation: AlphaInterpretation,
-        picture_overrides: mondrian_core::PictureInterpretationOverrides,
-        source_sample: mondrian_core::SourceSampleTarget,
-        _target_width: u32,
-        _target_height: u32,
-        input_color: &MediaInputColorContext,
-        record_color_rejection: bool,
-        request_missing_proxy_generation: bool,
-        hardware_admission: PreviewHardwareDecodeAdmissionState,
-        cpu_working_required: bool,
-        representation_quality: mondrian_media::PreviewRepresentationQuality,
-        image_scale_requirement: mondrian_effects::EffectImageScaleRequirement,
-        purpose: MediaPreviewKeyPurpose,
+        proxy_demands: &'a dyn PreviewProxyDemandSink,
+        access_mode: PreviewDecodeAccessMode,
+    ) -> MediaKeyIntent<'a> {
+        MediaKeyIntent::Demand {
+            quality: preview_representation_quality(self.execution_scale(snapshot)),
+            proxy_demands,
+            record_color_rejection: true,
+            request_missing_proxy_generation: access_mode
+                == PreviewDecodeAccessMode::PlaybackCursor,
+        }
+    }
+
+    pub(super) fn media_preview_key_for_timeline_request(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        request: &PreviewTimelineMediaRequest,
+        intent: MediaKeyIntent<'_>,
     ) -> Result<MediaPreviewKey, PreviewUnavailability> {
+        let asset_id = &request.asset_id;
         let authoring = snapshot.authoring().ok_or_else(|| {
             PreviewUnavailability::blocked(
                 PreviewOutputStage::MediaResolution,
@@ -538,36 +414,38 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 ));
             }
         };
-        let unit = image_scale_requirement == mondrian_effects::EffectImageScaleRequirement::Unit;
-        let representation_quality = if unit {
-            mondrian_media::PreviewRepresentationQuality::Full
-        } else {
-            representation_quality
+        let (quality, force_cpu, generate_proxy) = match intent {
+            MediaKeyIntent::Demand { quality, request_missing_proxy_generation, .. } => (
+                quality,
+                self.viewer_cpu_fallback_active.get(),
+                request_missing_proxy_generation,
+            ),
+            MediaKeyIntent::FrozenRecipe | MediaKeyIntent::OrderedRecipe => (
+                preview_representation_quality(self.execution_scale(snapshot)),
+                true,
+                false,
+            ),
         };
-        let cpu_working_required = cpu_working_required || unit;
-        let request_missing_proxy_generation = request_missing_proxy_generation && !unit;
-        let proxy_config = authoring.proxy().config();
-        let proxy_color = resolve_asset_proxy_color_contract(&asset, input_color).ok();
-        let prefer_proxy = !unit
-            && self.raster_requirement.get() == PreviewRasterRequirement::Viewer
-            && authoring.proxy().prefers_proxy(*asset_id);
-        match resolve_preview_media_source(PreviewMediaSourceRequest {
-            asset: &asset,
-            color_space_override,
-            alpha_interpretation,
-            picture_overrides,
-            source_sample,
-            input_color,
-            prefer_proxy,
-            request_missing_proxy_generation,
-            proxy_config,
-            proxy_color,
-            hardware_admission,
-            cpu_working_required,
-            representation_quality,
-        }) {
+        let proxy = authoring.proxy();
+        let access = if matches!(intent, MediaKeyIntent::OrderedRecipe) {
+            TimelineMediaAccess::Ordered
+        } else {
+            TimelineMediaAccess::Viewer {
+                prefer_proxy: self.raster_requirement.get() == PreviewRasterRequirement::Viewer
+                    && proxy.prefers_proxy(*asset_id),
+                request_missing_proxy_generation: generate_proxy,
+                force_cpu,
+            }
+        };
+        match request.resolve_source(
+            &asset,
+            proxy.config(),
+            self.hardware_decode_admission.get(),
+            quality,
+            access,
+        )? {
             PreviewMediaSourceOutcome::Ready(resolved) => {
-                if purpose == MediaPreviewKeyPurpose::DecodeDemand {
+                if let MediaKeyIntent::Demand { proxy_demands, .. } = intent {
                     match resolved.path_resolution {
                         PreviewMediaDecodePathResolution::Proxy => {
                             bump(&self.metrics.media_proxy_path_hits);
@@ -595,7 +473,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 let resolution = rejection.input_color_resolution;
                 let diagnostic_summary = rejection.diagnostic.summary();
                 let diagnostic_issue_summary = rejection.diagnostic.issue_summary();
-                if purpose == MediaPreviewKeyPurpose::DecodeDemand {
+                if let MediaKeyIntent::Demand { record_color_rejection, .. } = intent {
                     self.record_input_color_resolution(resolution.source);
                     if record_color_rejection {
                         self.record_color_rejection(PreviewColorRejection::new(
@@ -609,7 +487,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     tracing::warn!(
                         asset_id = %rejection.asset_id,
                         path = %rejection.path.display(),
-                        missing_metadata_policy = ?input_color.missing_metadata_policy,
+                        missing_metadata_policy = ?request.input_color.missing_metadata_policy,
                         color_resolution_source = ?resolution.source,
                         override_color_space = ?resolution.override_color_space,
                         executable_color_space = ?resolution.executable_color_space,
@@ -633,7 +511,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     .as_deref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "<non-file asset>".to_owned());
-                if purpose == MediaPreviewKeyPurpose::DecodeDemand {
+                if matches!(intent, MediaKeyIntent::Demand { .. }) {
                     tracing::debug!(
                         asset_id = %unavailable.asset_id,
                         path = %source,

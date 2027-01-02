@@ -192,6 +192,8 @@ pub(crate) enum MediaPreviewRequestIntent {
     Prefetch,
     /// Visible work attributed to one exact current Viewer working set.
     Current(mondrian_playback::MediaWorkDemandId),
+    /// Current work consumed in one reference wave under the original demand.
+    CurrentReference(mondrian_playback::MediaWorkDemandId),
 }
 
 impl MediaPreviewRequestIntent {
@@ -199,7 +201,7 @@ impl MediaPreviewRequestIntent {
     pub(crate) const fn priority(self) -> MediaPreviewRequestPriority {
         match self {
             Self::Prefetch => MediaPreviewRequestPriority::Prefetch,
-            Self::Current(_) => MediaPreviewRequestPriority::Current,
+            Self::Current(_) | Self::CurrentReference(_) => MediaPreviewRequestPriority::Current,
         }
     }
 
@@ -209,6 +211,9 @@ impl MediaPreviewRequestIntent {
             Self::Prefetch => mondrian_playback::MediaWorkReservationIntent::Prefetch,
             Self::Current(demand_id) => {
                 mondrian_playback::MediaWorkReservationIntent::Current(demand_id)
+            }
+            Self::CurrentReference(demand_id) => {
+                mondrian_playback::MediaWorkReservationIntent::CurrentReference(demand_id)
             }
         }
     }

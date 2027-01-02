@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn export_cpu_media_limit(
-    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    node: &PreparedVisualFrameNode<PreparedExportNode>,
     element_index: usize,
     decode_limit: Option<Resolution>,
 ) -> Option<Resolution> {
@@ -9,6 +9,7 @@ pub(super) fn export_cpu_media_limit(
     if node
         .evaluation()
         .payload()
+        .heterogeneous
         .iter()
         .any(|route| route.element_index == element_index)
     {
@@ -38,6 +39,31 @@ pub(super) fn decode_export_media_plan(
         input_color_counts,
         route,
     )?;
+    decode_export_picture(
+        key,
+        request,
+        cache,
+        stage_diagnostics,
+        visual_session,
+        cancellation,
+        route,
+        decode_limit,
+        media.effect_graph.requires_processor_input_service(),
+    )
+}
+
+pub(super) fn decode_export_picture(
+    key: ExportDecodeCacheKey,
+    request: ExportVideoLayerDecodeRequest<'_>,
+    cache: &mut HashMap<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>,
+    stage_diagnostics: Option<&mut RenderColorStageDiagnostics>,
+    visual_session: &mut ExportVisualRenderSession,
+    cancellation: &ExecutionCancellationToken,
+    route: ExportDecodedSourceRoute,
+    decode_limit: Option<Resolution>,
+    retain_temporal_working_sources: bool,
+) -> Result<Arc<DecodedVideoLayer>, String> {
+    let asset_id = request.asset_id;
     if let Some(decoded) = cache.get(&key) {
         if decoded.route() != route {
             return Err("Export decode cache route disagrees with its visual owner".to_owned());
@@ -47,7 +73,7 @@ pub(super) fn decode_export_media_plan(
         {
             return Err(format!(
                 "asset={} export decode cache evidence diverged from admitted source revision",
-                media.asset_id
+                asset_id
             ));
         }
         return Ok(Arc::clone(decoded));
@@ -61,10 +87,10 @@ pub(super) fn decode_export_media_plan(
     };
     // Let a later processor request reuse this picture if Media selects the
     // same allocation again. Jobs without processor sources use no retention.
-    let temporal_working_sources = (route == ExportDecodedSourceRoute::CpuWorking
-        && visual_session.temporal_working_sources.max_bytes > 0
-        && media.effect_graph.requires_processor_input_service())
-    .then_some(&mut visual_session.temporal_working_sources);
+    let temporal_working_sources = (retain_temporal_working_sources
+        && route == ExportDecodedSourceRoute::CpuWorking
+        && visual_session.temporal_working_sources.max_bytes > 0)
+        .then_some(&mut visual_session.temporal_working_sources);
     let original_extent = request.source_resolution;
     let decoded = decode_video_layer_scaled(
         request,
@@ -80,7 +106,7 @@ pub(super) fn decode_export_media_plan(
     if decode_limit.is_none() && decoded.extent() != original_extent {
         return Err(format!(
             "asset={} ordered Export decoded {:?}, expected the frozen source grid {:?}",
-            media.asset_id,
+            asset_id,
             decoded.extent(),
             original_extent
         ));
@@ -90,7 +116,7 @@ pub(super) fn decode_export_media_plan(
     {
         return Err(format!(
             "asset={} export decode result did not prove the cache-authorizing source revision",
-            media.asset_id
+            asset_id
         ));
     }
     if let Some(diagnostics) = stage_diagnostics {
@@ -147,25 +173,92 @@ pub(super) fn prepare_export_media_decode<'a>(
     input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
     route: ExportDecodedSourceRoute,
 ) -> Result<(ExportDecodeCacheKey, ExportVideoLayerDecodeRequest<'a>), String> {
-    let unit = media.effect_graph.image_scale_requirement()
-        == mondrian_effects::EffectImageScaleRequirement::Unit;
-    if unit && route != ExportDecodedSourceRoute::CpuWorking {
+    let (key, request) = prepare_export_picture_decode(
+        media_dependencies,
+        ExportPictureDecodeSource {
+            asset_id: media.asset_id,
+            source_sample: media.source_sample,
+            alpha_interpretation: media.alpha_interpretation,
+            color_space_override: media.color_space_override,
+            auto_tone_map: media.auto_tone_map,
+            pixel_aspect_ratio_override: media.pixel_aspect_ratio_override,
+            field_order_override: media.field_order_override,
+            unit: media.effect_graph.image_scale_requirement()
+                == mondrian_effects::EffectImageScaleRequirement::Unit,
+        },
+        decode_limit,
+        color_context,
+        input_color_counts,
+        route,
+    )?;
+    if let Some(evidence) = &media.analysis {
+        let input = mondrian_renderer::clip_motion::ClipAnalysisInput::resolved(
+            mondrian_effects::tracking::AnalysisSource {
+                asset: key.asset_id,
+                media: key.source_fingerprint,
+                video_stream: key.video_stream_index,
+            },
+            key.source_contract,
+            key.alpha_interpretation,
+            &color_context.media_input(media.auto_tone_map),
+            key.picture_geometry,
+        );
+        evidence.validate(&input).map_err(|error| {
+            format!(
+                "asset={} motion analysis: {error}; analyze again",
+                media.asset_id
+            )
+        })?;
+    }
+    if media.effect_graph.analysis_sources().any(|source| {
+        source.asset != key.asset_id
+            || source.media != key.source_fingerprint
+            || source.video_stream != key.video_stream_index
+    }) {
+        return Err(format!(
+            "asset={} point tracking or stabilization analysis belongs to a different source revision or stream",
+            media.asset_id
+        ));
+    }
+    Ok((key, request))
+}
+
+pub(super) struct ExportPictureDecodeSource {
+    pub(super) asset_id: AssetId,
+    pub(super) source_sample: mondrian_core::SourceSampleTarget,
+    pub(super) alpha_interpretation: AlphaInterpretation,
+    pub(super) color_space_override: Option<ColorSpace>,
+    pub(super) auto_tone_map: bool,
+    pub(super) pixel_aspect_ratio_override: Option<mondrian_core::timeline_data::PixelAspectRatio>,
+    pub(super) field_order_override: Option<mondrian_core::timeline_data::FieldOrder>,
+    pub(super) unit: bool,
+}
+
+pub(super) fn prepare_export_picture_decode<'a>(
+    media_dependencies: &'a HashMap<AssetId, crate::preset::ExportMediaDependency>,
+    source: ExportPictureDecodeSource,
+    decode_limit: Option<Resolution>,
+    color_context: &ProgramColorContext,
+    input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
+    route: ExportDecodedSourceRoute,
+) -> Result<(ExportDecodeCacheKey, ExportVideoLayerDecodeRequest<'a>), String> {
+    if source.unit && route != ExportDecodedSourceRoute::CpuWorking {
         return Err("Unit-scale media Effects require the complete CPU source route".to_owned());
     }
     let dependency = media_dependencies
-        .get(&media.asset_id)
-        .ok_or_else(|| format!("导出快照缺少素材依赖: {}", media.asset_id))?;
+        .get(&source.asset_id)
+        .ok_or_else(|| format!("导出快照缺少素材依赖: {}", source.asset_id))?;
     let input_video_range = resolve_export_input_video_range(
         media_dependencies,
-        media.asset_id,
+        source.asset_id,
         dependency.interpretation,
     );
     let source_preparation = resolve_export_source_preparation(
         ExportSourcePreparationRequest {
             route,
-            asset_id: media.asset_id,
-            color_space_override: media.color_space_override,
-            auto_tone_map: media.auto_tone_map,
+            asset_id: source.asset_id,
+            color_space_override: source.color_space_override,
+            auto_tone_map: source.auto_tone_map,
             dependency,
             input_video_range,
             color_context,
@@ -176,57 +269,54 @@ pub(super) fn prepare_export_media_decode<'a>(
     let source_resolution = dependency.source_resolution.ok_or_else(|| {
         format!(
             "asset={} export snapshot has no source extent",
-            media.asset_id
+            source.asset_id
         )
     })?;
     let picture_metadata = dependency.picture.ok_or_else(|| {
         format!(
             "asset={} export snapshot has no source picture interpretation",
-            media.asset_id
+            source.asset_id
         )
     })?;
     let picture_geometry = ResolvedPictureGeometry::resolve(
         source_resolution,
         picture_metadata,
-        media.pixel_aspect_ratio_override,
-        media.field_order_override,
+        source.pixel_aspect_ratio_override,
+        source.field_order_override,
     )
     .map_err(|error| {
         format!(
             "asset={} export picture interpretation is unsupported: {error}",
-            media.asset_id
+            source.asset_id
         )
     })?;
-    let decode_resolution = if unit {
+    let decode_resolution = if source.unit {
         source_resolution
     } else {
         decode_limit.unwrap_or(source_resolution)
     };
-    let key = ExportDecodeCacheKey::new(
-        media.asset_id,
+    // Keep the logical demand on the plan. The exact same physical sample
+    // must reach both the decode cache and the decoder, including late taps.
+    let timing = match dependency.picture_source_extent {
+        Some(mondrian_timeline::PictureSourceExtent::Still) => {
+            mondrian_media::preview::PictureDecodeTiming::Still
+        }
+        Some(mondrian_timeline::PictureSourceExtent::TimelineRange(_)) | None => {
+            mondrian_media::preview::PictureDecodeTiming::Requested
+        }
+    };
+    let request = ExportVideoLayerDecodeRequest {
+        asset_id: source.asset_id,
         dependency,
-        media.source_sample,
-        source_contract,
-        preparation_intent.clone(),
-        media.alpha_interpretation,
+        source_sample: timing.physical_sample(source.source_sample),
         decode_resolution,
         source_resolution,
         picture_geometry,
-    )?;
-    Ok((
-        key,
-        ExportVideoLayerDecodeRequest {
-            asset_id: media.asset_id,
-            dependency,
-            source_sample: media.source_sample,
-            decode_resolution,
-            source_resolution,
-            picture_geometry,
-            source_color: source_contract,
-            alpha_interpretation: media.alpha_interpretation,
-            preparation_intent,
-        },
-    ))
+        source_color: source_contract,
+        alpha_interpretation: source.alpha_interpretation,
+        preparation_intent,
+    };
+    Ok((ExportDecodeCacheKey::new(&request, route)?, request))
 }
 
 /// Exact decode and renderer-preparation contract selected for one export source.

@@ -1,5 +1,9 @@
 use super::request_scheduler::{FutureMediaWindowCache, MediaPreviewRequestAdmission};
 use super::*;
+#[path = "auxiliary_tests.rs"]
+mod auxiliary_tests;
+#[path = "grain_calibration_tests.rs"]
+mod grain_calibration_tests;
 #[path = "temporal_plugin_tests.rs"]
 mod temporal_plugin_tests;
 use crate::app::preview_access_mode::{
@@ -149,16 +153,20 @@ fn pending_preparation_fixture(
         .settings
         .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
         .unwrap();
-    let PreviewTimelineResolution::Pending { preparation, .. } = resolve_preview_timeline(
-        &sequence,
-        &[],
-        frame,
-        sequence.settings.resolution,
-        key.runtime_scale,
-        color,
-        &mut |_| PreviewTimelineMediaFrame::Pending { wait: PreviewTimelineMediaWait::Producer },
-        &mut |_| panic!("media only"),
-    ) else {
+    let PreviewTimelineResolution::Pending { preparation: Some(preparation), .. } =
+        resolve_preview_timeline(
+            &sequence,
+            &[],
+            frame,
+            sequence.settings.resolution,
+            key.runtime_scale,
+            color,
+            &mut |_| PreviewTimelineMediaFrame::Pending {
+                wait: PreviewTimelineMediaWait::Producer,
+            },
+            &mut |_| panic!("media only"),
+        )
+    else {
         panic!("pending original preparation")
     };
     (key, preparation)
@@ -3751,6 +3759,11 @@ fn rec709_video_media_info(file_size: u64) -> MediaInfo {
             picture: Default::default(),
             frame_rate: Rational::new(25, 1),
             frame_rate_proven: true,
+            source_timecode: None,
+            production: mondrian_core::VideoProductionMetadata {
+                scene: Some("S11".to_owned().try_into().unwrap()),
+                ..Default::default()
+            },
             pixel_format: PixelFormat::Yuv420p10le,
             pixel_format_proven: true,
             color_range: DecodedVideoRange::Limited,
@@ -3813,6 +3826,143 @@ fn pin_standard_execution_resources(state: &mut AppState) {
         );
 }
 
+#[test]
+fn production_timewarp_preview_decodes_the_selected_pictures_without_the_output_frame() {
+    use crate::app::preview_viewer_plan::ResolvedPreviewElement;
+    use mondrian_core::PropertyValue;
+    use mondrian_effects::{coverage::mix_straight_rgba, instantiate_effect_node, EffectType};
+
+    ensure_test_ocio_loaded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("timewarp.mp4");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../../../tests/fixtures/small/h264-bframes.mp4"),
+    )
+    .unwrap();
+    let info = mondrian_media::probe_media_info(&path).unwrap();
+    let library = AssetLibrary::open(directory.path().join("library")).unwrap();
+    let asset = commit_preview_test_media(&library, path, info);
+    let mut sequence = Sequence::new("Timewarp Preview");
+    sequence.settings.frame_rate = Rational::FPS_25;
+    sequence.settings.resolution = Resolution { width: 64, height: 64 };
+    let time = |frame| mondrian_core::TimelineTime::new(frame, 25).unwrap();
+    let mut warped = Clip::new(asset, time(0), time(12)).unwrap();
+    let mut reference = Clip::new(asset, time(24), time(12)).unwrap();
+    for clip in [&mut warped, &mut reference] {
+        clip.media_interpretation_mut().unwrap().color_space_override = Some(ColorSpace::Rec709);
+    }
+    let mut timewarp = instantiate_effect_node(EffectType::Timewarp).unwrap();
+    for (key, value) in [
+        ("adjust_by", PropertyValue::Enum("source_frame".into())),
+        ("source_frame", PropertyValue::Float(1.25)),
+    ] {
+        timewarp
+            .set_static_value_by_parameter(&EffectType::Timewarp.parameter_id(key).unwrap(), value)
+            .unwrap();
+    }
+    warped.add_effect_node(timewarp);
+    sequence.video_tracks[0].add_clip(warped).unwrap();
+    sequence.video_tracks[0].add_clip(reference).unwrap();
+    let mut state = AppState::new();
+    pin_standard_execution_resources(&mut state);
+    state.test_set_asset_library(Some(library));
+    state.test_set_sequence(Some(sequence));
+    state.seek(0).unwrap();
+    let runtime = PreviewProductionRuntime::<()>::try_new_boxed().unwrap();
+    runtime.synchronize_transport_intent(state.preview_transport_intent());
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let sequence = state.active_sequence().unwrap();
+    let color = sequence
+        .settings
+        .root_program_color_context(state.project_color_environment())
+        .unwrap();
+    let ready = |frame| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut preparation = None;
+        loop {
+            runtime.poll_playback_work(None, snapshot.transport().intent());
+            match runtime.resolve_timeline_for_test(
+                &snapshot,
+                &state,
+                sequence,
+                frame,
+                64,
+                64,
+                color.clone(),
+                preparation.take(),
+            ) {
+                PreviewTimelineResolution::Ready(resolved) => return resolved,
+                PreviewTimelineResolution::Pending { preparation: next, .. } => preparation = next,
+                other => panic!("Timewarp Preview frame {frame}: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "Timewarp Preview did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let pixels = |resolved: &crate::app::preview_timeline_execution::ResolvedPreviewTimeline| {
+        let [ResolvedPreviewElement::Media { frame, .. }] = resolved.plan.elements.as_slice()
+        else {
+            panic!("one resolved media layer");
+        };
+        frame
+            .working_frame_with_session(
+                &mut mondrian_renderer::RenderCpuColorExecutionSession::default(),
+            )
+            .unwrap()
+            .frame
+    };
+    let warped = ready(8);
+    let [node] = warped.semantic_trace.nodes.as_ref() else {
+        panic!("one visual node")
+    };
+    let [batch] = node.temporal_batches.as_ref() else {
+        panic!("one Timewarp batch")
+    };
+    assert_eq!(batch.output_time, time(8));
+    assert_eq!(
+        batch
+            .source_samples
+            .iter()
+            .map(|sample| sample.effect_request.time)
+            .collect::<Vec<_>>(),
+        [time(1), time(2)],
+    );
+    let [ResolvedPreviewElement::Media { frame, .. }] = warped.plan.elements.as_slice() else {
+        panic!("one resolved Timewarp layer");
+    };
+    assert!(
+        frame.temporal_picture().is_some(),
+        "the Viewer can record the exact samples"
+    );
+    let actual = pixels(&warped);
+    let repeated = pixels(&ready(9));
+    runtime.request_viewer_cpu_fallback("compare with independently decoded CPU reference frames");
+    let first = pixels(&ready(25));
+    let second = pixels(&ready(26));
+    assert_ne!(first.rgba_f32().data, second.rgba_f32().data);
+    let expected = first
+        .rgba_f32()
+        .data
+        .iter()
+        .zip(&second.rgba_f32().data)
+        .map(|(a, b)| mix_straight_rgba(*a, *b, 0.25))
+        .collect::<Vec<_>>();
+    for rendered in [actual, repeated] {
+        let pixels = &rendered.rgba_f32().data;
+        assert_eq!(pixels.len(), expected.len());
+        let error = pixels
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("Timewarp Preview maximum Float32 difference {error:e}");
+        assert!(error <= 1.0e-6, "Timewarp Preview diverged by {error:e}");
+    }
+    runtime.shutdown_and_wait();
+}
+
 fn state_with_invalid_video_asset() -> (AppState, AssetId, PathBuf) {
     state_with_invalid_video_asset_for_cpu_rgb(false)
 }
@@ -3848,6 +3998,151 @@ fn state_with_invalid_video_asset_for_cpu_rgb(cpu_rgb: bool) -> (AppState, Asset
 
 fn state_with_two_invalid_video_assets() -> (AppState, PathBuf) {
     state_with_invalid_media_layers(false)
+}
+
+#[test]
+fn clip_info_title_asset_rename_retires_the_same_frame_preview_generation() {
+    use mondrian_core::{BasicTitle, PropertyHost, PropertyMutation, PropertyValue, TimelineTime};
+
+    let (mut state, asset, _) = state_with_invalid_video_asset_for_cpu_rgb(false);
+    let mut sequence = state.active_sequence().unwrap().clone();
+    let mut title = Clip::new_clip_info_title(
+        mondrian_core::default_basic_title_font_family(),
+        TimelineTime::ZERO,
+        tt(50, sequence.time_base()),
+    )
+    .unwrap();
+    title
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: BasicTitle::CLIP_INFO_FIELD_PATH.to_owned(),
+            value: PropertyValue::Enum("asset_name".to_owned()),
+        })
+        .unwrap();
+    sequence.video_tracks[1].add_clip(title).unwrap();
+    state.test_set_sequence(Some(sequence));
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let authoring = snapshot.authoring().unwrap();
+    authoring.asset_library().rename_asset(asset, "First name").unwrap();
+    let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+
+    runtime.synchronize_visual_program_authoring_session(&snapshot);
+    let frozen = runtime.title_assets.borrow().names().unwrap();
+    let old_generation = runtime.execution.borrow().generation();
+    runtime.synchronize_visual_program_authoring_session(&snapshot);
+    assert_eq!(runtime.execution.borrow().generation(), old_generation);
+
+    authoring.asset_library().rename_asset(asset, "Second name").unwrap();
+    runtime.synchronize_visual_program_authoring_session(&snapshot);
+    assert_ne!(runtime.execution.borrow().generation(), old_generation);
+    let current = runtime.title_assets.borrow().names().unwrap();
+    assert_eq!(frozen[&asset].asset_name.as_deref(), Some("First name"));
+    assert_eq!(current[&asset].asset_name.as_deref(), Some("Second name"));
+    assert_eq!(current[&asset].file_name.as_deref(), Some("source.mp4"));
+}
+
+#[test]
+fn metadata_burn_in_preview_freezes_video_facts_without_a_frame_rate_line() {
+    use mondrian_core::{
+        PropertyHost, PropertyMutation, PropertyValue, TimelineTime, TITLE_METADATA_LINE_PATHS,
+    };
+    let (mut state, asset, _) = state_with_invalid_video_asset_for_cpu_rgb(false);
+    let mut sequence = state.active_sequence().unwrap().clone();
+    let title = Clip::new_metadata_burn_in_title(
+        mondrian_core::default_basic_title_font_family(),
+        TimelineTime::ZERO,
+        tt(50, sequence.time_base()),
+    )
+    .unwrap();
+    sequence.video_tracks[1].add_clip(title).unwrap();
+    state.test_set_sequence(Some(sequence));
+    let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+    for (key, has_video) in [
+        ("video_codec", true),
+        ("file_name", false),
+        ("scene", true),
+        ("asset_name", false),
+        ("reel_name", true),
+        ("encoded_resolution", true),
+    ] {
+        state
+            .commit_active_sequence_edit("Select metadata", |sequence| {
+                sequence.video_tracks[1].clips[0].apply_property_mutation(
+                    PropertyMutation::SetStaticValue {
+                        path: TITLE_METADATA_LINE_PATHS[0].field.to_owned(),
+                        value: PropertyValue::Enum(key.into()),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = state.preview_execution_snapshot(Instant::now());
+        runtime.synchronize_visual_program_authoring_session(&snapshot);
+        let frozen = runtime.title_assets.borrow().names().unwrap();
+        assert_eq!(
+            frozen[&asset].video_codec.as_deref(),
+            has_video.then_some("H.265")
+        );
+        assert_eq!(
+            frozen[&asset].production.scene.as_ref().map(|s| s.as_str()),
+            has_video.then_some("S11")
+        );
+        assert_eq!(
+            frozen[&asset].encoded_resolution.as_deref(),
+            has_video.then_some("3840 x 2160")
+        );
+    }
+}
+
+#[test]
+fn metadata_burn_in_enabling_frame_rate_refreshes_an_unchanged_library_revision() {
+    use mondrian_core::{
+        PropertyHost, PropertyMutation, PropertyValue, TimelineTime, TITLE_METADATA_LINE_PATHS,
+    };
+
+    let (mut state, asset, _) = state_with_invalid_video_asset_for_cpu_rgb(false);
+    let mut sequence = state.active_sequence().unwrap().clone();
+    let mut title = Clip::new_metadata_burn_in_title(
+        mondrian_core::default_basic_title_font_family(),
+        TimelineTime::ZERO,
+        tt(50, sequence.time_base()),
+    )
+    .unwrap();
+    let path = TITLE_METADATA_LINE_PATHS[0].field;
+    title
+        .apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: path.to_owned(),
+            value: PropertyValue::Enum("asset_name".into()),
+        })
+        .unwrap();
+    sequence.video_tracks[1].add_clip(title).unwrap();
+    state.test_set_sequence(Some(sequence));
+    let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+    let revision = {
+        let snapshot = state.preview_execution_snapshot(Instant::now());
+        runtime.synchronize_visual_program_authoring_session(&snapshot);
+        let frozen = runtime.title_assets.borrow().names().unwrap();
+        assert_eq!(frozen[&asset].media_frame_rate, None);
+        snapshot.authoring().unwrap().asset_library().database_revision().unwrap()
+    };
+    state
+        .commit_active_sequence_edit("Select media frame rate", |sequence| {
+            sequence.video_tracks[1].clips[0].apply_property_mutation(
+                PropertyMutation::SetStaticValue {
+                    path: path.to_owned(),
+                    value: PropertyValue::Enum("media_frame_rate".into()),
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    assert_eq!(
+        snapshot.authoring().unwrap().asset_library().database_revision().unwrap(),
+        revision
+    );
+    runtime.synchronize_visual_program_authoring_session(&snapshot);
+    let frozen = runtime.title_assets.borrow().names().unwrap();
+    assert_eq!(frozen[&asset].media_frame_rate.as_deref(), Some("25 fps"));
 }
 
 fn state_with_sequential_invalid_video_assets() -> (AppState, PathBuf) {
@@ -5000,27 +5295,25 @@ fn gpu_composite_layers_lower_cross_dissolve_as_typed_two_input_node() {
     )
     .expect("compile identity graph");
     let elements = vec![ResolvedPreviewElement::CrossDissolve {
-        left: Box::new(ResolvedPreviewTransitionInput::Media {
-            frame: test_media_frame_with_size(180, 320, 180, 42),
+        left: ResolvedPreviewTransitionInput::Media {
+            frame: Box::new(test_media_frame_with_size(180, 320, 180, 42)),
             opacity: 0.8,
             blend_mode: BlendMode::Normal,
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             effect_graph: Arc::clone(&effect_graph),
             prepared_effect_route: None,
             frame_seed: 7,
-        }),
-        right: Box::new(ResolvedPreviewTransitionInput::SolidColor(
-            TimelineSolidColorLayer {
-                color: Color { r: 0.1, g: 0.2, b: 0.3, a: 0.6 },
-                opacity: 0.75,
-                blend_mode: BlendMode::Normal,
-                transform: [0.75, 0.0, 0.125, 0.0, 0.75, 0.125],
-                effect_graph,
-                frame_seed: 8,
+        },
+        right: ResolvedPreviewTransitionInput::SolidColor(TimelineSolidColorLayer {
+            color: Color { r: 0.1, g: 0.2, b: 0.3, a: 0.6 },
+            opacity: 0.75,
+            blend_mode: BlendMode::Normal,
+            transform: [0.75, 0.0, 0.125, 0.0, 0.75, 0.125],
+            effect_graph,
+            frame_seed: 8,
 
-                processor_input_plan: None,
-            },
-        )),
+            processor_input_plan: None,
+        }),
         progress: 0.25,
     }];
 
@@ -5360,6 +5653,132 @@ fn gpu_composite_layers_materialize_native_video_at_projected_preview_density() 
         }
         _ => panic!("expected native media layer"),
     }
+}
+
+#[test]
+fn adaptive_native_spatial_preview_preserves_all_stages_and_isolates_the_full_grid() {
+    use mondrian_effects::{
+        compile_reference_render_graph, BrightnessContrastGrade, ChromaticAberrationRemovalGrade,
+        EffectExecutionSessionConfig, EffectFrameExtent, EffectGpuSpatialPass, EffectGpuStage,
+        EffectGraphBuilderState, EffectGraphExecutionBudget, EffectRenderOp, InvertChannels,
+    };
+    use mondrian_playback::PreviewResolutionScale::{Full, Half, Quarter};
+    use mondrian_renderer::{HeterogeneousCpuPrefixBatchGrant, TimelineCompositeScratch};
+    let full = Resolution { width: 3840, height: 2160 };
+    let media = MediaPreviewFrame::from_native(
+        test_native_source_frame(full.width, full.height),
+        full,
+        full,
+        test_preview_semantic_identity(147),
+        mondrian_playback::FramePresentationQuality::Ready,
+        PreviewDecodeExecutionSummary::default(),
+    );
+    let graph = |legacy| {
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::BrightnessContrast {
+            grade: BrightnessContrastGrade::new(10.0, 0.0, legacy).unwrap(),
+        });
+        builder.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(0.75, -0.5, 4., [0.25, 0.5]).unwrap(),
+        });
+        builder.append_unary(EffectRenderOp::Invert {
+            channels: InvertChannels::Rgb,
+            blend_with_original: 0.0,
+        });
+        compile_reference_render_graph(builder.finish()).unwrap()
+    };
+    let affine = graph(false);
+    let clamped = graph(true);
+    let mut scratch = TimelineCompositeScratch::default();
+    for (runtime, canvas_divisor, placement, graph, expected_divisor) in [
+        (Quarter, 4, 0.25, &affine, 4),
+        (Half, 2, 0.5, &affine, 2),
+        (Full, 4, 0.25, &affine, 1),
+        (Quarter, 4, 1.0, &affine, 1),
+        (Quarter, 4, 0.25, &clamped, 1),
+        (Full, 1, 1.0, &affine, 1),
+    ] {
+        let output = Resolution {
+            width: full.width / canvas_divisor,
+            height: full.height / canvas_divisor,
+        };
+        let sampling = ViewerSampling {
+            canvas: mondrian_core::ImageSampling::from_full_raster(
+                mondrian_core::SampleAspectRatio::SQUARE,
+                full,
+                output,
+            )
+            .unwrap(),
+            runtime,
+        };
+        let element = ResolvedPreviewElement::Media {
+            frame: media.clone(),
+            opacity: 0.5,
+            blend_mode: BlendMode::Normal,
+            transform: [placement, 0., 0., 0., placement, 0.],
+            effect_graph: Arc::clone(graph),
+            prepared_effect_route: None,
+            frame_seed: 7,
+        };
+        let PreparedPreviewViewerGpuLayers::Ordinary { layers } =
+            prepare_gpu_composite_layers_with_heterogeneous_effects(
+                &[element],
+                WorkingColorSpace::LinearRec709,
+                sampling,
+                &mut scratch,
+                HeterogeneousCpuPrefixBatchGrant::new(
+                    EffectExecutionSessionConfig::uncached(1 << 20),
+                    EffectGraphExecutionBudget::new(1 << 20, 1 << 20, 1 << 20, 64, 192),
+                    2,
+                    2 << 20,
+                ),
+                &[],
+                EffectFrameExtent::new(output.width, output.height),
+            )
+            .unwrap()
+        else {
+            panic!("expected ordinary native playback")
+        };
+        let Some(ViewerGpuSourceLayer::Media {
+            native_source: Some(source),
+            transform,
+            spatial_plan: Some(plan),
+            ..
+        }) = viewer_gpu_source_layer(&layers[0])
+        else {
+            panic!("expected spatial source")
+        };
+        assert_eq!(source.materialization_width, full.width / expected_divisor);
+        assert_eq!(
+            source.materialization_height,
+            full.height / expected_divisor
+        );
+        assert_eq!(
+            (source.native_frame.width, source.native_frame.height),
+            (full.width, full.height)
+        );
+        let rebased = placement * expected_divisor as f32;
+        assert_eq!(*transform, [rebased, 0., 0., 0., rebased, 0.]);
+        assert!(matches!(plan.pipeline.stages(), [
+            EffectGpuStage::PointOps { .. },
+            EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::ChromaticAberrationRemoval { grade, render_scale }, ..
+            },
+            EffectGpuStage::PointOps { .. }
+        ] if *render_scale == 1.0 / expected_divisor as f32 && grade.lateral() == 0.75));
+    }
+    let key = PreviewOutputKey::new(
+        mondrian_core::SequenceId::new(),
+        960,
+        540,
+        test_preview_semantic_identity(147),
+    );
+    assert_eq!(key.clone().with_playback_scale(Full), key);
+    assert_ne!(key.clone().with_playback_scale(Quarter), key);
+    assert_ne!(
+        key.clone().with_playback_scale(Half),
+        key.with_playback_scale(Quarter)
+    );
 }
 
 #[test]
@@ -7524,19 +7943,25 @@ fn playback_video_preroll_requires_next_media_payload_and_observes_cache_residen
         .expect("valid test context")
         .media_input(media.auto_tone_map);
     let key = service
-        .media_preview_key_for_asset(
+        .media_preview_key_for_timeline_request(
             &snapshot,
-            &state,
-            &media.asset_id,
-            media.color_space_override,
-            media.alpha_interpretation,
-            media.source_sample.time(),
-            width,
-            height,
-            mondrian_playback::PreviewResolutionScale::Full,
-            &input_color,
-            false,
-            false,
+            &crate::app::preview_timeline_execution::PreviewTimelineMediaRequest::from_plan(
+                &media,
+                Resolution { width, height },
+                input_color,
+                false,
+            ),
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    service
+                        .raster_requirement
+                        .get()
+                        .execution_scale(mondrian_playback::PreviewResolutionScale::Full),
+                ),
+                proxy_demands: &state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
         )
         .expect("next media cache key");
     admit_test_media_frame(
@@ -8170,19 +8595,22 @@ fn media_preview_key_for_simple_sequence_frame_at_scale<O: Clone>(
         .expect("valid test context")
         .media_input(media.auto_tone_map);
     service
-        .media_preview_key_for_asset(
+        .media_preview_key_for_timeline_request(
             &snapshot,
-            state,
-            &media.asset_id,
-            media.color_space_override,
-            media.alpha_interpretation,
-            media.source_sample.time(),
-            width,
-            height,
-            runtime_scale,
-            &input_color,
-            false,
-            false,
+            &crate::app::preview_timeline_execution::PreviewTimelineMediaRequest::from_plan(
+                &media,
+                Resolution { width, height },
+                input_color,
+                false,
+            ),
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    service.raster_requirement.get().execution_scale(runtime_scale),
+                ),
+                proxy_demands: state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
         )
         .expect("future media key")
 }
@@ -8367,6 +8795,7 @@ fn cold_activation_keeps_a_held_sample_until_its_last_timeline_use() {
 }
 
 fn assert_cold_activation_cursor_coverage(hold_old_sample: bool) {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (mut state, root) = state_with_sequential_invalid_video_assets();
     let overlay_path = root.join("overlay.mp4");
     std::fs::write(&overlay_path, b"invalid fixture").expect("fixture");
@@ -8922,6 +9351,7 @@ fn resident_persistent_layer_keeps_cold_source_on_the_opposite_session_owner() {
 
 #[test]
 fn cold_source_coverage_reaches_a_fixed_point_without_advancing_transport() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (mut state, root) = state_with_sequential_invalid_video_assets();
     let overlay_path = root.join("overlay.mp4");
     std::fs::write(&overlay_path, b"invalid fixture").expect("fixture");
@@ -9104,7 +9534,22 @@ fn idle_worker_can_prepare_a_cold_source_with_one_remaining_slot() {
 
 #[test]
 fn completed_cold_source_releases_coverage_before_rolling_prefetch() {
-    assert_cold_source_preparation(7, false, true, ColdPreparationContinuation::Advance(51));
+    assert_cold_source_preparation(
+        7,
+        false,
+        true,
+        ColdPreparationContinuation::Advance { frame: 51, invalidate_before_cut: false },
+    );
+}
+
+#[test]
+fn cold_source_rediscovery_inside_the_rolling_window_targets_the_exact_cut() {
+    assert_cold_source_preparation(
+        7,
+        false,
+        true,
+        ColdPreparationContinuation::Advance { frame: 51, invalidate_before_cut: true },
+    );
 }
 
 #[test]
@@ -9119,7 +9564,10 @@ fn later_cold_input_admission_keeps_earlier_worker_coverage() {
 
 enum ColdPreparationContinuation {
     Complete,
-    Advance(i64),
+    Advance {
+        frame: i64,
+        invalidate_before_cut: bool,
+    },
     CancelInFlight,
     OverlapRestart,
 }
@@ -9130,6 +9578,9 @@ fn assert_cold_source_preparation(
     shares_near_worker: bool,
     continuation: ColdPreparationContinuation,
 ) {
+    // Registry changes invalidate semantic plans. Only the rediscovery
+    // case deliberately invalidates this fixture between scheduler turns.
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (mut state, root) = state_with_sequential_invalid_video_assets();
     let mut ids = Vec::new();
     for name in ["third.mp4", "overlay.mp4"] {
@@ -9355,7 +9806,7 @@ fn assert_cold_source_preparation(
         frame
     };
     let mut scheduling_frame = match continuation {
-        ColdPreparationContinuation::Advance(frame) => frame,
+        ColdPreparationContinuation::Advance { frame, .. } => frame,
         _ => 48,
     };
     complete_queued_job(MediaPreviewWorkerLane::Playback);
@@ -9396,7 +9847,7 @@ fn assert_cold_source_preparation(
     complete_queued_job(MediaPreviewWorkerLane::NonPlayback);
     let mut current_guards = Vec::new();
     let mut rolling_keys = Vec::new();
-    if let ColdPreparationContinuation::Advance(frame) = continuation {
+    if let ColdPreparationContinuation::Advance { frame, .. } = continuation {
         // The physically presented picture remains owned while its successor
         // is decoded. Old cold-open coverage must not evict that successor
         // when the independent overlay restart later acquires its real slot.
@@ -9437,7 +9888,33 @@ fn assert_cold_source_preparation(
         );
         current_guards.clear();
         scheduling_frame = cover_shared_cursor_before_cut();
+        let invalidations =
+            service.future_media_window.borrow().diagnostics().identity_invalidations;
+        let invalidate_before_cut = matches!(
+            continuation,
+            ColdPreparationContinuation::Advance { invalidate_before_cut: true, .. }
+        );
+        if invalidate_before_cut {
+            // A new semantic identity retires the memo and its guards, but
+            // physical decode keys and worker placement remain reusable.
+            mondrian_effects::register_effect_definition(mondrian_effects::EffectDefinition::new(
+                "test.cold-source-rediscovery",
+                "Cold source rediscovery",
+                Default::default(),
+                mondrian_effects::EffectColorDomainContract::SCENE_LINEAR,
+            ))
+            .expect("register a new effect between scheduler turns");
+        }
         schedule_media_prefetches_for_state(&service, &state, sequence, scheduling_frame);
+        assert_eq!(
+            service.future_media_window.borrow().diagnostics().identity_invalidations,
+            invalidations + u64::from(invalidate_before_cut)
+        );
+        assert_eq!(
+            service.future_media_window.borrow_mut().cold_activation(94, 214),
+            Some(Some(96)),
+            "the first sample of the new source must own the cold activation"
+        );
         assert!(service.scheduler.has_pending_key(overlay_restart));
         assert_eq!(
             complete_queued_job(MediaPreviewWorkerLane::Playback),
@@ -9544,6 +10021,7 @@ fn cold_preparation_coverage_uses_engine_rate_and_requires_bounded_observations(
 
 #[test]
 fn cold_source_preparation_requires_only_the_remaining_old_source_intervals() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     for near_resident in [false, true] {
         let (mut state, root) = state_with_sequential_invalid_video_assets();
         let mut ids = Vec::new();
@@ -13091,6 +13569,111 @@ fn preview_decode_bottleneck_uses_queue_wait_from_same_slowest_frame() {
 }
 
 #[test]
+fn ordered_and_viewer_media_require_the_same_stabilization_revision_and_stream() {
+    use crate::app::preview_media_source::PreviewMediaSourceOutcome;
+    use crate::app::preview_timeline_execution::{
+        PreviewTimelineMediaRequest, TimelineMediaAccess,
+    };
+    use mondrian_effects::stabilization::StabilizationSource;
+
+    let (state, asset_id, root) = state_with_invalid_video_asset();
+    let service = WindowPreviewAdapter::new_without_workers_for_test();
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let sequence = state.active_sequence().unwrap();
+    let mut demands = collect_preview_timeline_media_demands(
+        sequence,
+        &[],
+        0,
+        sequence.settings.resolution,
+        mondrian_playback::PreviewResolutionScale::Full,
+        sequence
+            .settings
+            .root_program_color_context(state.project_color_environment())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(demands.len(), 1);
+    let mut request = demands.pop().unwrap();
+    let author = snapshot.authoring().unwrap();
+    let asset = author.asset_library().get_asset(asset_id).unwrap().unwrap();
+    let original = StabilizationSource {
+        asset: asset_id,
+        media: asset.source_fingerprint().unwrap(),
+        video_stream: asset.media_probe().unwrap().primary_video().unwrap().index,
+    };
+    request.analysis_sources.push(original.into());
+    request.image_scale_requirement = mondrian_effects::EffectImageScaleRequirement::Unit;
+    let quality = mondrian_media::PreviewRepresentationQuality::Reduced {
+        divisor: std::num::NonZeroU32::new(4).unwrap(),
+    };
+    let ordered = |request: &PreviewTimelineMediaRequest| {
+        request
+            .resolve_source(
+                &asset,
+                author.proxy().config(),
+                service.hardware_decode_admission.get(),
+                quality,
+                TimelineMediaAccess::Ordered,
+            )
+            .map(|outcome| match outcome {
+                PreviewMediaSourceOutcome::Ready(source) => source.key,
+                other => panic!("unexpected ordered media outcome {other:?}"),
+            })
+    };
+    let viewer = MediaKeyIntent::Demand {
+        quality,
+        proxy_demands: &state,
+        record_color_rejection: true,
+        request_missing_proxy_generation: true,
+    };
+    let key = ordered(&request).expect("original revision");
+    assert_eq!(
+        key.decode.representation(),
+        mondrian_media::PreviewDecodeRepresentation::NativeCpu
+    );
+    for intent in [viewer, MediaKeyIntent::FrozenRecipe] {
+        assert_eq!(
+            service
+                .media_preview_key_for_timeline_request(&snapshot, &request, intent)
+                .unwrap(),
+            key
+        );
+    }
+    // Validate every binding, even after the first one matched.
+    let mut stale = original;
+    stale.media.len = Some(original.media.len.unwrap() + 1);
+    for other in [
+        stale,
+        StabilizationSource { asset: AssetId::new(), ..original },
+        StabilizationSource {
+            video_stream: original.video_stream + 1,
+            ..original
+        },
+    ] {
+        request.analysis_sources.push(other.into());
+        let rejected = ordered(&request).unwrap_err();
+        assert_eq!(rejected.stage(), PreviewOutputStage::MediaResolution);
+        assert_eq!(
+            rejected.disposition(),
+            PreviewUnavailabilityDisposition::Blocked
+        );
+        assert!(rejected.detail().contains("stabilization analysis"));
+        for intent in [viewer, MediaKeyIntent::FrozenRecipe] {
+            let error = service
+                .media_preview_key_for_timeline_request(&snapshot, &request, intent)
+                .unwrap_err();
+            assert_eq!(error.stage(), rejected.stage());
+            assert_eq!(error.detail(), rejected.detail());
+        }
+        request.analysis_sources.pop();
+    }
+    drop(snapshot);
+    drop(service);
+    drop(state);
+    std::fs::remove_dir_all(root).expect("owned metadata fixture cleanup");
+}
+
+#[test]
 fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
     let (state, asset_id, root) = state_with_invalid_video_asset();
     let service = WindowPreviewAdapter::new_without_workers_for_test();
@@ -13113,19 +13696,11 @@ fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
         .settings
         .root_program_color_context(state.project_color_environment())
         .unwrap();
-    let request = crate::app::preview_timeline_execution::preview_temporal_media_request(
-        media.asset_id,
-        media.source_sample,
-        media.color_space_override,
-        media.alpha_interpretation,
-        mondrian_core::PictureInterpretationOverrides {
-            pixel_aspect_ratio: media.pixel_aspect_ratio_override,
-            field_order: media.field_order_override,
-        },
-        media.auto_tone_map,
+    let request = crate::app::preview_timeline_execution::PreviewTimelineMediaRequest::from_plan(
+        media,
         sequence.settings.resolution,
-        &color,
-        mondrian_effects::EffectImageScaleRequirement::Any,
+        color.media_input(media.auto_tone_map),
+        true,
     );
     let color_count = |d: &PreviewDiagnostics| {
         d.input_color_resolution_override
@@ -13137,7 +13712,7 @@ fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
     let before = service.diagnostics();
     let queued = service.jobs.diagnostics();
     let frozen = service
-        .freeze_media_preview_key_for_timeline_request(&snapshot, &state, &request)
+        .media_preview_key_for_timeline_request(&snapshot, &request, MediaKeyIntent::FrozenRecipe)
         .unwrap();
     let after = service.diagnostics();
     assert_eq!(
@@ -13160,13 +13735,15 @@ fn freezing_processor_media_recipe_does_not_admit_decode_or_observe_an_input() {
     let demanded = service
         .media_preview_key_for_timeline_request(
             &snapshot,
-            &state,
             &request,
-            crate::app::preview_quality::preview_representation_quality(
-                service.execution_scale(&snapshot),
-            ),
-            false,
-            false,
+            MediaKeyIntent::Demand {
+                quality: crate::app::preview_quality::preview_representation_quality(
+                    service.execution_scale(&snapshot),
+                ),
+                proxy_demands: &state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
         )
         .unwrap();
     assert_eq!(
@@ -14654,6 +15231,7 @@ fn export_test_media_dependencies(
             (
                 asset_id,
                 mondrian_export::preset::ExportMediaDependency {
+                    source_asset_name: None,
                     source_fingerprint: MediaFileFingerprint::capture(path.as_path()),
                     path,
                     source_container: String::new(),
@@ -17858,7 +18436,16 @@ fn single_viewer_media_cache_key(
     let scale = service.execution_scale(snapshot);
     let quality = crate::app::preview_quality::preview_representation_quality(scale);
     let key = service
-        .media_preview_key_for_timeline_request(snapshot, state, &request, quality, false, false)
+        .media_preview_key_for_timeline_request(
+            snapshot,
+            &request,
+            MediaKeyIntent::Demand {
+                quality,
+                proxy_demands: state,
+                record_color_rejection: false,
+                request_missing_proxy_generation: false,
+            },
+        )
         .expect("media preview key");
     (key, request.input_color.working_color_space)
 }
@@ -18162,6 +18749,7 @@ fn current_media_grant_rejection_is_blocked_without_phantom_pending_work() {
         height: sequence.settings.resolution.height,
     };
     let request = crate::app::preview_timeline_execution::PreviewTimelineMediaRequest {
+        analysis_sources: Vec::new(),
         image_scale_requirement: mondrian_effects::EffectImageScaleRequirement::Any,
         asset_id,
         color_space_override: None,
@@ -18527,22 +19115,36 @@ fn media_preview_cache_identity_changes_with_range_override() {
         .root_program_color_context(state.project_color_environment())
         .expect("valid test context")
         .media_input(sequence.settings.color.input.auto_tone_map_media);
-    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let request = crate::app::preview_timeline_execution::PreviewTimelineMediaRequest {
+        asset_id,
+        color_space_override: None,
+        alpha_interpretation: AlphaInterpretation::Straight,
+        source_sample: mondrian_core::SourceSampleTarget::covering(
+            mondrian_core::TimelineTime::ZERO,
+        ),
+        picture_overrides: Default::default(),
+        target_resolution: Resolution { width, height },
+        input_color,
+        cpu_working_required: false,
+        analysis_sources: Vec::new(),
+        image_scale_requirement: mondrian_effects::EffectImageScaleRequirement::Any,
+    };
     let key_for_state = || {
         service
-            .media_preview_key_for_asset(
+            .media_preview_key_for_timeline_request(
                 &snapshot,
-                &state,
-                &asset_id,
-                None,
-                AlphaInterpretation::Straight,
-                mondrian_core::TimelineTime::ZERO,
-                width,
-                height,
-                mondrian_playback::PreviewResolutionScale::Full,
-                &input_color,
-                false,
-                false,
+                &request,
+                MediaKeyIntent::Demand {
+                    quality: crate::app::preview_quality::preview_representation_quality(
+                        service
+                            .raster_requirement
+                            .get()
+                            .execution_scale(mondrian_playback::PreviewResolutionScale::Full),
+                    ),
+                    proxy_demands: &state,
+                    record_color_rejection: false,
+                    request_missing_proxy_generation: false,
+                },
             )
             .expect("media preview key")
     };
@@ -22405,11 +23007,7 @@ fn cpu_temporal_reuse_shares_working_pixels_under_one_residency_charge() {
             generation: 1,
             epoch: mondrian_playback::PlaybackEngine::default().snapshot().epoch,
         };
-        #[expect(
-            clippy::result_large_err,
-            reason = "Return the original request on a miss"
-        )]
-        let mut publish = |request: PreviewProcessorSourceRequest| {
+        let mut publish = |request: Box<PreviewProcessorSourceRequest>| {
             if request.try_reply_from_resolved(std::iter::once(input)) {
                 Ok(())
             } else {
@@ -22819,7 +23417,7 @@ fn canonical_program_raster_preserves_nested_canvases_with_equal_root_extent() {
             ) {
                 PreviewTimelineResolution::Ready(ready) => break ready,
                 PreviewTimelineResolution::Pending { preparation: pending, .. } => {
-                    preparation = Some(pending)
+                    preparation = pending
                 }
                 other => panic!("nested raster preparation failed: {other:?}"),
             }
@@ -23027,11 +23625,14 @@ fn unit_media_requests_use_original_full_cpu_without_changing_any_clip_quality()
             let key = runtime
                 .media_preview_key_for_timeline_request(
                     &snapshot,
-                    &state,
                     &request,
-                    quality,
-                    false,
-                    request.image_scale_requirement == EffectImageScaleRequirement::Unit,
+                    MediaKeyIntent::Demand {
+                        quality,
+                        proxy_demands: &state,
+                        record_color_rejection: false,
+                        request_missing_proxy_generation: request.image_scale_requirement
+                            == EffectImageScaleRequirement::Unit,
+                    },
                 )
                 .unwrap();
             assert_eq!(request.target_resolution, target);
@@ -23093,11 +23694,13 @@ fn unit_media_requests_use_original_full_cpu_without_changing_any_clip_quality()
         let key = runtime
             .media_preview_key_for_timeline_request(
                 &snapshot,
-                &state,
                 &requests[0],
-                quality,
-                false,
-                true,
+                MediaKeyIntent::Demand {
+                    quality,
+                    proxy_demands: &state,
+                    record_color_rejection: false,
+                    request_missing_proxy_generation: true,
+                },
             )
             .unwrap();
         if frame == 1 {
@@ -23159,7 +23762,14 @@ fn unit_media_requests_use_original_full_cpu_without_changing_any_clip_quality()
             .map(|request| {
                 runtime
                     .media_preview_key_for_timeline_request(
-                        &snapshot, &state, request, quality, false, false,
+                        &snapshot,
+                        request,
+                        MediaKeyIntent::Demand {
+                            quality,
+                            proxy_demands: &state,
+                            record_color_rejection: false,
+                            request_missing_proxy_generation: false,
+                        },
                     )
                     .unwrap()
             })
@@ -23341,13 +23951,15 @@ fn openfx_unit_media_original_decode_reaches_native_before_preview_downscale() {
                     let key = runtime
                         .media_preview_key_for_timeline_request(
                             &snapshot,
-                            &state,
                             &request,
-                            mondrian_media::PreviewRepresentationQuality::Reduced {
-                                divisor: std::num::NonZeroU32::new(4).unwrap(),
+                            MediaKeyIntent::Demand {
+                                quality: mondrian_media::PreviewRepresentationQuality::Reduced {
+                                    divisor: std::num::NonZeroU32::new(4).unwrap(),
+                                },
+                                proxy_demands: &state,
+                                record_color_rejection: false,
+                                request_missing_proxy_generation: true,
                             },
-                            false,
-                            true,
                         )
                         .unwrap();
                     assert_eq!(key.decode.source().path(), registered_source);

@@ -607,6 +607,7 @@ fn run_registered_preview_media_handoff(graph: SourceGraph) {
         } else {
             let source_color = source_color.as_ref().unwrap_or(&color);
             let request = PreviewTimelineMediaRequest {
+                analysis_sources: Vec::new(),
                 image_scale_requirement: EffectImageScaleRequirement::Unit,
                 asset_id: asset,
                 color_space_override: Some(ColorSpace::Rec709),
@@ -629,7 +630,11 @@ fn run_registered_preview_media_handoff(graph: SourceGraph) {
             };
             let decode = |request: &PreviewTimelineMediaRequest| {
                 let source = runtime
-                    .freeze_media_preview_key_for_timeline_request(&snapshot, &state, request)
+                    .media_preview_key_for_timeline_request(
+                        &snapshot,
+                        request,
+                        MediaKeyIntent::FrozenRecipe,
+                    )
                     .unwrap();
                 let until = Instant::now() + Duration::from_secs(10);
                 loop {

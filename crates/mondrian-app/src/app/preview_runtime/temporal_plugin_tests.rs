@@ -535,20 +535,16 @@ fn complete_cpu_route_remains_authoritative_for_gpu_capable_source_pixels() {
         unreachable!()
     };
     let transition = [ResolvedPreviewElement::CrossDissolve {
-        left: Box::new(
-            crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Media {
-                frame,
-                opacity: 1.0,
-                blend_mode: BlendMode::Normal,
-                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-                effect_graph,
-                prepared_effect_route,
-                frame_seed: 0,
-            },
-        ),
-        right: Box::new(
-            crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Transparent,
-        ),
+        left: crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Media {
+            frame: Box::new(frame),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_graph,
+            prepared_effect_route,
+            frame_seed: 0,
+        },
+        right: crate::app::preview_viewer_plan::ResolvedPreviewTransitionInput::Transparent,
         progress: 0.5,
     }];
     assert_eq!(
@@ -2676,8 +2672,9 @@ fn qualify_hd_time_blur_seek_revisits(
     };
     let correction_id = correction.id;
     let blur_id = blur.id;
-    let exposure_id =
-        mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+    let exposure_id = mondrian_effects::EffectType::BasicCorrection
+        .parameter_id("master_exposure")
+        .unwrap();
     let exposure = correction
         .properties
         .iter()
@@ -3465,8 +3462,9 @@ fn qualify_time_blur_nle(case: TimeBlurNleCase) {
             .unwrap();
         let correction = &state.active_sequence().unwrap().find_clip(clip_id).unwrap().effects[0];
         let correction_id = correction.id;
-        let exposure_id =
-            mondrian_effects::EffectType::BasicCorrection.parameter_id("exposure").unwrap();
+        let exposure_id = mondrian_effects::EffectType::BasicCorrection
+            .parameter_id("master_exposure")
+            .unwrap();
         let exposure = correction
             .properties
             .iter()
