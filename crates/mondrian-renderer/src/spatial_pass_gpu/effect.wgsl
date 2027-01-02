@@ -291,14 +291,16 @@ fn fs_matte_refine_cleanup(@builtin(position) position: vec4<f32>) -> @location(
     }
     let radius = i32(round(uniforms.params.x));
     let amount = uniforms.params.y;
+    // CPU CLEANUP_TAPS are (row, column). Equal alpha keeps the first
+    // candidate, so map to (x, y) without changing visitation order.
     var taps = array<vec2<i32>, 8>(
-        vec2<i32>(-1, 0),
-        vec2<i32>(1, 0),
         vec2<i32>(0, -1),
         vec2<i32>(0, 1),
+        vec2<i32>(-1, 0),
+        vec2<i32>(1, 0),
         vec2<i32>(-1, -1),
-        vec2<i32>(1, -1),
         vec2<i32>(-1, 1),
+        vec2<i32>(1, -1),
         vec2<i32>(1, 1),
     );
     var best_alpha = -1.0;
@@ -1839,9 +1841,13 @@ fn fs_chromatic_aberration_removal(@builtin(position) position: vec4<f32>) -> @l
         return original;
     }
     let edges = max(abs(centre), abs(extent - vec2<f32>(1.0) - centre));
-    let radius = max(max(edges.x, edges.y), 1.0);
+    let grid_radius = max(max(edges.x, edges.y), 1.0);
+    // Authored offsets are source pixels. Edge weighting measures the same
+    // radius in the current raster, including the original half-pixel inset.
+    let radius = select(grid_radius, uniforms.extra.y, uniforms.extra.y > 0.0);
+    let edge_radius = select(grid_radius, uniforms.extra.z, uniforms.extra.z > 0.0);
     let direction = delta / distance;
-    let weight = 1.0 + uniforms.extra.x / 10.0 * min(distance / radius, 1.0);
+    let weight = 1.0 + uniforms.extra.x / 10.0 * min(distance / edge_radius, 1.0);
     let shift = dot(amounts, direction * direction) / radius * weight;
     if (shift == 0.0) {
         return original;

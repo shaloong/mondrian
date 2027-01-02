@@ -7,7 +7,7 @@
 //! any source upload, native import, effect, composite, spatial, output, scope,
 //! monitor, or calibration texture can be created.
 
-use crate::gpu_visual_frame::estimate_visual_spatial_plan;
+use crate::gpu_visual_frame::{estimate_segment_spatial_plan, SegmentSpatialOutputs};
 use crate::{
     product_gpu_working_bytes_per_pixel, GpuColorFrameTextureFormat,
     HeterogeneousGpuRecordingRequirements, ViewerGpuExecutionLayer, ViewerGpuExecutionRequest,
@@ -398,11 +398,18 @@ pub fn estimate_viewer_gpu_active_working_set(
     let mut seen_heterogeneous = vec![false; request.heterogeneous_inputs.len()];
     let mut external_adjustments = 0_u64;
     let mut inline_mix_adjustments = 0_u64;
+    let mut segment = SegmentSpatialOutputs::default();
 
     for layer in request.layers {
         match layer {
             ViewerGpuExecutionLayer::Source(source) => {
-                estimate_source(source, request, &mut seen_heterogeneous, &mut estimate)?;
+                estimate_source(
+                    source,
+                    request,
+                    &mut seen_heterogeneous,
+                    &mut estimate,
+                    Some(&mut segment),
+                )?;
             }
             ViewerGpuExecutionLayer::Adjustment { effect_plan, opacity, blend_policy, .. } => {
                 if opacity.clamp(0.0, 1.0) == 0.0 {
@@ -419,6 +426,8 @@ pub fn estimate_viewer_gpu_active_working_set(
                     )?;
                 }
                 if effect_plan.processing_domain() != EffectColorDomain::SceneLinearRgb {
+                    // The external-domain round trip splits the compositor graph.
+                    segment = SegmentSpatialOutputs::default();
                     external_adjustments = external_adjustments.checked_add(1).ok_or(
                         ViewerGpuActiveWorkingSetEstimateError::ArithmeticOverflow {
                             stage: ViewerGpuActiveWorkingSetStage::Effects,
@@ -615,6 +624,7 @@ fn estimate_source(
     request: &ViewerGpuExecutionRequest<'_>,
     seen_heterogeneous: &mut [bool],
     estimate: &mut ViewerGpuActiveWorkingSetEstimate,
+    mut segment: Option<&mut SegmentSpatialOutputs>,
 ) -> Result<(), ViewerGpuActiveWorkingSetEstimateError> {
     if source_opacity(source).clamp(0.0, 1.0) == 0.0 {
         return Ok(());
@@ -734,10 +744,31 @@ fn estimate_source(
                 return Ok(());
             }
 
+            // A fallback may pick a different grid. Such a layer must neither
+            // assume a previous plane nor promise one to subsequent layers.
+            let single_source = [
+                frame.is_some(),
+                gpu_source.is_some(),
+                native_source.is_some(),
+                cpu_yuv_source.is_some(),
+            ]
+            .into_iter()
+            .filter(|present| *present)
+            .count()
+                == 1;
             let mut observe_extent = |width, height| {
                 observe_effect_extent(&mut effect_extent, width, height)?;
                 if let Some(plan) = spatial_plan {
-                    let demand = estimate_visual_spatial_plan(plan, width, height)?;
+                    let demand = estimate_segment_spatial_plan(
+                        plan,
+                        width,
+                        height,
+                        if single_source {
+                            segment.as_deref_mut()
+                        } else {
+                            None
+                        },
+                    )?;
                     // Source preparation can fall back between the retained grids.
                     spatial_demand.bytes = spatial_demand.bytes.max(demand.bytes);
                     spatial_demand.textures = spatial_demand.textures.max(demand.textures);
@@ -924,7 +955,8 @@ fn estimate_source(
                     )?,
                     ViewerGpuActiveWorkingSetStage::SourcePreparation,
                 )?;
-                let demand = estimate_visual_spatial_plan(plan, request.width, request.height)?;
+                let demand =
+                    estimate_segment_spatial_plan(plan, request.width, request.height, segment)?;
                 estimate.effects.checked_add(
                     ViewerGpuActiveTextureDemand { bytes: demand.bytes, textures: demand.textures },
                     ViewerGpuActiveWorkingSetStage::Effects,
@@ -974,7 +1006,8 @@ fn estimate_transition_input(
             Ok(false)
         }
         ViewerGpuTransitionInput::Source(source) => {
-            estimate_source(source, request, seen_heterogeneous, estimate)?;
+            // Transition endpoints are independent composites.
+            estimate_source(source, request, seen_heterogeneous, estimate, None)?;
             Ok(true)
         }
     }
@@ -1488,6 +1521,42 @@ mod tests {
                 ViewerGpuActiveTextureDemand { textures: 3, bytes: 4 * 4 * (16 * 2 + 4) }
             );
         });
+    }
+
+    #[test]
+    fn alternating_effect_planes_are_charged_once_per_grid() {
+        use mondrian_effects::{
+            lower_effect_graph_to_gpu_pipeline, ChromaticAberrationRemovalGrade, EffectRenderOp,
+            InvertChannels,
+        };
+        let mut builder = EffectGraphBuilderState::new();
+        let invert = || EffectRenderOp::Invert {
+            channels: InvertChannels::Rgb,
+            blend_with_original: 0.0,
+        };
+        builder.append_unary(invert());
+        builder.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(0.75, 0., 1., [0.5, 0.5]).unwrap(),
+        });
+        builder.append_unary(invert());
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let spatial = crate::GpuVisualSpatialPlan {
+            pipeline: Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap()),
+            auxiliary: vec![],
+        };
+        let mut segment = SegmentSpatialOutputs::default();
+        let mut charge = |width, height| {
+            estimate_segment_spatial_plan(&spatial, width, height, Some(&mut segment)).unwrap()
+        };
+        let first = charge(3840, 2160);
+        assert_eq!(first.textures, 2);
+        assert_eq!(first.bytes, 2 * 3840 * 2160 * 16);
+        assert_eq!(charge(3840, 2160).bytes, 0);
+        assert_eq!(charge(1920, 1080).textures, 2);
+        assert_eq!(
+            estimate_segment_spatial_plan(&spatial, 3840, 2160, None).unwrap().textures,
+            3
+        );
     }
 
     #[test]

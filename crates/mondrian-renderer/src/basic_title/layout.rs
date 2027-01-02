@@ -304,7 +304,7 @@ impl BasicTitleRasterizer {
     ) -> Result<TitleLayout, BasicTitleRasterError> {
         validate_canvas(canvas.author_resolution, canvas.sampled_resolution)?;
         validate_title_safe_margin(canvas.title_safe_margin)?;
-        let font_system = self.font_system.get_or_insert_with(FontSystem::new);
+        let font_system = self.font_system.get_or_insert_with(super::discover_title_fonts);
         let query = BasicTitleFontQuery::from_title(title);
         let face = resolve_font_face(font_system, &query)?;
         bind_face_fingerprint(
@@ -401,7 +401,7 @@ impl BasicTitleRasterizer {
         resolved: &ResolvedCanvas,
         identity: BasicTitleRasterIdentity,
     ) -> Result<(BasicTitleRasterMetadata, ShapedText), BasicTitleRasterError> {
-        let font_system = self.font_system.get_or_insert_with(FontSystem::new);
+        let font_system = self.font_system.get_or_insert_with(super::discover_title_fonts);
         let uniform_scale = resolved.uniform_scale;
         let (buffer, [left, top], glyphs) =
             shape_runs(font_system, title, resolved, uniform_scale)?;
@@ -569,7 +569,7 @@ impl BasicTitleRasterizer {
             opacity,
             glyphs,
         } = text;
-        let font_system = self.font_system.get_or_insert_with(FontSystem::new);
+        let font_system = self.font_system.get_or_insert_with(super::discover_title_fonts);
         let [crop_x, crop_y] = metadata.sampled_origin;
         let width = metadata.extent.width();
         let height = metadata.extent.height();

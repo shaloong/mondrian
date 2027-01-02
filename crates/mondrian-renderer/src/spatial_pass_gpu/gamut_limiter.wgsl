@@ -98,8 +98,8 @@ fn root(y: Pair, k: u32) -> Pair {
     let p2 = product(p, p);
     let p4 = mul_pair(p2, p2);
     let pk = mul_pair(p4, select(Pair(p, 0.0), p2, k == 6u));
-    let residual = (y.x - pk.x) + (y.y - pk.y);
-    return sum(p, residual / (f32(k) * pk.x) * p);
+    let residual = add_pair(y, -pk);
+    return sum(p, round32(residual.x / (f32(k) * pk.x) * p));
 }
 
 fn inverse_oetf(v: f32) -> Pair {
@@ -115,7 +115,7 @@ fn oetf(v: Pair) -> f32 {
         let s = sqrt(x.x);
         if (s <= 0.0) { return 0.0; }
         let sq = product(s, s);
-        return s + ((x.x - sq.x) + (x.y - sq.y)) / (2.0 * s);
+        return s + add_pair(x, -sq).x / (2.0 * s);
     }
     let x = add_pair(mul_pair(v, Pair(12.0, 0.0)), -coefficient(1u));
     return add_pair(mul_pair(coefficient(0u), ln_pair(x)), coefficient(2u)).x;

@@ -129,6 +129,7 @@ pub(super) fn set_matte_source(
 
 #[test]
 fn a_sequence_matte_materializes_its_own_picture_and_changes_the_preview_cache_identity() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{Color, TimelineTime};
     use mondrian_timeline::clip::Clip;
 
@@ -278,6 +279,7 @@ fn render_three_sequence_ports(
 
 #[test]
 fn caustics_preview_resamples_the_first_active_light_without_reusing_stale_illumination() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
     let kind = EffectType::Caustics;
     let mut effect = instantiate_effect_node(kind.clone()).unwrap();
@@ -333,6 +335,7 @@ fn caustics_preview_resamples_the_first_active_light_without_reusing_stale_illum
 
 #[test]
 fn caustics_preview_samples_three_timed_roles_without_swapping_the_sky_and_surface() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::Color;
     let pixels = render_three_sequence_ports(
         EffectType::Caustics,
@@ -358,6 +361,7 @@ fn caustics_preview_samples_three_timed_roles_without_swapping_the_sky_and_surfa
 
 #[test]
 fn foam_preview_samples_texture_reflection_and_flow_at_their_own_times() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::Color;
     let render = |sky| {
         render_three_sequence_ports(
@@ -389,6 +393,7 @@ fn foam_preview_samples_texture_reflection_and_flow_at_their_own_times() {
 
 #[test]
 fn card_field_preview_samples_the_back_and_scales_it_with_a_second_gradient() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::Color;
     let output = render_three_sequence_ports(
         EffectType::CardField,
@@ -424,6 +429,7 @@ fn card_field_preview_samples_the_back_and_scales_it_with_a_second_gradient() {
 
 #[test]
 fn video_collage_preview_keeps_each_tile_on_its_exact_sequence_sample() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{Color, SourceSampleTarget, TimelineTime};
     let kind = EffectType::VideoCollage;
     let mut effect = instantiate_effect_node(kind.clone()).unwrap();
@@ -515,6 +521,7 @@ fn video_collage_preview_keeps_each_tile_on_its_exact_sequence_sample() {
 
 #[test]
 fn echo_preview_uses_each_temporal_auxiliary_context_after_seeking() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{Color, TimelineTime};
     let half = TimelineTime::new(1, 2).unwrap();
     let mut child = Sequence::new("animated matte");
@@ -660,6 +667,7 @@ pub(super) fn historical_collage_sequence() -> Sequence {
 
 #[test]
 fn historical_video_collage_preview_clamps_and_reuses_its_bound_prefix_after_seeking() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::TimelineTime;
     let sequence = historical_collage_sequence();
     let programs = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
@@ -734,6 +742,7 @@ fn historical_video_collage_preview_clamps_and_reuses_its_bound_prefix_after_see
 
 #[test]
 fn a_track_matte_from_an_earlier_layer_renders_in_preview_and_falls_back_after_reordering() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{Color, SourceSampleTarget, TimelineTime};
     use mondrian_timeline::clip::Clip;
 
@@ -823,6 +832,7 @@ fn a_track_matte_from_an_earlier_layer_renders_in_preview_and_falls_back_after_r
 
 #[test]
 fn a_missing_sequence_reprojects_only_its_consumer_and_preserves_the_authored_reference() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut root = grey_with_exposure(AssetId::new());
     let reference = VisualSourceReference::Sequence {
         sequence_id: SequenceId::new(),
@@ -868,6 +878,7 @@ fn a_missing_sequence_reprojects_only_its_consumer_and_preserves_the_authored_re
 
 #[test]
 fn export_matches_preview_for_a_layer_with_a_second_input() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{Color, TimelineTime};
     use mondrian_export::preset::{TimelineExportRange, TimelineExportSnapshot};
     use mondrian_timeline::clip::Clip;
@@ -928,6 +939,7 @@ fn export_matches_preview_for_a_layer_with_a_second_input() {
 
 #[test]
 fn a_cycled_sequence_reference_is_rejected_before_rendering() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut root = auxiliary_matte_sequence(AssetId::new());
     let sequence_id = root.id;
     set_matte_source(
@@ -958,6 +970,7 @@ fn a_cycled_sequence_reference_is_rejected_before_rendering() {
 
 #[test]
 fn a_missing_asset_degrades_only_its_consumer_and_preserves_later_exposure() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let sequence = grey_with_exposure(AssetId::new());
     let author = serde_json::to_value(&sequence).unwrap();
     let effect = &sequence.video_tracks[0].clips[0].effects[0];
@@ -1018,6 +1031,7 @@ fn a_missing_asset_degrades_only_its_consumer_and_preserves_later_exposure() {
 
 #[test]
 fn a_preview_unbound_consumer_has_a_notice_but_strict_preparation_remains_blocked() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = grey_with_exposure(AssetId::new());
     let effect = &mut sequence.video_tracks[0].clips[0].effects[0];
     let parameter = effect.effect_type.parameter_id("source").unwrap();
@@ -1068,6 +1082,7 @@ fn a_preview_unbound_consumer_has_a_notice_but_strict_preparation_remains_blocke
 
 #[test]
 fn a_valid_second_consumer_keeps_its_source_and_pixels_after_the_first_is_missing() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_directory, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let mut sequence = grey_with_exposure(AssetId::new());
     let valid = auxiliary_matte_sequence(asset.id).video_tracks[0].clips[0].effects[0].clone();
@@ -1120,6 +1135,7 @@ fn a_valid_second_consumer_keeps_its_source_and_pixels_after_the_first_is_missin
 
 #[test]
 fn a_restored_source_rejoins_the_same_frozen_pending_attempt_before_dsp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_a_dir, a) = asset_fixture(Some(Duration::from_secs(2)));
     let (_b_dir, b) = asset_fixture(Some(Duration::from_secs(2)));
     let mut sequence = auxiliary_matte_sequence(a.id);
@@ -1253,6 +1269,7 @@ fn a_restored_source_rejoins_the_same_frozen_pending_attempt_before_dsp() {
 
 #[test]
 fn invalid_and_stopped_source_facts_never_become_missing_identity() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let sequence = grey_with_exposure(AssetId::new());
     let programs = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
     let scratch = RefCell::new(TimelineCompositeScratch::default());
@@ -1279,6 +1296,7 @@ fn invalid_and_stopped_source_facts_never_become_missing_identity() {
 
 #[test]
 fn skipping_a_definition_removes_its_other_pending_auxiliary_demand() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_directory, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let sequence = auxiliary_matte_sequence_sources(&[AssetId::new(), asset.id]);
     let programs = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
@@ -1334,6 +1352,7 @@ fn skipping_a_definition_removes_its_other_pending_auxiliary_demand() {
 
 #[test]
 fn missing_auxiliary_notices_identify_each_transition_endpoint() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{
         timeline_data::TimelineClipEndpointContext, TimelineTime, TimelineTimeRange,
     };
@@ -1411,6 +1430,7 @@ fn missing_auxiliary_notices_identify_each_transition_endpoint() {
 
 #[test]
 fn a_nested_missing_consumer_retains_its_instance_path_and_working_pixels() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let child = grey_with_exposure(AssetId::new());
     let mut parent = Sequence::new("nested missing auxiliary");
     parent.settings.resolution = child.settings.resolution;
@@ -1457,6 +1477,7 @@ fn a_nested_missing_consumer_retains_its_instance_path_and_working_pixels() {
 
 #[test]
 fn projection_metadata_uses_the_existing_viewer_lease_until_the_cached_owner_retires() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use crate::app::preview_frame_store::{
         PreviewFrameStoreAdapter, PreviewFrameStoreAdapterConfig,
     };
@@ -1500,6 +1521,7 @@ fn projection_metadata_uses_the_existing_viewer_lease_until_the_cached_owner_ret
 
 #[test]
 fn auxiliary_advisories_locate_each_shared_grade_assignment() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{GradeDefinition, GradeGraphNode, GradeGraphNodeId, GradeGraphNodeKind};
     use mondrian_renderer::{PreparedAuxiliaryConsumerLocation, PreparedGradeAssignmentScope};
     let mut sequence = auxiliary_matte_sequence(AssetId::new());

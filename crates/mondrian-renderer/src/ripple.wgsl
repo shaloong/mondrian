@@ -36,7 +36,9 @@ fn ripple_gain(lo: u32, hi: u32, table: u32) -> f32 {
     let amplitude = select(f32(s) / 1073741824.,
         f32(u32(s) + 0x40000000u) / 2147483648., data[3] != 0u);
     let rim = f32(0x40000000u - hi - select(0u, 1u, lo != 0u)) / 1073741824.;
-    return (rim * rim) * (amplitude * reciprocal);
+    // Match Wave::displacement's binary32 products before multiplying by
+    // either axis. A one-ULP shift can change RGB at a thin alpha edge.
+    return rounded(rounded(rim * rim) * rounded(amplitude * reciprocal));
 }
 
 @fragment
@@ -55,7 +57,10 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
             return textureLoad(image, p, 0);
         }
         let gain = ripple_gain(lo, hi, 8u + 3u * (size.x + size.y));
-        delta = bitcast<vec2f>(vec2u(data[x+2u], data[y+2u])) * gain;
+        let axis = bitcast<vec2f>(vec2u(data[x+2u], data[y+2u]));
+        // The integer and fractional offsets must use the same rounded
+        // displacement. Do not fuse the product into the subtraction below.
+        delta = vec2f(rounded(axis.x * gain), rounded(axis.y * gain));
     }
     if all(delta == vec2f(0.)) { return textureLoad(image, p, 0); }
     let whole = vec2i(delta);

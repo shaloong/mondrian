@@ -314,6 +314,7 @@ fn registered_layer(
 
 #[test]
 fn native_plane_preview_registers_the_same_raw_values_for_cpu_and_gpu_and_pins_capacity() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("still.exr");
     fixture::write_picture(&path, true);
@@ -392,6 +393,7 @@ fn native_plane_preview_registers_the_same_raw_values_for_cpu_and_gpu_and_pins_c
 
 #[test]
 fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidates_native_cache() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("still.exr");
     let seq = sequence(EffectType::DepthMatte, false);
@@ -441,6 +443,7 @@ fn native_plane_preview_rejects_missing_channels_and_short_grants_and_invalidate
 
 #[test]
 fn native_plane_preview_shares_the_directory_until_both_outputs_are_leased() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared.exr");
     fixture::write_picture(&path, true);
@@ -493,6 +496,7 @@ fn native_plane_preview_shares_the_directory_until_both_outputs_are_leased() {
 
 #[test]
 fn native_plane_preview_temporal_multi_id_matte_binds_the_selected_names_and_hashes() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("weights.exr");
     fixture::write_weighted_picture(&path);
@@ -512,6 +516,7 @@ fn native_plane_preview_temporal_multi_id_matte_binds_the_selected_names_and_has
 
 #[test]
 fn native_plane_preview_depth_blur_named_z_never_substitutes_the_cached_automatic_plane() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("named.exr");
     fixture::write_picture(&path, true);
@@ -555,6 +560,7 @@ fn native_plane_preview_depth_blur_named_z_never_substitutes_the_cached_automati
 
 #[test]
 fn native_plane_preview_depth_blur_temporal_taps_keep_the_focus_side_sharp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("focus.exr");
     fixture::write_picture(&path, true);
@@ -576,6 +582,7 @@ fn native_plane_preview_depth_blur_temporal_taps_keep_the_focus_side_sharp() {
 
 #[test]
 fn native_plane_preview_fog_3d_temporal_blend_keeps_measured_depth() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fog.exr");
     fixture::write_picture(&path, true);
@@ -600,6 +607,7 @@ fn native_plane_preview_fog_3d_temporal_blend_keeps_measured_depth() {
 
 #[test]
 fn native_plane_preview_temporal_samples_keep_the_original_id_coverage() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("still.exr");
     fixture::write_picture(&path, true);

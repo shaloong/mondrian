@@ -689,6 +689,7 @@ fn measure_with_resource_observer(
                 blend_mode: BlendMode::Normal,
                 transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                 effect_plan: Arc::clone(&effect),
+                spatial_plan: None,
                 frame_seed: index,
             },
         ))];

@@ -516,6 +516,7 @@ pub(crate) fn source_window(
     );
     if use_speed
         && !method.diagnostic()
+        && !guided(effect, method)
         && !animated
         && value == 100.
         && shutter.samples == 1
@@ -1111,7 +1112,13 @@ mod tests {
             })
         };
         let at = |i| TimelineTime::new(i, 25).unwrap();
-        for (speed, taps) in [(50., vec![4, 5]), (100., vec![9]), (0., vec![0])] {
+        for (speed, now, taps) in [
+            (50., at(9), vec![4, 5]),
+            (100., at(9), vec![9]),
+            // At unity speed a guided subframe still reads the bracketing pair.
+            (100., TimelineTime::new(17, 50).unwrap(), vec![8, 9]),
+            (0., at(9), vec![0]),
+        ] {
             let node = authored(&[
                 ("method", PropertyValue::Enum("pixel_motion".into())),
                 ("speed", PropertyValue::Float(speed)),
@@ -1119,7 +1126,6 @@ mod tests {
                 ("mask_source", layer()),
             ]);
             let p = program(&[node], Rational::FPS_25, TimelineTime::ZERO);
-            let now = at(9);
             let mut ranges = vec![];
             p.visit_visual_source_windows_in_range(Some((now, now)), |_, _, _, _, range| {
                 ranges.push(range)
@@ -1256,6 +1262,10 @@ mod tests {
             assert_ne!(inputs[0], inputs[1]);
             assert_eq!(grade.filter().detail(), 68);
             assert_eq!(grade.filter().luma(), [0., 1., 0.]);
+            assert_eq!(
+                grade.filter().mask_luma(),
+                WorkingColorSpace::LinearRec709.luminance_coefficients()
+            );
             assert!(grade.filter().accepts_working_space(WorkingColorSpace::LinearRec709));
             assert!(!grade.filter().accepts_working_space(WorkingColorSpace::LinearRec2020));
             assert_eq!(grade.filter().pairs().next().unwrap().phases, &[0.25]);

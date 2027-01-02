@@ -16,7 +16,7 @@ use mondrian_effects::{
     identity_compiled_effect_graph, CompiledEffectGpuPipeline, CompiledEffectGpuPlan,
     CompiledEffectGraph, EffectFrameExtent,
 };
-use mondrian_playback::FramePresentationQuality;
+use mondrian_playback::{FramePresentationQuality, PreviewResolutionScale};
 use mondrian_renderer::spatial_driver::gpu_spatial_chain_plan_with_auxiliary;
 use mondrian_renderer::{
     choose_spatial_chain_for_plan, CpuColorFrame, GpuCompositingBlockerReason, GpuRoute,
@@ -177,6 +177,19 @@ pub(crate) enum PreparedPreviewViewerGpuLayers {
         cpu_prefix: HeterogeneousCpuPrefixBatchRequest,
         continuations: Box<[PreviewHeterogeneousGpuContinuationMetadata]>,
     },
+}
+
+/// An authored small canvas alone never permits source-grid approximation.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewerSampling {
+    pub(crate) canvas: mondrian_core::ImageSampling,
+    pub(crate) runtime: PreviewResolutionScale,
+}
+
+impl From<mondrian_core::ImageSampling> for ViewerSampling {
+    fn from(canvas: mondrian_core::ImageSampling) -> Self {
+        Self { canvas, runtime: PreviewResolutionScale::Full }
+    }
 }
 
 /// Immutable address binding retained until a CPU completion can be paired
@@ -478,7 +491,7 @@ pub(crate) fn gpu_composite_layers_for_resolved_with_session(
         scratch,
         &[],
         EffectFrameExtent::new(1, 1),
-        mondrian_core::ImageSampling::UNIT_SQUARE,
+        mondrian_core::ImageSampling::UNIT_SQUARE.into(),
     )
 }
 
@@ -488,8 +501,9 @@ fn gpu_composite_layers_with_auxiliary(
     scratch: &mut TimelineCompositeScratch,
     registered: &[PreparedAuxiliaryRasters<'_>],
     canvas_extent: EffectFrameExtent,
-    canvas_sampling: mondrian_core::ImageSampling,
+    sampling: ViewerSampling,
 ) -> Result<Vec<ViewerGpuExecutionLayer>, GpuCompositingBlockerReason> {
+    let canvas_sampling = sampling.canvas;
     let mut layers = Vec::with_capacity(resolved.len());
     let mut has_composited_layer = false;
     for mut element in resolved {
@@ -544,7 +558,7 @@ fn gpu_composite_layers_with_auxiliary(
                     working_color_space,
                     scratch,
                     layer_auxiliary,
-                    canvas_sampling,
+                    sampling,
                 )?)));
                 has_composited_layer |= opacity.clamp(0.0, 1.0) > 0.0;
             }
@@ -653,12 +667,13 @@ pub(crate) fn gpu_layer_for_cached_working(
 pub(crate) fn prepare_gpu_composite_layers_with_heterogeneous_effects(
     resolved: &[ResolvedPreviewElement],
     working_color_space: WorkingColorSpace,
-    sampling: mondrian_core::ImageSampling,
+    sampling: impl Into<ViewerSampling>,
     scratch: &mut TimelineCompositeScratch,
     cpu_prefix_grant: HeterogeneousCpuPrefixBatchGrant,
     registered: &[PreparedAuxiliaryRasters<'_>],
     canvas_extent: EffectFrameExtent,
 ) -> Result<PreparedPreviewViewerGpuLayers, PreviewViewerGpuLayerPreparationError> {
+    let sampling = sampling.into();
     match gpu_composite_layers_with_auxiliary(
         resolved,
         working_color_space,
@@ -674,6 +689,7 @@ pub(crate) fn prepare_gpu_composite_layers_with_heterogeneous_effects(
         }
     }
 
+    let sampling = sampling.canvas;
     let mut builder = HeterogeneousPreviewLayerBuilder::new(
         working_color_space,
         sampling,
@@ -867,7 +883,7 @@ impl<'a> HeterogeneousPreviewLayerBuilder<'a> {
         }
         if let Ok(effect_plan) = self.scratch.get_or_lower_effect_gpu_plan(effect_graph) {
             let (native_source, transform) =
-                native_source_for_projected_transform(frame, transform);
+                native_source_for_projected_transform(frame.native_source(), transform);
             return Ok(ViewerGpuSourceLayer::Media {
                 frame: frame.working_payload(),
                 is_data_texture: frame.is_data_texture(),
@@ -1097,7 +1113,7 @@ fn gpu_media_source(
     working_color_space: WorkingColorSpace,
     scratch: &mut TimelineCompositeScratch,
     auxiliary: Option<&PreparedAuxiliaryRasters<'_>>,
-    canvas_sampling: mondrian_core::ImageSampling,
+    sampling: ViewerSampling,
 ) -> Result<ViewerGpuSourceLayer, GpuCompositingBlockerReason> {
     if matches!(
         prepared_effect_route,
@@ -1127,16 +1143,22 @@ fn gpu_media_source(
     let route = scratch
         .get_or_lower_effect_gpu_route(effect_graph)
         .map_err(|_| GpuCompositingBlockerReason::EffectRequiresCpu)?;
-    let needs_source_grid =
-        matches!(&route, GpuRoute::Spatial(pipeline) if pipeline.requires_image_sampling());
+    let mut native_source = frame.native_source();
+    let mut transform = transform;
     let (effect_plan, spatial_plan) = match route {
-        GpuRoute::Point(effect_plan) if auxiliary.is_none() => (effect_plan, None),
+        GpuRoute::Point(effect_plan) if auxiliary.is_none() => {
+            if !effect_graph.has_raster_growth() {
+                (native_source, transform) =
+                    native_source_for_projected_transform(native_source, transform);
+            }
+            (effect_plan, None)
+        }
         GpuRoute::Point(_) => return Err(GpuCompositingBlockerReason::EffectRequiresCpu),
         GpuRoute::Spatial(pipeline) => {
             if frame.is_data_texture() {
                 return Err(GpuCompositingBlockerReason::EffectRequiresCpu);
             }
-            let mut pipeline = if needs_source_grid {
+            let mut pipeline = if pipeline.requires_image_sampling() {
                 let sampling = frame
                     .spatial_image_sampling()
                     .ok_or(GpuCompositingBlockerReason::EffectRequiresCpu)?;
@@ -1146,27 +1168,47 @@ fn gpu_media_source(
             };
             if pipeline.requires_scene_projection() {
                 let projection =
-                    mondrian_effects::SceneProjection::from_layer(transform, canvas_sampling).ok();
+                    mondrian_effects::SceneProjection::from_layer(transform, sampling.canvas).ok();
                 pipeline = Arc::new(pipeline.with_scene_projection(projection));
             }
-            let (identity, spatial) = gpu_spatial_source_plan(
-                pipeline,
-                effect_graph,
-                EffectFrameExtent::new(frame.width(), frame.height()),
-                frame.gpu_source().is_some() || frame.native_source().is_some(),
-                auxiliary,
-                scratch,
-            )?;
+            // Keep placement downstream of every neighbourhood kernel unless
+            // both playback recovery and the entire chain admit a coarser grid.
+            let reduced = if auxiliary.is_none()
+                && !effect_graph.has_raster_growth()
+                && effect_graph.image_scale_requirement()
+                    == mondrian_effects::EffectImageScaleRequirement::Any
+                && let Some(source) = &mut native_source
+                && let Some((bound, extent)) =
+                    reduced_native_spatial_pipeline(&pipeline, frame, source, transform, sampling)
+                && let Ok(plan) = gpu_spatial_source_plan(
+                    Arc::new(bound),
+                    effect_graph,
+                    extent,
+                    true,
+                    None,
+                    scratch,
+                ) {
+                source.materialization_width = extent.width();
+                source.materialization_height = extent.height();
+                transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                Some(plan)
+            } else {
+                None
+            };
+            let (identity, spatial) = match reduced {
+                Some(plan) => plan,
+                None => gpu_spatial_source_plan(
+                    pipeline,
+                    effect_graph,
+                    EffectFrameExtent::new(frame.width(), frame.height()),
+                    frame.gpu_source().is_some() || native_source.is_some(),
+                    auxiliary,
+                    scratch,
+                )?,
+            };
             (identity, Some(spatial))
         }
     };
-    let (native_source, transform) =
-        if auxiliary.is_some() || effect_graph.has_raster_growth() || needs_source_grid {
-            // Registration and raster expansion use the exact CPU Preview grid.
-            (frame.native_source(), transform)
-        } else {
-            native_source_for_projected_transform(frame, transform)
-        };
     Ok(ViewerGpuSourceLayer::Media {
         frame: frame.working_payload(),
         is_data_texture: frame.is_data_texture(),
@@ -1181,6 +1223,39 @@ fn gpu_media_source(
         spatial_plan,
         frame_seed,
     })
+}
+
+fn reduced_native_spatial_pipeline(
+    pipeline: &CompiledEffectGpuPipeline,
+    frame: &MediaPreviewFrame,
+    source: &mondrian_renderer::ViewerGpuNativeSource,
+    transform: [f32; 6],
+    sampling: ViewerSampling,
+) -> Option<(CompiledEffectGpuPipeline, EffectFrameExtent)> {
+    let divisor = sampling.runtime.dimension_divisor();
+    let scale = 1.0 / divisor as f32;
+    let logical = frame.logical_resolution();
+    let (width, height) = (source.materialization_width, source.materialization_height);
+    if divisor == 1
+        || sampling
+            .canvas
+            .render_scale()
+            .iter()
+            .any(|rate| rate.num != 1 || rate.den != i64::from(divisor))
+        || transform != [scale, 0.0, 0.0, 0.0, scale, 0.0]
+        || (width, height) != (logical.width, logical.height)
+        || (width, height) != (source.native_frame.width, source.native_frame.height)
+        || !width.is_multiple_of(divisor)
+        || !height.is_multiple_of(divisor)
+        || width / divisor < 2
+        || height / divisor < 2
+    {
+        return None;
+    }
+    Some((
+        pipeline.for_reduced_playback(divisor)?,
+        EffectFrameExtent::new(width / divisor, height / divisor),
+    ))
 }
 
 fn temporal_gpu_media_source(
@@ -1245,10 +1320,10 @@ fn gpu_spatial_source_plan(
 }
 
 fn native_source_for_projected_transform(
-    frame: &MediaPreviewFrame,
+    source: Option<mondrian_renderer::ViewerGpuNativeSource>,
     mut transform: [f32; 6],
 ) -> (Option<mondrian_renderer::ViewerGpuNativeSource>, [f32; 6]) {
-    let Some(mut source) = frame.native_source() else {
+    let Some(mut source) = source else {
         return (None, transform);
     };
     let source_width = source.materialization_width;
@@ -1365,7 +1440,7 @@ fn gpu_transition_input(
             working_color_space,
             scratch,
             auxiliary,
-            canvas_sampling,
+            canvas_sampling.into(),
         )?,
     };
     Ok(ViewerGpuTransitionInput::Source(Box::new(source)))

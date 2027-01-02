@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cosmic_text::{Align, Family, FontSystem, Stretch, Style, SwashCache, Weight};
 use fontdb::{Query, Source as FontSource, ID as FontFaceId};
@@ -28,6 +28,30 @@ mod title_decoration;
 const DEFAULT_CACHE_ENTRIES: usize = 64;
 const DEFAULT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+
+type FontDiscovery = OnceLock<(String, fontdb::Database)>;
+
+// Only join an unfinished scan. Even if an earlier caller is still building
+// its session, a catalog refresh after publication must see a fresh database.
+fn join_font_discovery(slot: &Mutex<Weak<FontDiscovery>>) -> Arc<FontDiscovery> {
+    let mut active = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(scan) = active.upgrade().filter(|scan| scan.get().is_none()) {
+        return scan;
+    }
+    let scan = Arc::new(FontDiscovery::new());
+    *active = Arc::downgrade(&scan);
+    scan
+}
+
+fn discover_title_fonts() -> FontSystem {
+    static ACTIVE: Mutex<Weak<FontDiscovery>> = Mutex::new(Weak::new());
+    let scan = join_font_discovery(&ACTIVE);
+    // Neither filesystem access nor waiting on the scan holds the slot lock.
+    // Shaping caches, face selection and glyphs remain private to each owner.
+    scan.get_or_init(|| FontSystem::new().into_locale_and_db());
+    let (locale, db) = Arc::unwrap_or_clone(scan).into_inner().expect("initialized font scan");
+    FontSystem::new_with_locale_and_db(locale, db)
+}
 
 /// Immutable Basic Title font-selection query.
 ///
@@ -542,7 +566,7 @@ impl BasicTitleRasterizer {
     /// database. Call on the font owner thread; the first call discovers its
     /// normal platform font set once, shared with subsequent title shaping.
     pub fn available_font_families(&mut self) -> Vec<String> {
-        let system = self.font_system.get_or_insert_with(FontSystem::new);
+        let system = self.font_system.get_or_insert_with(discover_title_fonts);
         system
             .db()
             .faces()
@@ -1264,6 +1288,21 @@ mod tests {
             .expect("title")
             .evaluate(TimelineTime::ZERO)
             .expect("evaluate")
+    }
+
+    #[test]
+    fn title_font_discovery_only_coalesces_overlapping_scans() {
+        let slot = Mutex::new(Weak::new());
+        let first = join_font_discovery(&slot);
+        let second = join_font_discovery(&slot);
+        assert!(Arc::ptr_eq(&first, &second));
+        first.get_or_init(|| ("en-US".to_owned(), fontdb::Database::new()));
+        assert_eq!(second.get_or_init(|| panic!("rescan")).0, "en-US");
+        let refresh = join_font_discovery(&slot);
+        assert!(!Arc::ptr_eq(&refresh, &first));
+        assert!(refresh.get().is_none());
+        drop(refresh);
+        assert!(slot.lock().expect("discovery slot").upgrade().is_none());
     }
 
     #[test]

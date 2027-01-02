@@ -291,7 +291,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     working: plan.working,
                     cpu_materialization_active_bytes: plan.cpu_materialization_active_bytes,
                     key: evaluation_key,
-                    output_key: plan.cache_key,
+                    output_key: plan.cache_key.with_playback_scale(evaluation_key.runtime_scale),
                     elements: plan.elements.into(),
                     color_context: plan.color_context,
                     resolved_quality,

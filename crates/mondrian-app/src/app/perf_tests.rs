@@ -121,6 +121,7 @@ const SEALED_REALTIME_4K60_SEEK_PROBES: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExternalPlaybackQualification {
     Development,
+    DevelopmentSoak,
     SealedRealtime4k60,
     ProfessionalLongRun,
 }
@@ -131,7 +132,7 @@ impl ExternalPlaybackQualification {
     }
 
     const fn is_sealed(self) -> bool {
-        !matches!(self, Self::Development)
+        matches!(self, Self::SealedRealtime4k60 | Self::ProfessionalLongRun)
     }
 }
 
@@ -2071,6 +2072,7 @@ struct PreviewMediaPlaybackPerfReport {
     preview_decode_report: PreviewDecodePerformanceReport,
     preview_render_report: Option<PreviewRenderPerformanceReport>,
     continuous_playback_window: ContinuousPlaybackWindowEvidence,
+    coordinator_timing: HeadlessRealtimeCoordinatorTiming,
     playback_evidence: PlaybackEvidenceReport,
     process_memory_evidence: PreviewProcessMemoryEvidenceReport,
     native_video_gpu_timing: ProfessionalNativeVideoGpuTimingReport,
@@ -2446,6 +2448,22 @@ impl PreviewNativeVideoGpuTimingPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackProbeLayers {
+    Single,
+    Dual,
+    DualWithEffects,
+}
+
+impl PlaybackProbeLayers {
+    fn count(self) -> u32 {
+        match self {
+            Self::Single => 1,
+            Self::Dual | Self::DualWithEffects => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PreviewMediaPlaybackProbeConfig {
     scenario: &'static str,
@@ -2465,7 +2483,7 @@ struct PreviewMediaPlaybackProbeConfig {
     seek_threshold_per_settled_ms: u128,
     resume_probe_frames: usize,
     resize_probe_frames: usize,
-    video_layer_count: u32,
+    layers: PlaybackProbeLayers,
     probe_cancellation_recovery: bool,
     native_video_gpu_timing: PreviewNativeVideoGpuTimingPolicy,
     absolute_deadline: Option<Instant>,
@@ -4543,7 +4561,7 @@ fn preview_media_continuous_playback_smoke() -> anyhow::Result<()> {
             seek_threshold_per_settled_ms: 1_000,
             resume_probe_frames: 0,
             resize_probe_frames: 0,
-            video_layer_count: 1,
+            layers: PlaybackProbeLayers::Single,
             probe_cancellation_recovery: false,
             native_video_gpu_timing: PreviewNativeVideoGpuTimingPolicy::Disabled,
             absolute_deadline: None,
@@ -4613,7 +4631,11 @@ fn preview_media_external_continuous_playback_smoke() -> anyhow::Result<()> {
         );
         return Ok(());
     };
-    run_external_continuous_playback_gate(video_path, ExternalPlaybackQualification::Development, 1)
+    run_external_continuous_playback_gate(
+        video_path,
+        ExternalPlaybackQualification::Development,
+        PlaybackProbeLayers::Single,
+    )
 }
 
 #[test]
@@ -4629,7 +4651,39 @@ fn preview_media_external_dual_video_playback_smoke() -> anyhow::Result<()> {
         );
         return Ok(());
     };
-    run_external_continuous_playback_gate(video_path, ExternalPlaybackQualification::Development, 2)
+    run_external_continuous_playback_gate(
+        video_path,
+        ExternalPlaybackQualification::Development,
+        PlaybackProbeLayers::Dual,
+    )
+}
+
+#[test]
+#[ignore = "external dual video with point and spatial effects; requires media and GPU"]
+fn preview_media_external_dual_effects_playback_smoke() -> anyhow::Result<()> {
+    let _guard = perf_lock().lock().expect("perf lock poisoned");
+    let path = std::env::var_os("MONDRIAN_PREVIEW_EXTERNAL_PLAYBACK_MEDIA_PATH")
+        .map(PathBuf::from)
+        .context("MONDRIAN_PREVIEW_EXTERNAL_PLAYBACK_MEDIA_PATH is required")?;
+    run_external_continuous_playback_gate(
+        path,
+        ExternalPlaybackQualification::Development,
+        PlaybackProbeLayers::DualWithEffects,
+    )
+}
+
+#[test]
+#[ignore = "two hours of continuous device-backed video preview; requires long source media"]
+fn preview_media_external_two_hour_soak() -> anyhow::Result<()> {
+    let _guard = perf_lock().lock().expect("perf lock poisoned");
+    let path = std::env::var_os("MONDRIAN_PREVIEW_EXTERNAL_PLAYBACK_MEDIA_PATH")
+        .map(PathBuf::from)
+        .context("MONDRIAN_PREVIEW_EXTERNAL_PLAYBACK_MEDIA_PATH is required")?;
+    run_external_continuous_playback_gate(
+        path,
+        ExternalPlaybackQualification::DevelopmentSoak,
+        PlaybackProbeLayers::Single,
+    )
 }
 
 #[test]
@@ -4644,7 +4698,7 @@ fn preview_media_realtime_4k60_dual_video_gate() -> anyhow::Result<()> {
     run_external_continuous_playback_gate(
         video_path,
         ExternalPlaybackQualification::SealedRealtime4k60,
-        2,
+        PlaybackProbeLayers::Dual,
     )
 }
 
@@ -5018,7 +5072,7 @@ fn playback_cpal_av_external_smoke() -> anyhow::Result<()> {
     run_cpal_av_external_smoke(
         media_path,
         "playback_cpal_av_external",
-        false,
+        CpalAvProbe::Smoke,
         None,
         |_, _| Ok(()),
         |state, realtime, gpu_summary, stream_generation| {
@@ -5076,7 +5130,7 @@ fn playback_cpal_av_physical_default_device_roundtrip() -> anyhow::Result<()> {
     run_cpal_av_external_smoke(
         media_path,
         "playback_cpal_av_physical_default_device_roundtrip",
-        true,
+        CpalAvProbe::RequiredVideo,
         None,
         |_, _| Ok(()),
         physical_cpal_av_default_device_roundtrip,
@@ -5180,7 +5234,7 @@ fn run_native_vst3_aux_device(test: &str, case: NativeVst3AuxDeviceCase) -> anyh
     run_cpal_av_external_smoke(
         path("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
         test,
-        false,
+        CpalAvProbe::Smoke,
         Some(NativeCpalSmokeProcessor {
             instance,
             resolver: Arc::new(IsolatedAudioProcessorResolver::new(catalog)),
@@ -5673,10 +5727,38 @@ fn observe_native_cpal_reprepare(
     }))
 }
 
+#[test]
+#[ignore = "two hours of real-time playback with a physical audio device and external video"]
+fn playback_cpal_av_two_hour_soak() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if run_macos_graphics_test_entry("app::perf_tests::playback_cpal_av_two_hour_soak")? {
+        return Ok(());
+    }
+    let media_path = std::env::var_os("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")
+        .map(PathBuf::from)
+        .context("A/V soak requires MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?;
+    run_cpal_av_external_smoke(
+        media_path,
+        "playback_cpal_av_two_hour_soak",
+        CpalAvProbe::TwoHourSoak,
+        None,
+        |_, _| Ok(()),
+        |_, _, _, generation| Ok((generation, serde_json::Value::Null)),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CpalAvProbe {
+    Smoke,
+    #[cfg(all(target_os = "macos", feature = "validation"))]
+    RequiredVideo,
+    TwoHourSoak,
+}
+
 fn run_cpal_av_external_smoke(
     media_path: PathBuf,
     scenario: &str,
-    require_video: bool,
+    probe: CpalAvProbe,
     native: Option<NativeCpalSmokeProcessor>,
     after_playback: impl FnOnce(&mut AppState, &Path) -> anyhow::Result<()>,
     recover: impl FnOnce(
@@ -5691,7 +5773,7 @@ fn run_cpal_av_external_smoke(
     let media_info = probe_media_info(&media_path)?;
     let video_source = media_info.video_streams.first().cloned();
     anyhow::ensure!(
-        !require_video || video_source.is_some(),
+        probe == CpalAvProbe::Smoke || video_source.is_some(),
         "physical A/V requires video"
     );
     let audio_stream_duration = media_info
@@ -5710,16 +5792,22 @@ fn run_cpal_av_external_smoke(
         Some((processor.instance.id, expected.clone()))
     });
     let minimum_frames = if exercise_native { 120 } else { 8 };
-    let frame_count = env_usize_clamped(
-        "MONDRIAN_AUDIO_EXTERNAL_SMOKE_FRAMES",
-        minimum_frames,
-        minimum_frames,
-        3_600,
-    );
     let frame_interval_ns = 1_000_000_000u64
         .saturating_mul(1_001)
         .checked_div(30_000)
         .context("resolve 30000/1001 frame interval")?;
+    const SOAK: Duration = Duration::from_secs(2 * 60 * 60);
+    // The first observation may already be ready when measurement starts.
+    let frame_count = if probe == CpalAvProbe::TwoHourSoak {
+        usize::try_from(SOAK.as_nanos().div_ceil(u128::from(frame_interval_ns)))? + 2
+    } else {
+        env_usize_clamped(
+            "MONDRIAN_AUDIO_EXTERNAL_SMOKE_FRAMES",
+            minimum_frames,
+            minimum_frames,
+            3_600,
+        )
+    };
     let required_duration =
         Duration::from_nanos((frame_count as u64).saturating_mul(frame_interval_ns));
     anyhow::ensure!(
@@ -5861,8 +5949,9 @@ fn run_cpal_av_external_smoke(
                     )?;
                     record_headless_preview_readiness(&mut readiness, sample);
                 }
+                let observation_duration = observation_started.elapsed();
                 process_memory_evidence.observe_playback_duration(
-                    observation_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,
+                    observation_duration.as_micros().min(u128::from(u64::MAX)) as u64,
                 );
                 for sample in process_memory_sampler.finish()? {
                     process_memory_evidence.observe_playback(sample.observed_at_us, sample.sample);
@@ -5883,6 +5972,15 @@ fn run_cpal_av_external_smoke(
                         && !output.stream_failed,
                     "{output:?}"
                 );
+                if probe == CpalAvProbe::TwoHourSoak {
+                    anyhow::ensure!(
+                        observation_duration >= SOAK
+                            && output.stream_underrun_frames == 0
+                            && audio.render_substitution_count == 0
+                            && audio.underrun_recovery_count == 0,
+                        "A/V soak failed after {observation_duration:?}: {audio:?}",
+                    );
+                }
                 if exercise_native {
                     anyhow::ensure!(
                         output.stream_underrun_frames == 0
@@ -5985,6 +6083,7 @@ fn run_cpal_av_external_smoke(
                     "audio_recovery": recovery,
                     "native_reprepare_generations": native_reprepare,
                     "prior_note_callback_sample": prior_note_callback_sample,
+                    "observation_duration_us": observation_duration.as_micros(),
                     "state_publication_generation": state_publication_generation,
                     "video_source": video_source,
                     "gpu_execution": gpu_summary,
@@ -6771,7 +6870,7 @@ fn preview_media_professional_4k_hevc_main10_hardware_playback_gate() -> anyhow:
     run_external_continuous_playback_gate(
         video_path,
         ExternalPlaybackQualification::ProfessionalLongRun,
-        1,
+        PlaybackProbeLayers::Single,
     )
 }
 
@@ -6829,7 +6928,7 @@ fn run_external_isolated_demux_qualification_gate(video_path: PathBuf) -> anyhow
             seek_threshold_per_settled_ms: 1_000,
             resume_probe_frames: 12,
             resize_probe_frames: 8,
-            video_layer_count: 1,
+            layers: PlaybackProbeLayers::Single,
             probe_cancellation_recovery: true,
             native_video_gpu_timing: PreviewNativeVideoGpuTimingPolicy::Disabled,
             absolute_deadline: None,
@@ -7065,17 +7164,14 @@ fn preview_media_external_accelerated_native_surface_endurance_probe() -> anyhow
 fn run_external_continuous_playback_gate(
     video_path: PathBuf,
     qualification: ExternalPlaybackQualification,
-    video_layer_count: u32,
+    layers: PlaybackProbeLayers,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        matches!(video_layer_count, 1 | 2),
-        "external playback gate supports one or two video layers"
-    );
+    let video_layer_count = layers.count();
     anyhow::ensure!(
         !matches!(
             qualification,
             ExternalPlaybackQualification::SealedRealtime4k60
-        ) || video_layer_count == 2,
+        ) || layers == PlaybackProbeLayers::Dual,
         "sealed realtime 4K60 gate requires exactly two video layers"
     );
     anyhow::ensure!(
@@ -7086,6 +7182,8 @@ fn run_external_continuous_playback_gate(
 
     let professional = qualification.is_professional();
     let sealed = qualification.is_sealed();
+    let soak = qualification == ExternalPlaybackQualification::DevelopmentSoak;
+    const SOAK_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
 
     let media_info = probe_external_preview_media_info(&video_path)?;
     if matches!(
@@ -7109,7 +7207,14 @@ fn run_external_continuous_playback_gate(
     } else {
         1_800
     };
-    let frame_count = if matches!(
+    let probed_frame_interval_ns = media_probe.frame_interval_ns()?;
+    let frame_count = if soak {
+        // The last observation is terminal. Include a full extra interval
+        // so rounding the source rate cannot shorten the two-hour window.
+        usize::try_from(SOAK_DURATION.as_nanos().div_ceil(u128::from(probed_frame_interval_ns)))?
+            .checked_add(2)
+            .context("soak frame count overflow")?
+    } else if matches!(
         qualification,
         ExternalPlaybackQualification::SealedRealtime4k60
     ) {
@@ -7122,8 +7227,7 @@ fn run_external_continuous_playback_gate(
             max_frame_count,
         )
     };
-    let probed_frame_interval_ns = media_probe.frame_interval_ns()?;
-    let frame_interval_ns = if sealed {
+    let frame_interval_ns = if sealed || soak {
         probed_frame_interval_ns
     } else {
         std::env::var("MONDRIAN_PREVIEW_EXTERNAL_PLAYBACK_FRAME_MS")
@@ -7133,7 +7237,7 @@ fn run_external_continuous_playback_gate(
             .map(|milliseconds| milliseconds.saturating_mul(1_000_000))
             .unwrap_or(probed_frame_interval_ns)
     };
-    if sealed {
+    if sealed || soak {
         media_probe.ensure_observation_coverage(frame_count, frame_interval_ns)?;
     }
     let default_playback_threshold_ms = if professional {
@@ -7175,7 +7279,9 @@ fn run_external_continuous_playback_gate(
     } else {
         180_000
     };
-    let overall_timeout = Duration::from_millis(if professional {
+    let overall_timeout = Duration::from_millis(if soak {
+        u64::try_from(SOAK_DURATION.as_millis())? + 180_000
+    } else if professional {
         PROFESSIONAL_TOTAL_TIMEOUT_MS
     } else if sealed {
         SEALED_REALTIME_4K60_TOTAL_TIMEOUT_MS
@@ -7232,13 +7338,17 @@ fn run_external_continuous_playback_gate(
     fs::create_dir_all(&root_dir)?;
 
     let deadline = Instant::now() + overall_timeout;
-    let scenario = if professional {
+    let scenario = if soak {
+        "preview_media_external_two_hour_soak"
+    } else if professional {
         "preview_media_professional_4k_hevc_main10_hardware_playback"
     } else if matches!(
         qualification,
         ExternalPlaybackQualification::SealedRealtime4k60
     ) {
         "preview_media_realtime_4k60_dual_video"
+    } else if layers == PlaybackProbeLayers::DualWithEffects {
+        "preview_media_external_dual_effects_playback"
     } else if video_layer_count == 2 {
         "preview_media_external_dual_video_playback"
     } else {
@@ -7286,7 +7396,7 @@ fn run_external_continuous_playback_gate(
         frame_interval_ns,
         source_frame_count,
     );
-    let sequence_frame_count = if sealed {
+    let sequence_frame_count = if sealed || soak {
         default_sequence_frame_count
     } else {
         env_usize_clamped(
@@ -7315,7 +7425,7 @@ fn run_external_continuous_playback_gate(
             seek_threshold_per_settled_ms,
             resume_probe_frames,
             resize_probe_frames: if seek_probe_count == 0 { 0 } else { 8 },
-            video_layer_count,
+            layers,
             probe_cancellation_recovery: professional,
             native_video_gpu_timing: if native_import_timing_requested {
                 PreviewNativeVideoGpuTimingPolicy::Strict {
@@ -7402,6 +7512,24 @@ fn run_external_continuous_playback_gate(
     eprintln!("MONDRIAN_PERF_JSON={report_json}");
     write_report_if_needed(&report_json)?;
 
+    if layers == PlaybackProbeLayers::DualWithEffects {
+        let rendered = u64::try_from(report.headless_gpu.rendered_frames)?;
+        let composite = &report.headless_gpu.compositing_diagnostics;
+        anyhow::ensure!(
+            rendered > 0
+                && composite.spatial_effect_layers == 2 * rendered
+                && composite.spatial_effect_passes == 2 * rendered
+                && composite.spatial_point_stages == 4 * rendered,
+            "both effect chains must execute on every rendered output: rendered={rendered}, composite={composite:?}"
+        );
+    }
+    if soak {
+        anyhow::ensure!(
+            Duration::from_micros(report.continuous_playback_window.wall_duration_us)
+                >= SOAK_DURATION,
+            "two-hour preview soak ended before the minimum wall duration"
+        );
+    }
     if native_import_timing_requested {
         let timing = &report.native_video_gpu_timing;
         let evidence = &timing.evidence;
@@ -7822,7 +7950,7 @@ fn run_preview_media_continuous_playback_probe(
         Some(media_info),
         config.sequence_frame_count,
     )?;
-    if config.video_layer_count > 1 {
+    if config.layers.count() > 1 {
         let sequence_id = state
             .active_sequence_id()
             .context("multilayer playback probe has no active Sequence")?;
@@ -7831,6 +7959,9 @@ fn run_preview_media_continuous_playback_probe(
             "配置双视频轨播放探针",
             configure_preview_media_dual_video_layers,
         )?;
+        if config.layers == PlaybackProbeLayers::DualWithEffects {
+            configure_playback_probe_effects(&mut state, sequence_id)?;
+        }
     }
     if config.authored_output == PreviewMediaAuthoredOutput::SourceFull {
         let sequence_id = state
@@ -8060,6 +8191,11 @@ fn run_preview_media_continuous_playback_probe(
                 process_memory_evidence.observe_playback(sample.observed_at_us, sample.sample);
             }
             let continuous_preview_diagnostics = realtime.realtime_preview_diagnostics()?;
+            // Keep the measured coordinator stages separate from the adaptive
+            // scale, seek and resize probes that reuse this session.
+            let coordinator_timing = realtime
+                .realtime_timing()
+                .context("continuous playback omitted its coordinator timing")?;
             materialize_adaptive_scale_gpu_evidence(
                 realtime,
                 state,
@@ -8320,7 +8456,7 @@ fn run_preview_media_continuous_playback_probe(
                 let expected_adaptive_layers =
                     u64::try_from(headless_gpu_adaptive_scale.rendered_frames)
                         .unwrap_or(u64::MAX)
-                        .saturating_mul(u64::from(config.video_layer_count));
+                        .saturating_mul(u64::from(config.layers.count()));
                 anyhow::ensure!(
                     headless_gpu_adaptive_scale
                         .compositing_diagnostics
@@ -8357,9 +8493,9 @@ fn run_preview_media_continuous_playback_probe(
             // warm, accurate, and superseded seek samples. The continuous-window
             // snapshot remains independently embedded in `continuous_playback_window`.
             let playback_evidence = state.playback_evidence_report();
-            let multilayer_playback = (config.video_layer_count > 1).then(|| {
+            let multilayer_playback = (config.layers.count() > 1).then(|| {
                 evaluate_multilayer_playback(
-                    config.video_layer_count,
+                    config.layers.count(),
                     headless_gpu.rendered_frames,
                     u64::from(headless_gpu.rendered_decode_execution.media_layers),
                     headless_gpu.compositing_diagnostics.gpu_passthrough_frames,
@@ -8405,6 +8541,7 @@ fn run_preview_media_continuous_playback_probe(
                 preview_decode_report,
                 preview_render_report,
                 continuous_playback_window,
+                coordinator_timing,
                 playback_evidence,
                 process_memory_evidence: process_memory_evidence.report(),
                 native_video_gpu_timing,
@@ -10429,6 +10566,58 @@ fn configure_preview_media_authored_output(
     settings.resolution = source_resolution;
     settings.preview.resolution_scale = 1.0;
     sequence.apply_settings(settings)
+}
+
+fn configure_playback_probe_effects(
+    state: &mut AppState,
+    sequence_id: mondrian_core::SequenceId,
+) -> anyhow::Result<()> {
+    use mondrian_core::{
+        automation::{PropertyHost, PropertyMutation},
+        effect_data::EffectType,
+        PropertyValue,
+    };
+    use mondrian_effects::instantiate_effect_node;
+
+    // Both media layers cross a spatial boundary between two point operations.
+    // Opposite offsets keep the two programs and their sampled inputs distinct.
+    for (index, sign) in [(0, 1.0), (1, -1.0)] {
+        let mut grade = instantiate_effect_node(EffectType::BrightnessContrast)?;
+        grade.set_static_value_by_parameter(
+            &EffectType::BrightnessContrast.parameter_id("brightness")?,
+            PropertyValue::Float(10.0 * sign),
+        )?;
+        let mut correction = instantiate_effect_node(EffectType::ChromaticAberrationRemoval)?;
+        correction.set_static_value_by_parameter(
+            &EffectType::ChromaticAberrationRemoval.parameter_id("lateral")?,
+            PropertyValue::Float(0.75 * sign),
+        )?;
+        let invert = instantiate_effect_node(EffectType::Invert)?;
+        state.commit_sequence_edit(sequence_id, "配置双轨效果播放探针", |sequence| {
+            let clip = sequence
+                .video_tracks
+                .iter_mut()
+                .filter_map(|track| track.clips.first_mut())
+                .nth(index)
+                .ok_or_else(|| mondrian_core::MondrianError::WorkflowStepFailed {
+                    step_id: "configure_playback_probe_effects".to_owned(),
+                    reason: format!("missing video clip on layer {index}"),
+                })?;
+            if index == 1 {
+                // Native surfaces prove opacity. Without a mix the upper clip
+                // can legitimately eliminate the complete lower chain.
+                clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: mondrian_timeline::clip::Transform2D::OPACITY_PATH.to_owned(),
+                    value: PropertyValue::Float(0.5),
+                })?;
+            }
+            for effect in [grade, correction, invert] {
+                clip.add_effect_node(effect);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn configure_preview_media_dual_video_layers(sequence: &mut Sequence) -> mondrian_core::Result<()> {

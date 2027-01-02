@@ -114,7 +114,7 @@ use crate::app::preview_viewer_plan::{
     gpu_layer_for_cached_working, prepare_gpu_composite_layers_with_heterogeneous_effects,
     resolved_preview_decode_execution, resolved_preview_media_residency,
     resolved_preview_presentation_quality, PreparedPreviewViewerGpuLayers,
-    PreviewViewerGpuLayerPreparationError, ResolvedPreviewElement,
+    PreviewViewerGpuLayerPreparationError, ResolvedPreviewElement, ViewerSampling,
 };
 use crate::app::preview_visual_dependencies::PreviewVisualDependencyObserver;
 use crate::app::preview_visual_execution_task::{
@@ -1964,6 +1964,10 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let decode_execution = resolved_preview_decode_execution(&resolved.elements);
         let heterogeneous_decision = self.heterogeneous_effect_decision.get();
         let layer_preparation_started = Instant::now();
+        let viewer_sampling = ViewerSampling {
+            canvas: resolved.sampling,
+            runtime: evaluation_key.runtime_scale,
+        };
         let mut auxiliary_work_reservation = None;
         let prepared_gpu_layers = {
             let mut scratch = self.scratch.borrow_mut();
@@ -1978,7 +1982,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 None => prepare_gpu_composite_layers_with_heterogeneous_effects(
                     &resolved.elements,
                     resolved.color_context.working_color_space(),
-                    resolved.sampling,
+                    viewer_sampling,
                     &mut scratch,
                     heterogeneous_decision.cpu_prefix_grant(),
                     &[],
@@ -2023,7 +2027,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     prepare_gpu_composite_layers_with_heterogeneous_effects(
                         &resolved.elements,
                         resolved.color_context.working_color_space(),
-                        resolved.sampling,
+                        viewer_sampling,
                         &mut scratch,
                         heterogeneous_decision.cpu_prefix_grant(),
                         &registered,

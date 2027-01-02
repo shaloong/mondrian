@@ -26,6 +26,18 @@ async fn request_render_device(
     adapter: &wgpu::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<OpenedRenderDevice> {
+    #[cfg(target_os = "linux")]
+    let mut constrained;
+    #[cfg(target_os = "linux")]
+    let descriptor = if matches!(descriptor.memory_hints, wgpu::MemoryHints::Performance)
+        && crate::gpu_memory_capacity::prefers_small_vulkan_blocks(adapter)
+    {
+        constrained = descriptor.clone();
+        constrained.memory_hints = wgpu::MemoryHints::MemoryUsage;
+        &constrained
+    } else {
+        descriptor
+    };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if adapter.get_info().backend == wgpu::Backend::Vulkan
         && !descriptor.required_features.intersects(wgpu::Features::all_experimental_mask())

@@ -55,7 +55,7 @@ use crate::box_blur::{box_blur_frame_f32, BoxBlurDirection};
 /// A checkpoint is offered at least every this many pixels.
 const CHECKPOINT_STRIDE: usize = 4096;
 
-/// The eight cleanup taps, clockwise from the left.
+/// Cleanup taps in (row, column) order. The first maximum wins alpha ties.
 const CLEANUP_TAPS: [(isize, isize); 8] = [
     (-1, 0),
     (1, 0),

@@ -9,7 +9,7 @@ use mondrian_effects::{
     EffectRenderOp,
 };
 use mondrian_renderer::profile::{
-    gpu_timestamp_query_device_features, GpuTimestampQueryRing, GpuTimestampToken,
+    gpu_frame_timestamp_query_device_features, GpuTimestampQueryRing, GpuTimestampToken,
 };
 use mondrian_renderer::{
     color::ProgramOutputBoundary, evaluate_realtime_visual_performance,
@@ -23,6 +23,7 @@ use mondrian_renderer::{
     ViewerGpuExecutionStageMarker, ViewerGpuOutputPrecision, ViewerGpuSourceLayer,
     ViewerSourceRect,
 };
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -225,8 +226,24 @@ fn measure_scenario(
     )?;
     runtime.reconfigure_resource_grant(workload.resource_grant);
 
+    // The Viewer publishes a current picture and one prepared successor.
+    // Keep both physical leases through GPU completion, including in warmup.
+    // Callback cleanup slots aren't extra pictures. Pushing an entire second
+    // into an unbounded queue includes unrelated frames in Metal pass spans.
+    const OUTPUT_SLOTS: usize = 2;
+    let mut pending = VecDeque::with_capacity(OUTPUT_SLOTS);
+    let complete = |(submission, lease)| -> Result<()> {
+        context
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+            .context("complete realtime visual submission")?;
+        drop(lease);
+        Ok(())
+    };
     for frame in 0..workload.warmup_frames {
-        runtime.clear_frame_resources();
+        if pending.len() == OUTPUT_SLOTS {
+            complete(pending.pop_front().context("missing warmup output")?)?;
+        }
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("mondrian-realtime-visual-warmup"),
         });
@@ -244,15 +261,13 @@ fn measure_scenario(
             ),
         )?;
         let lease = runtime.take_presentation_output(&mut record)?;
-        let submission = context.queue.submit(std::iter::once(encoder.finish()));
-        drop(lease);
-        context
-            .device
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-            .context("complete realtime visual warmup")?;
+        let submission = record.submit_commands(&context.queue, encoder.finish())?;
+        assert!(record.assert_adapter_submission(submission.clone()).is_empty());
+        pending.push_back((submission, lease));
     }
-    runtime.clear_frame_resources();
-
+    for output in pending.drain(..) {
+        complete(output)?;
+    }
     let pool_before = runtime.resource_pool_diagnostics();
     let color_before = runtime.color_output_diagnostics();
     let scopes_before = runtime.program_scopes_diagnostics();
@@ -261,24 +276,28 @@ fn measure_scenario(
         &context.queue,
         workload.measured_frames as usize,
     )
+    .or_else(|| {
+        // Some hardware (including Apple Silicon) exposes only actual pass
+        // timestamps. Require the same complete coverage receipt as playback.
+        GpuTimestampQueryRing::new_for_passes(
+            &context.device,
+            &context.queue,
+            workload.measured_frames as usize,
+            32,
+        )
+    })
     .ok_or_else(|| anyhow!("timestamp query ring unavailable after device admission"))?;
     let mut cpu_record_samples_us = Vec::with_capacity(workload.measured_frames as usize);
     let mut frames = RealtimeVisualFrameEvidence::default();
 
     for frame in 0..workload.measured_frames {
-        runtime.clear_frame_resources();
+        if pending.len() == OUTPUT_SLOTS {
+            complete(pending.pop_front().context("missing measured output")?)?;
+        }
         let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("mondrian-realtime-visual-measured"),
         });
-        let token = ring
-            .begin_frame(&context.device, &mut encoder)?
-            .ok_or_else(|| anyhow!("timestamp query ring discarded a measured frame"))?;
-        let started = Instant::now();
-        let mut bridge = TimestampStageBridge { ring: &mut ring, token };
-        let mut record = runtime.record_with_stage_marker(
-            &context.device,
-            &context.queue,
-            &mut encoder,
+        let measured_request = || {
             request(
                 &workload,
                 &layers,
@@ -286,15 +305,52 @@ fn measure_scenario(
                 &monitor,
                 scopes,
                 i64::from(workload.warmup_frames + frame),
-            ),
-            Some(&mut bridge),
-        )?;
-        cpu_record_samples_us.push(elapsed_us(started));
-        ring.finish_frame(&mut encoder, token)?;
+            )
+        };
+        let (token, mut record) = if ring.uses_pass_timestamps() {
+            let (token, mut recorder) = ring
+                .begin_pass_frame(&context.device, &mut encoder)?
+                .ok_or_else(|| anyhow!("pass timestamp ring discarded a measured frame"))?;
+            let started = Instant::now();
+            let record = runtime.record(
+                &context.device,
+                &context.queue,
+                &mut recorder,
+                measured_request(),
+            )?;
+            cpu_record_samples_us.push(elapsed_us(started));
+            let receipt = recorder.finish();
+            receipt
+                .coverage()
+                .map_err(|error| anyhow!("incomplete GPU timing: {error:?}"))?;
+            anyhow::ensure!(
+                ring.finish_pass_frame(receipt)?,
+                "missing GPU timestamp layout"
+            );
+            (token, record)
+        } else {
+            let token = ring
+                .begin_frame(&context.device, &mut encoder)?
+                .ok_or_else(|| anyhow!("timestamp query ring discarded a measured frame"))?;
+            let started = Instant::now();
+            let mut bridge = TimestampStageBridge { ring: &mut ring, token };
+            let record = runtime.record_with_stage_marker(
+                &context.device,
+                &context.queue,
+                &mut encoder,
+                measured_request(),
+                Some(&mut bridge),
+            )?;
+            cpu_record_samples_us.push(elapsed_us(started));
+            ring.finish_frame(&mut encoder, token)?;
+            (token, record)
+        };
         let output_matches =
             record.output.texture_format() == GpuColorFrameTextureFormat::Rgba16Float;
         let lease = runtime.take_presentation_output(&mut record)?;
-        let _submission = context.queue.submit(std::iter::once(encoder.finish()));
+        let submission = record.submit_commands(&context.queue, encoder.finish())?;
+        assert!(record.assert_adapter_submission(submission.clone()).is_empty());
+        pending.push_back((submission, lease));
         ring.after_submit(token)?;
 
         frames.submitted_frames = frames.submitted_frames.saturating_add(1);
@@ -332,7 +388,9 @@ fn measure_scenario(
             frames.gpu_blockers.saturating_add(record.stage_diagnostics.gpu_blockers);
         frames.output_format_mismatches =
             frames.output_format_mismatches.saturating_add(u64::from(!output_matches));
-        drop(lease);
+    }
+    for output in pending {
+        complete(output)?;
     }
 
     let samples = ring.finish_all(&context.device)?;
@@ -460,7 +518,7 @@ async fn create_gpu_context() -> Result<Option<GpuContext>> {
         Ok(adapter) => adapter,
         Err(_) => return Ok(None),
     };
-    let timestamp_features = gpu_timestamp_query_device_features(adapter.features());
+    let timestamp_features = gpu_frame_timestamp_query_device_features(adapter.features());
     if timestamp_features.is_empty() {
         return Ok(None);
     }

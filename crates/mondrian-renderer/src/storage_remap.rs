@@ -302,6 +302,8 @@ impl StorageRemap {
         Self {
             label: "mondrian.ripple",
             shader: concat!(
+                include_str!("spatial_pass_gpu/rounded_f32.wgsl"),
+                "\n",
                 include_str!("raster_pattern.wgsl"),
                 "\n",
                 include_str!("radial_remap.wgsl"),

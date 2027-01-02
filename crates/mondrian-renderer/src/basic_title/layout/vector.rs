@@ -10,7 +10,7 @@ use super::{
     decoration_style, shape_runs, title_decoration, BasicTitleRasterError as Error,
     BasicTitleRasterizer, ResolvedCanvas,
 };
-use cosmic_text::{CacheKey, CacheKeyFlags, Command, FontSystem};
+use cosmic_text::{CacheKey, CacheKeyFlags, Command};
 use mondrian_core::{EvaluatedBasicTitle, VectorGroupTransform};
 use std::collections::HashMap;
 use title_decoration::{Rect, Style};
@@ -113,7 +113,8 @@ impl Group {
         let mut outlines = Outlines::default();
         let mut lines = storage(title.positioned_lines.len().max(1))?;
         let mut append = |text: &EvaluatedBasicTitle| -> Result<()> {
-            let font_system = owner.font_system.get_or_insert_with(FontSystem::new);
+            let font_system =
+                owner.font_system.get_or_insert_with(super::super::discover_title_fonts);
             let (buffer, offset, glyphs) = shape_runs(font_system, text, canvas, 1.)?;
             work.glyphs = work.glyphs.checked_add(glyphs).ok_or(Error::RasterSizeOverflow)?;
             let mut ink = path::Path::new(transform, style, &mut work);

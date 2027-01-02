@@ -5,7 +5,8 @@ struct Params {
     scatter_phase: vec4f,
     displace_twist: vec4f,
     modes: vec4f,
-    salts: vec4u,
+    salts: vec3u,
+    radial_nearest: u32,
     light_relief: vec4f,
     halfway: vec3f,
     period: u32,
@@ -349,6 +350,26 @@ fn shade(world: vec3f) -> f32 {
     return (1.0-amount)+amount*(0.22+0.78*diffuse)+amount*0.35*(s16*s16*s16);
 }
 
+// On the displacement line the rim direction is independent of the rounded
+// disk center. Match the scalar radial_rim_texels operation order so a texel
+// boundary such as 5*(15-9)/(2*15) stays exactly 1 before the nearest floor.
+fn radial_rim_texels(cell: vec2u, pixel: vec2f, dx: Pair, dy: Pair,
+                     size: vec2u, fallback: vec4f) -> vec4f {
+    let anchor = nominal(cell);
+    let rx = add_pair(anchor.xy,scalar(-0.5*f32(p.grid.x)));
+    let ry = add_pair(anchor.zw,scalar(-0.5*f32(p.grid.y)));
+    let px = add_pair(scalar(pixel.x),-anchor.xy);
+    let py = add_pair(scalar(pixel.y),-anchor.zw);
+    if (any(mul_pair(rx,py) != mul_pair(ry,px))) { return fallback; }
+    let len = magnitude(rx,ry);
+    let projection = add_pair(mul_pair(rx,dx),mul_pair(ry,dy));
+    if (len.x<=1e-12 || projection.x==0.0) { return fallback; }
+    let direction = sign(projection.x);
+    let tx = mul_pair(scalar(f32(size.x)),add_pair(len,direction*rx));
+    let ty = mul_pair(scalar(f32(size.y)),add_pair(len,direction*ry));
+    return vec4f(div_pair(tx,2.0*len),div_pair(ty,2.0*len));
+}
+
 fn paint(cell: vec2u, center: vec4f, pixel: vec2f, before: vec4f) -> vec4f {
     let dx = add_pair(scalar(pixel.x),-center.xy);
     let dy = add_pair(scalar(pixel.y),-center.zw);
@@ -399,7 +420,11 @@ fn paint(cell: vec2u, center: vec4f, pixel: vec2f, before: vec4f) -> vec4f {
         }
         let tx = mul_pair(0.5*add_pair(ONE,u),scalar(f32(size.x)));
         let ty = mul_pair(0.5*add_pair(ONE,-v),scalar(f32(size.y)));
-        color = lookup(rect,add_pair(scalar(f32(rect.x)),tx),add_pair(scalar(f32(rect.y)),ty),false);
+        var local = vec4f(tx,ty);
+        if (outside && p.radial_nearest!=0u) {
+            local = radial_rim_texels(cell,pixel,dx,dy,size,local);
+        }
+        color = lookup(rect,add_pair(scalar(f32(rect.x)),local.xy),add_pair(scalar(f32(rect.y)),local.zw),false);
     }
     let light = shade(vec3f(x.x,y.x,z.x));
     let contribution = vec4f(color.rgb*light,color.a)*alpha;

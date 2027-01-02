@@ -104,6 +104,35 @@ impl ChromaticAberrationRemovalGrade {
             [self.edge_scale, 0.0, 0.0, 0.0],
         )
     }
+
+    /// Bind the original pixel radius and its projection for a playback raster.
+    /// The half-pixel edge inset belongs to the original grid. Recomputing it
+    /// after resizing would change both the radial gain and the edge weighting.
+    pub fn gpu_controls_for_raster(
+        self,
+        width: u32,
+        height: u32,
+        render_scale: f32,
+    ) -> Option<([f32; 4], [f32; 4])> {
+        let divisor = match render_scale {
+            1.0 => return Some(self.gpu_controls()),
+            0.5 => 2,
+            0.25 => 4,
+            _ => return None,
+        };
+        if width < 2 || height < 2 {
+            return None;
+        }
+        let geometry = SamplingGeometry::new(
+            width.checked_mul(divisor)? as usize,
+            height.checked_mul(divisor)? as usize,
+            self.centre,
+        );
+        let (params, mut extra) = self.gpu_controls();
+        extra[1] = geometry.radius as f32;
+        extra[2] = extra[1] * render_scale;
+        Some((params, extra))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +283,55 @@ mod tests {
                 [x, y, x, 1.0]
             })
             .collect()
+    }
+
+    #[test]
+    fn reduced_playback_preserves_source_sample_positions_at_centre_and_edges() {
+        for centre in [[0.5, 0.5], [0.125, 0.75], [0.0, 1.0]] {
+            let grade = ChromaticAberrationRemovalGrade::new(3.0, -2.0, 9.0, centre).unwrap();
+            let original = SamplingGeometry::new(3840, 2160, centre);
+            assert_eq!(
+                grade.gpu_controls_for_raster(3840, 2160, 1.0),
+                Some(grade.gpu_controls())
+            );
+            for divisor in [2, 4] {
+                let (width, height) = (3840 / divisor, 2160 / divisor);
+                let scale = 1.0 / divisor as f32;
+                let (params, extra) = grade.gpu_controls_for_raster(width, height, scale).unwrap();
+                assert_eq!(params, grade.gpu_controls().0);
+                assert_eq!(f64::from(extra[1]), original.radius);
+                // The shader divides source offsets by extra.y and projected
+                // edge distances by extra.z. Express both on the smaller grid.
+                let mut projected = SamplingGeometry::new(width as usize, height as usize, centre);
+                projected.radius = f64::from(extra[2]);
+                let ratio = extra[2] / extra[1];
+                let projected_grade = ChromaticAberrationRemovalGrade::new(
+                    params[2] * ratio,
+                    params[3] * ratio,
+                    extra[0],
+                    centre,
+                )
+                .unwrap();
+                let to_source = |v: f64| (v + 0.5) * f64::from(divisor) - 0.5;
+                let (x, y) = (f64::from(width - 1), f64::from(height - 1));
+                for point in [
+                    projected.centre,
+                    [0., 0.],
+                    [x, y],
+                    [x, 0.],
+                    [0., y],
+                    [x * 0.62, y * 0.31],
+                ] {
+                    let (red, blue) = projected.sample_positions(point, projected_grade);
+                    let expected = original.sample_positions(point.map(to_source), grade);
+                    for (actual, reference) in [(red, expected.0), (blue, expected.1)] {
+                        for (a, b) in actual.map(to_source).into_iter().zip(reference) {
+                            assert!((a - b).abs() < 1e-9, "{actual:?} vs {reference:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn apply(frame: &mut [[f32; 4]], grade: ChromaticAberrationRemovalGrade) {

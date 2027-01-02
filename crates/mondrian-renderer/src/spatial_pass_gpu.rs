@@ -510,11 +510,11 @@ impl EffectSpatialGpu {
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
-        grade: mondrian_effects::ChromaticAberrationRemovalGrade,
+        controls: ([f32; 4], [f32; 4]),
         source: &wgpu::Texture,
         destination: &wgpu::Texture,
     ) -> wgpu::Texture {
-        let (params, extra) = grade.gpu_controls();
+        let (params, extra) = controls;
         let uniforms = SpatialPassUniform {
             size: [source.width() as f32, source.height() as f32, 0.0, 0.0],
             params,
@@ -1944,22 +1944,10 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::FractalNoise { .. } => Ok(1),
             // Two blur passes feed one composite pass.
             EffectGpuSpatialPass::Deband { .. } => Ok(3),
-            // One extract, one blur pass per axis and iteration, one composite.
-            EffectGpuSpatialPass::Glow { grade } => {
-                Ok(2 + grade.dimensions().axis_count() * mondrian_effects::GLOW_BLUR_ITERATIONS)
-            }
-            // One key pass, two passes per enabled morphology stage, one
-            // composite. The preblur, the shrink, and the feather are all
-            // optional, so the count follows the authored grade.
-            EffectGpuSpatialPass::ScreenKeyer { grade } => Ok(1
-                + u32::from(grade.preblur() > 0.0) * 2
-                + u32::from(grade.edge_shrink() > 0.0) * 2
-                + u32::from(grade.edge_feather() > 0.0) * 2
-                + 1),
-            // Matte refine cleans the source, smooths and shifts the matte,
-            // feathers it, and composites. Every stage is optional and the two
-            // views fold into the composite, so the count follows the grade.
-            EffectGpuSpatialPass::MatteRefine { grade } => Ok(grade.pass_count()),
+            // Repeated filters alternate between the same two planes. The
+            // driver accounts for all draws independently from this capacity.
+            EffectGpuSpatialPass::Glow { .. } | EffectGpuSpatialPass::ScreenKeyer { .. } => Ok(2),
+            EffectGpuSpatialPass::MatteRefine { grade } => Ok(Self::matte_refine_planes(grade)),
             // The choker runs one horizontal and one vertical morphology pass;
             // the composite reuses the texture the horizontal pass wrote.
             EffectGpuSpatialPass::Choker { .. } => Ok(2),
@@ -3136,12 +3124,15 @@ impl EffectSpatialGpu {
                 self.lens_flare.record(device, encoder, source, destination, &words)?;
                 return Ok(destination.clone());
             }
-            EffectGpuSpatialPass::ChromaticAberrationRemoval { grade } => {
+            EffectGpuSpatialPass::ChromaticAberrationRemoval { grade, render_scale } => {
                 let destination = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let controls = grade
+                    .gpu_controls_for_raster(source.width(), source.height(), *render_scale)
+                    .ok_or(EffectSpatialGpuError::MissingImageSampling)?;
                 return Ok(self.record_chromatic_aberration_removal(
                     device,
                     encoder,
-                    *grade,
+                    controls,
                     source,
                     destination,
                 ));
@@ -4284,9 +4275,8 @@ impl EffectSpatialGpu {
 
     /// Records the glow extract, blur, and composite stages.
     ///
-    /// `scratch[0]` receives the merged frame, `scratch[1]` holds the extracted
-    /// glow layer, and the blur passes ping-pong between `scratch[1]` and
-    /// `scratch[2]`. The blur passes reuse [`Self::box_blur`] and the exact
+    /// The blur passes alternate two planes. The merge writes to the plane
+    /// left free by the final blur. The blur passes use the exact
     /// uniform packing of the standalone box blur: the first pass premultiplies
     /// the straight-alpha extraction and the last pass unpremultiplies it again,
     /// so the merge reads straight-alpha glow.
@@ -4300,11 +4290,11 @@ impl EffectSpatialGpu {
         width: u32,
         height: u32,
     ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if scratch.len() < 3 {
+        let [first, second, ..] = scratch else {
             return Err(EffectSpatialGpuError::UnsupportedPass(
                 "glow_scratch_geometry",
             ));
-        }
+        };
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let (params, extra, aces, extra1) = grade.extract_gpu_controls();
         let extract = SpatialPassUniform {
@@ -4314,34 +4304,29 @@ impl EffectSpatialGpu {
             aces,
             extra1,
         };
-        let glow_view = scratch[1].create_view(&wgpu::TextureViewDescriptor::default());
+        let views = [first, second].map(|texture| texture.create_view(&Default::default()));
+        let mut written = 1_usize;
         self.record_pass(
             device,
             encoder,
             Kernel::GlowExtract,
             &source_view,
-            &glow_view,
+            &views[written],
             &extract,
         );
 
         let box_kernel = BoxKernel::new(grade.radius());
-        let dimensions = grade.dimensions();
-        let mut axes = Vec::with_capacity(2);
-        if dimensions.blurs_horizontal() {
-            axes.push(0_u32);
-        }
-        if dimensions.blurs_vertical() {
-            axes.push(1_u32);
-        }
+        let axes: &[u32] = match grade.dimensions() {
+            mondrian_effects::GlowDimensions::Horizontal => &[0],
+            mondrian_effects::GlowDimensions::Vertical => &[1],
+            mondrian_effects::GlowDimensions::Both => &[0, 1],
+        };
         let iterations = mondrian_effects::GLOW_BLUR_ITERATIONS;
         let total_passes = axes.len() * iterations as usize;
-        // The extract wrote `scratch[1]`, and every blur pass writes the buffer
-        // the previous pass did not read.
-        let mut written = 1_usize;
         let mut pass_index = 0_usize;
         for _ in 0..iterations {
-            for axis in &axes {
-                let output = if written == 1 { 2 } else { 1 };
+            for axis in axes {
+                let output = 1 - written;
                 let uniform = SpatialPassUniform {
                     size: [width as f32, height as f32, 0.0, 0.0],
                     params: [
@@ -4362,16 +4347,12 @@ impl EffectSpatialGpu {
                     aces: [0.0; 4],
                     extra1: [0.0; 4],
                 };
-                let input_view =
-                    scratch[written].create_view(&wgpu::TextureViewDescriptor::default());
-                let output_view =
-                    scratch[output].create_view(&wgpu::TextureViewDescriptor::default());
                 self.record_pass(
                     device,
                     encoder,
                     Kernel::BoxBlur,
-                    &input_view,
-                    &output_view,
+                    &views[written],
+                    &views[output],
                     &uniform,
                 );
                 written = output;
@@ -4387,29 +4368,21 @@ impl EffectSpatialGpu {
             aces,
             extra1,
         };
-        let glow_view = scratch[written].create_view(&wgpu::TextureViewDescriptor::default());
-        let destination_view = scratch[0].create_view(&wgpu::TextureViewDescriptor::default());
+        let destination = 1 - written;
         self.record_composite_pass(
             device,
             encoder,
             Kernel::GlowComposite,
             &source_view,
-            &glow_view,
-            &destination_view,
+            &views[written],
+            &views[destination],
             &composite,
         );
-        Ok(scratch[0].clone())
+        Ok(scratch[destination].clone())
     }
 
-    /// Records one fullscreen pass that reads the original and one auxiliary
-    /// texture and writes the destination.
-    /// Records the screen_keyer stages and returns the merged frame.
-    ///
-    /// `scratch[0]` receives the merged frame, `scratch[1]` and `scratch[2]`
-    /// carry the preblur and the matte ping-pong, and `scratch[3]` holds the
-    /// keyed matte. The preblur and the feather reuse [`Self::box_blur`] with the
-    /// exact uniform packing of the standalone box blur; the shrink reuses
-    /// [`Self::screen_keyer_erode`], which upsamples nothing and only reads `.x`.
+    /// Each paired filter leaves its result in the other plane from the next
+    /// draw target. The original remains separate until the final composite.
     fn record_screen_keyer(
         &self,
         device: &wgpu::Device,
@@ -4420,17 +4393,19 @@ impl EffectSpatialGpu {
         width: u32,
         height: u32,
     ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if scratch.len() < 4 {
+        let [destination, matte, ..] = scratch else {
             return Err(EffectSpatialGpuError::UnsupportedPass(
                 "screen_keyer_scratch_geometry",
             ));
-        }
+        };
         let size = [width as f32, height as f32, 0.0, 0.0];
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let destination_view = destination.create_view(&wgpu::TextureViewDescriptor::default());
+        let matte_view = matte.create_view(&wgpu::TextureViewDescriptor::default());
 
         // The preblur softens the source before the key reads it, so the matte
         // follows the blurred separation instead of the sharp one.
-        let mut key_input = source;
+        let mut key_input = &source_view;
         if grade.preblur() > 0.0 {
             let box_kernel = BoxKernel::new(grade.preblur());
             for pass_index in 0..2_usize {
@@ -4452,45 +4427,36 @@ impl EffectSpatialGpu {
                     aces: [0.0; 4],
                     extra1: [0.0; 4],
                 };
-                let input_view = if pass_index == 0 {
-                    source_view.clone()
+                let (input_view, output_view) = if pass_index == 0 {
+                    (&source_view, &matte_view)
                 } else {
-                    scratch[2].create_view(&wgpu::TextureViewDescriptor::default())
-                };
-                let output_view = if pass_index == 0 {
-                    scratch[2].create_view(&wgpu::TextureViewDescriptor::default())
-                } else {
-                    scratch[1].create_view(&wgpu::TextureViewDescriptor::default())
+                    (&matte_view, &destination_view)
                 };
                 self.record_pass(
                     device,
                     encoder,
                     Kernel::BoxBlur,
-                    &input_view,
-                    &output_view,
+                    input_view,
+                    output_view,
                     &uniform,
                 );
             }
-            key_input = &scratch[1];
+            key_input = &destination_view;
         }
 
-        // The key pass writes the matte into every channel of `scratch[3]`.
+        // The key pass consumes the preblur before the destination is reused.
         let (params, extra, aces, extra1) = grade.key_gpu_controls();
         let key = SpatialPassUniform { size, params, extra, aces, extra1 };
-        let key_input_view = key_input.create_view(&wgpu::TextureViewDescriptor::default());
-        let matte_view = scratch[3].create_view(&wgpu::TextureViewDescriptor::default());
         self.record_pass(
             device,
             encoder,
             Kernel::ScreenKeyerKey,
-            &key_input_view,
+            key_input,
             &matte_view,
             &key,
         );
 
-        // The morphology ping-pongs between `scratch[3]` and `scratch[2]` and
-        // always ends on `scratch[3]`.
-        let written = 3_usize;
+        // Each morphology pair finishes back in the matte plane.
         if grade.shrink_radius() > 0 {
             let uniform = SpatialPassUniform {
                 size,
@@ -4499,16 +4465,12 @@ impl EffectSpatialGpu {
                 aces: [0.0; 4],
                 extra1: [0.0; 4],
             };
-            let destination = 2_usize;
-            let input_view = scratch[written].create_view(&wgpu::TextureViewDescriptor::default());
-            let output_view =
-                scratch[destination].create_view(&wgpu::TextureViewDescriptor::default());
             self.record_pass(
                 device,
                 encoder,
                 Kernel::ScreenKeyerErode,
-                &input_view,
-                &output_view,
+                &matte_view,
+                &destination_view,
                 &uniform,
             );
             let uniform = SpatialPassUniform {
@@ -4518,21 +4480,17 @@ impl EffectSpatialGpu {
                 aces: [0.0; 4],
                 extra1: [0.0; 4],
             };
-            let input_view =
-                scratch[destination].create_view(&wgpu::TextureViewDescriptor::default());
-            let output_view = scratch[written].create_view(&wgpu::TextureViewDescriptor::default());
             self.record_pass(
                 device,
                 encoder,
                 Kernel::ScreenKeyerErode,
-                &input_view,
-                &output_view,
+                &destination_view,
+                &matte_view,
                 &uniform,
             );
         }
         if grade.edge_feather() > 0.0 {
             let box_kernel = BoxKernel::new(grade.edge_feather());
-            let destination = 2_usize;
             for pass_index in 0..2_usize {
                 let uniform = SpatialPassUniform {
                     size,
@@ -4551,26 +4509,17 @@ impl EffectSpatialGpu {
                     aces: [0.0; 4],
                     extra1: [0.0; 4],
                 };
-                let input_index = if pass_index == 0 {
-                    written
+                let (input_view, output_view) = if pass_index == 0 {
+                    (&matte_view, &destination_view)
                 } else {
-                    destination
+                    (&destination_view, &matte_view)
                 };
-                let output_index = if pass_index == 0 {
-                    destination
-                } else {
-                    written
-                };
-                let input_view =
-                    scratch[input_index].create_view(&wgpu::TextureViewDescriptor::default());
-                let output_view =
-                    scratch[output_index].create_view(&wgpu::TextureViewDescriptor::default());
                 self.record_pass(
                     device,
                     encoder,
                     Kernel::BoxBlur,
-                    &input_view,
-                    &output_view,
+                    input_view,
+                    output_view,
                     &uniform,
                 );
             }
@@ -4578,8 +4527,6 @@ impl EffectSpatialGpu {
 
         let (params, extra, aces, extra1) = grade.composite_gpu_controls();
         let composite = SpatialPassUniform { size, params, extra, aces, extra1 };
-        let matte_view = scratch[written].create_view(&wgpu::TextureViewDescriptor::default());
-        let destination_view = scratch[0].create_view(&wgpu::TextureViewDescriptor::default());
         self.record_composite_pass(
             device,
             encoder,
@@ -4589,15 +4536,16 @@ impl EffectSpatialGpu {
             &destination_view,
             &composite,
         );
-        Ok(scratch[0].clone())
+        Ok(destination.clone())
     }
 
-    /// Records the matte refine stages and returns the merged frame.
-    ///
-    /// `scratch[0]` receives the merged frame, `scratch[1]` the optionally
-    /// cleaned source, and `scratch[2]`/`scratch[3]` ping-pong the matte. Every
-    /// matte stage is two passes, so the matte always lands back on
-    /// `scratch[2]`; when no stage runs the composite reads the frame alpha.
+    fn matte_refine_planes(grade: &mondrian_effects::MatteRefineGrade) -> u32 {
+        let filters_matte = grade.smooths() || grade.grows() || grade.shrinks() || grade.feathers();
+        1 + u32::from(grade.cleans_edge_color()) + u32::from(filters_matte)
+    }
+
+    /// Filter pairs alternate between the destination and the last plane.
+    /// When present, the cleaned source stays live in slot 1 until composite.
     fn record_matte_refine(
         &self,
         device: &wgpu::Device,
@@ -4608,11 +4556,11 @@ impl EffectSpatialGpu {
         width: u32,
         height: u32,
     ) -> Result<wgpu::Texture, EffectSpatialGpuError> {
-        if scratch.len() < 4 {
+        let Some(scratch) = scratch.get(..Self::matte_refine_planes(&grade) as usize) else {
             return Err(EffectSpatialGpuError::UnsupportedPass(
                 "matte_refine_scratch_geometry",
             ));
-        }
+        };
         let size = [width as f32, height as f32, 0.0, 0.0];
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -4643,7 +4591,7 @@ impl EffectSpatialGpu {
         };
 
         let mut matte = None;
-        let mut written = 3_usize;
+        let mut written = 0_usize;
         let iterations = grade.blur_iterations();
         let no_extra = [0.0_f32; 4];
         if grade.smooths() && grade.extend_smooth() {
@@ -5463,7 +5411,7 @@ impl EffectSpatialGpu {
     /// Records one matte filter pass and advances the matte ping-pong.
     ///
     /// The first matte pass binds the frame and asks the shader for the frame
-    /// alpha; every later pass binds `scratch[2]` and reads the matte channel.
+    /// alpha; every later pass reads the preceding result.
     #[allow(clippy::too_many_arguments)]
     fn record_matte_pass(
         &self,
@@ -5500,7 +5448,7 @@ impl EffectSpatialGpu {
             &uniform,
         );
         *matte = Some(*written);
-        *written = if *written == 3 { 2 } else { 3 };
+        *written = if *written == 0 { scratch.len() - 1 } else { 0 };
     }
 
     fn record_blanking_fill(
@@ -8586,12 +8534,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             ));
             let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
-            let pool = scratch(&context, width, height, 6);
+            let pass = mondrian_effects::EffectGpuSpatialPass::Glow { grade: *grade };
+            let planes = EffectSpatialGpu::texture_pass_count(&pass).unwrap();
+            let pool = scratch(&context, width, height, planes as usize);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.glow-encoder"),
                 });
-            let pass = mondrian_effects::EffectGpuSpatialPass::Glow { grade: *grade };
             let output = executor
                 .record(
                     &context.device,
@@ -8714,12 +8663,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             ));
             let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
-            let pool = scratch(&context, width, height, 8);
+            let pass = mondrian_effects::EffectGpuSpatialPass::ScreenKeyer { grade: *grade };
+            let planes = EffectSpatialGpu::texture_pass_count(&pass).unwrap();
+            let pool = scratch(&context, width, height, planes as usize);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.screen-keyer-encoder"),
                 });
-            let pass = mondrian_effects::EffectGpuSpatialPass::ScreenKeyer { grade: *grade };
             let output = executor
                 .record(
                     &context.device,
@@ -8870,12 +8820,13 @@ fn cs_main(@builtin(local_invocation_id) lid: vec3<u32>) {
             ));
             let executor = EffectSpatialGpu::new(&context.device);
             let source = upload(&context, &pixels, width, height);
-            let pool = scratch(&context, width, height, 8);
+            let pass = mondrian_effects::EffectGpuSpatialPass::MatteRefine { grade: *grade };
+            let planes = EffectSpatialGpu::texture_pass_count(&pass).unwrap();
+            let pool = scratch(&context, width, height, planes as usize);
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("mondrian.effect-spatial.matte-refine-encoder"),
                 });
-            let pass = mondrian_effects::EffectGpuSpatialPass::MatteRefine { grade: *grade };
             let output = executor
                 .record(
                     &context.device,

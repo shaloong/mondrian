@@ -6,7 +6,7 @@
 @group(0) @binding(11) var mask_end:texture_2d<f32>;
 
 fn motion_coverage(src:vec4f,channel:u32)->f32 {
-    if channel==5u {return clamp(dot(src.rgb,exposure.color.xyz),0.,1.);}
+    if channel==5u {return clamp(dot(src.rgb,exposure.mask_luma.xyz),0.,1.);}
     return clamp(src[channel-1u],0.,1.);
 }
 

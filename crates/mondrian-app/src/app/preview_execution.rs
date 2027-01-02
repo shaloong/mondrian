@@ -199,6 +199,22 @@ impl PreviewOutputKey {
         }
     }
 
+    /// Separate playback recovery from an authored canvas of the same size.
+    /// Recovery may sample a native spatial chain at a different density.
+    pub(crate) fn with_playback_scale(
+        mut self,
+        scale: mondrian_playback::PreviewResolutionScale,
+    ) -> Self {
+        if scale != mondrian_playback::PreviewResolutionScale::Full {
+            let mut builder =
+                PreviewSemanticIdentityBuilder::new(b"mondrian.preview.playback-grid.v1");
+            self.plan_identity.hash(&mut builder);
+            scale.dimension_divisor().hash(&mut builder);
+            self.plan_identity = builder.finish_identity();
+        }
+        self
+    }
+
     /// Derive the monitor-adapted identity used by final Viewer presentation.
     pub(crate) fn with_monitor_adaptation(&self, adaptation: &RenderMonitorAdaptation) -> Self {
         self.with_monitor_adaptation_opt(Some(adaptation))

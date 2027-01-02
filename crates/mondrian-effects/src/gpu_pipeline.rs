@@ -399,6 +399,8 @@ pub enum EffectGpuSpatialPass {
     ChromaticAberrationRemoval {
         /// Authored amounts, edge scale, and normalized centre.
         grade: crate::ChromaticAberrationRemovalGrade,
+        /// Uniform sample density relative to the original correction grid.
+        render_scale: f32,
     },
     /// A frame-aligned grid of sharp samples or coverage-weighted block means.
     Mosaic { grade: crate::MosaicGrade },
@@ -1194,7 +1196,9 @@ impl EffectGpuSpatialPass {
             // can reach any distance and the plane is never tiled.
             Self::Highlight { .. } => u32::MAX,
             Self::BilateralBlur { grade } => grade.halo(),
-            Self::ChromaticAberrationRemoval { grade } => chromatic_aberration_removal_halo(grade),
+            Self::ChromaticAberrationRemoval { grade, .. } => {
+                chromatic_aberration_removal_halo(grade)
+            }
             Self::Basic3D { .. } | Self::CameraView { .. } | Self::BlankingFill { .. } => u32::MAX,
             Self::FillMatte { .. }
             | Self::ChannelCombinerLayer { .. }
@@ -1371,7 +1375,9 @@ impl EffectGpuSpatialPass {
             Self::PageTurn { .. } => u32::MAX,
             Self::Highlight { .. } => u32::MAX,
             Self::BilateralBlur { grade } => grade.halo(),
-            Self::ChromaticAberrationRemoval { grade } => chromatic_aberration_removal_halo(grade),
+            Self::ChromaticAberrationRemoval { grade, .. } => {
+                chromatic_aberration_removal_halo(grade)
+            }
             Self::Basic3D { .. } | Self::CameraView { .. } | Self::BlankingFill { .. } => u32::MAX,
             Self::FillMatte { .. }
             | Self::ChannelCombinerLayer { .. }
@@ -1733,6 +1739,42 @@ impl CompiledEffectGpuPipeline {
                 }
             )
         })
+    }
+
+    /// Bind a complete spatial chain for a reduced-density playback raster.
+    ///
+    /// Only affine RGB operations and kernels with explicit scale compensation
+    /// are eligible. A positional, nonlinear or unknown stage keeps the entire
+    /// chain on the source grid. Never mutate the cached full-resolution plan.
+    pub fn for_reduced_playback(&self, divisor: u32) -> Option<Self> {
+        if !matches!(divisor, 2 | 4)
+            || !self.stages.iter().all(|stage| match stage {
+                EffectGpuStage::PointOps { operations, .. } => {
+                    operations.iter().all(|op| match op {
+                        EffectGpuPointOp::BrightnessContrast { grade } => !grade.legacy(),
+                        EffectGpuPointOp::Invert { flags, .. } => *flags == 0,
+                        _ => false,
+                    })
+                }
+                EffectGpuStage::Spatial { pass, .. } => matches!(
+                    pass,
+                    EffectGpuSpatialPass::ChromaticAberrationRemoval { render_scale: 1.0, .. }
+                ),
+            })
+        {
+            return None;
+        }
+        let mut pipeline = self.clone();
+        for stage in &mut pipeline.stages {
+            if let EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::ChromaticAberrationRemoval { render_scale, .. },
+                ..
+            } = stage
+            {
+                *render_scale = 1.0 / divisor as f32;
+            }
+        }
+        Some(pipeline)
     }
 
     /// Bind sampling to source-dependent kernels for this one materialization.
@@ -2437,7 +2479,10 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             Some(EffectGpuSpatialPass::Highlight { grade: *grade })
         }
         EffectRenderOp::ChromaticAberrationRemoval { grade } => {
-            Some(EffectGpuSpatialPass::ChromaticAberrationRemoval { grade: *grade })
+            Some(EffectGpuSpatialPass::ChromaticAberrationRemoval {
+                grade: *grade,
+                render_scale: 1.0,
+            })
         }
         EffectRenderOp::Basic3D { grade } => Some(EffectGpuSpatialPass::Basic3D { grade: *grade }),
         EffectRenderOp::CameraView { grade } => {

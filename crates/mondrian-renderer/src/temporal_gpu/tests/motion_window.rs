@@ -458,16 +458,19 @@ fn timewarp_samples_an_independent_picture_and_motion_mask_on_the_device() {
     ] {
         effect.set_static_value_by_parameter(&kind.parameter_id(k).unwrap(), v).unwrap();
     }
-    let pixels = Case {
-        name: "motion_interpolate",
-        case: 40,
-        n: 20,
-        count: 6,
-        cut: false,
-        image,
-        program: prepare(effect),
-    }
-    .compare_layers(&mut runtime, &mut WarpLayers);
+    let render = |runtime: &mut HeterogeneousGpuContinuationRuntime, effect, case| {
+        Case {
+            name: "motion_interpolate",
+            case,
+            n: 20,
+            count: 6,
+            cut: false,
+            image,
+            program: prepare(effect),
+        }
+        .compare_layers(runtime, &mut WarpLayers)
+    };
+    let pixels = render(&mut runtime, effect.clone(), 40);
     // No motion is permitted in the masked-out strip, including transparent guide pixels.
     for row in pixels.chunks_exact(WIDTH as usize) {
         for (x, px) in row[..16].iter().enumerate() {
@@ -481,6 +484,26 @@ fn timewarp_samples_an_independent_picture_and_motion_mask_on_the_device() {
             let simple = (bit((x + 2) % 8 < 4) + bit(x % 8 < 4)) * 0.5;
             (simple - p[1]).abs() > 0.01
         })));
+
+    // Both masks are pure red. In luma mode the deviation from an unwarped
+    // mix must be scaled by Rec.2020 Y, even when guide weights differ.
+    effect
+        .set_static_value_by_parameter(
+            &kind.parameter_id("mask_channel").unwrap(),
+            PropertyValue::Enum("luma".into()),
+        )
+        .unwrap();
+    let luma = render(&mut runtime, effect, 41);
+    let red_y = SPACE.luminance_coefficients()[0];
+    for (i, (red, masked)) in pixels.iter().zip(&luma).enumerate() {
+        let x = i % WIDTH as usize;
+        let simple = (bit((x + 2) % 8 < 4) + bit(x % 8 < 4)) * 0.5;
+        let expected = simple + red_y * (red[1] - simple);
+        assert!(
+            (masked[1] - expected).abs() <= PARITY_TOLERANCE,
+            "pixel {i}"
+        );
+    }
 }
 
 struct Case {

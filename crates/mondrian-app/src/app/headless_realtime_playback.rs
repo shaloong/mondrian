@@ -566,6 +566,7 @@ impl HeadlessRealtimeCoordinatorTiming {
         &mut self,
         sample: HeadlessPreviewSample,
         candidate_status: HeadlessGpuCandidateStatus,
+        attempted_before_boundary: bool,
         advanced_frames: u64,
         interval: HeadlessRealtimeIntervalTiming,
     ) {
@@ -587,7 +588,7 @@ impl HeadlessRealtimeCoordinatorTiming {
             }
             self.max_consecutive_stale =
                 self.max_consecutive_stale.max(self.current_consecutive_stale);
-            if interval.candidate.observations == 0 {
+            if !attempted_before_boundary {
                 self.stale_without_candidate_attempt =
                     self.stale_without_candidate_attempt.saturating_add(1);
             } else {
@@ -2789,6 +2790,9 @@ fn run_headless_realtime_interval<O: HeadlessGpuExecutionObserver>(
         let coordinate_changed =
             state.playback_epoch() != sampled_epoch || state.current_frame() != sampled_frame;
         let sample_candidate_status = driver.candidate_status;
+        // The promotion and retries below serve the next coordinate. Include
+        // their cost in this turn, but never credit them to a stale sample.
+        let attempted_before_boundary = interval_timing.candidate.observations > 0;
         // The exact successor was rendered and retained before AudioDevice
         // advanced this coordinate. Give that already-usable physical output
         // the first boundary operation; draining unrelated Preview deliveries
@@ -2923,6 +2927,7 @@ fn run_headless_realtime_interval<O: HeadlessGpuExecutionObserver>(
             driver.timing.record_interval(
                 sample,
                 sample_candidate_status,
+                attempted_before_boundary,
                 advanced_frames,
                 interval_timing,
             );
@@ -4046,6 +4051,30 @@ mod tests {
             HeadlessAvAudioPumpMode::ObserveClock,
             "an already authoritative physical clock must continue to be serviced"
         );
+    }
+
+    #[test]
+    fn boundary_candidate_work_is_not_evidence_of_an_attempt_for_the_previous_frame() {
+        let mut timing = HeadlessRealtimeCoordinatorTiming::default();
+        let sample = HeadlessPreviewSample {
+            current_gpu_ready: false,
+            stale_output_available: true,
+            unavailable: false,
+        };
+        let mut interval = HeadlessRealtimeIntervalTiming::default();
+        interval.candidate.observe(Duration::from_micros(10), None);
+        for before in [false, true] {
+            timing.record_interval(
+                sample,
+                HeadlessGpuCandidateStatus::InFlight,
+                before,
+                1,
+                interval,
+            );
+        }
+        assert_eq!(timing.candidate_attempts, 2);
+        assert_eq!(timing.stale_without_candidate_attempt, 1);
+        assert_eq!(timing.stale_after_candidate_attempt, 1);
     }
 
     #[test]

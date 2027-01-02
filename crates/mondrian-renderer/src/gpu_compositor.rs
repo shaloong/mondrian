@@ -48,18 +48,26 @@ use point_coverage::effect_plan_preserves_full_coverage;
 
 const GPU_COMPOSITOR_UNIFORM_PAGE_SLOTS: usize = 128;
 // Keep plain source composition free of the fused effect interpreter.
-// Both variants use the exact same entry points, projection and blend code.
+// All variants use the exact same entry points, projection and blend code.
 const GPU_PLAIN_SHADER: &str = concat!(
     include_str!("blend_rgb.wgsl"),
     "\n",
     include_str!("gpu_compositor/composite.wgsl"),
     "\nfn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> { return input; }\n"
 );
+const GPU_GRADE_SHADER: &str = concat!(
+    include_str!("blend_rgb.wgsl"),
+    "\n",
+    include_str!("gpu_compositor/composite.wgsl"),
+    include_str!("gpu_compositor/grade.wgsl"),
+    include_str!("gpu_compositor/grade_loop.wgsl")
+);
 const GPU_COMPOSITOR_SHADER: &str = concat!(
     include_str!("blend_rgb.wgsl"),
     "\n",
     include_str!("gpu_compositor/composite.wgsl"),
     include_str!("hdr_transfer.wgsl"),
+    include_str!("gpu_compositor/grade.wgsl"),
     include_str!("gpu_compositor/point.wgsl"),
     include_str!("channel_combiner.wgsl"),
     include_str!("calculations_channels.wgsl"),
@@ -673,6 +681,7 @@ pub enum GpuCompositeError {
 /// Runtime for recording GPU working-space composites.
 pub struct GpuFrameCompositor {
     plain: LayerProgram,
+    grade: LayerProgram,
     fused: LayerProgram,
     pipeline_layout: wgpu::PipelineLayout,
     adjustment_mix_pipeline: OnceLock<wgpu::RenderPipeline>,
@@ -698,6 +707,13 @@ pub struct GpuFrameCompositor {
     spatial: EffectSpatialGpu,
     ocio_effect: Mutex<crate::ocio_effect_gpu::OcioEffectGpu>,
     spatial_scratch: Mutex<GpuSpatialScratchPool>,
+    spatial_scratch_owner: SpatialScratchOwner,
+}
+
+#[derive(Clone, Copy)]
+enum SpatialScratchOwner {
+    Compositor,
+    ViewerFrameTable,
 }
 
 #[derive(Clone, Copy)]
@@ -805,6 +821,26 @@ impl GpuFrameCompositor {
         device: &wgpu::Device,
     ) -> Result<Self, GpuColorFrameBindGroupCacheKeyAllocationError> {
         Self::new_with_creative_lut_cache(device, crate::GpuCreativeLutCacheConfig::default())
+    }
+
+    /// The Viewer owns one shared frame table and idle grant. Reuse spatial
+    /// planes between draws, then let the table govern submission and return.
+    pub(crate) fn for_viewer(
+        device: &wgpu::Device,
+    ) -> Result<Self, GpuColorFrameBindGroupCacheKeyAllocationError> {
+        let mut compositor = Self::new(device)?;
+        compositor.spatial_scratch_owner = SpatialScratchOwner::ViewerFrameTable;
+        Ok(compositor)
+    }
+
+    /// End the candidate on success or abandonment. The table still holds
+    /// every allocated texture until ordered turnover or encoder discard.
+    pub(crate) fn finish_viewer_spatial_recording(&self) {
+        debug_assert!(matches!(
+            self.spatial_scratch_owner,
+            SpatialScratchOwner::ViewerFrameTable
+        ));
+        self.spatial_scratch.lock().clear();
     }
 
     /// Create a compositor with explicit bounded creative-LUT residency.
@@ -969,6 +1005,7 @@ impl GpuFrameCompositor {
         });
         Ok(Self {
             plain: LayerProgram::default(),
+            grade: LayerProgram::default(),
             fused: LayerProgram::default(),
             pipeline_layout: layout,
             adjustment_mix_pipeline: OnceLock::new(),
@@ -1000,6 +1037,7 @@ impl GpuFrameCompositor {
             creative_luts,
             spatial: EffectSpatialGpu::new(device),
             spatial_scratch: Mutex::new(GpuSpatialScratchPool::new()),
+            spatial_scratch_owner: SpatialScratchOwner::Compositor,
             ocio_effect: Mutex::default(),
         })
     }
@@ -1224,6 +1262,7 @@ impl GpuFrameCompositor {
                 chain,
                 frame_seed,
                 auxiliary,
+                None,
             )?
             .unwrap_or_else(|| input.clone());
         Ok(GpuCompositeRecord {
@@ -1315,7 +1354,10 @@ impl GpuFrameCompositor {
         // For a full-canvas two-layer composite, the immutable identity base
         // already contains the exact accumulator pixels. Sample it directly
         // while writing the upper layer to a distinct output texture.
-        let seeded_base_handle = full_canvas_composite_base(request, &execution).cloned();
+        let seeded_base_handle = full_canvas_composite_base(request, &execution, |index| {
+            spatial_chain_at(index).is_some()
+        })
+        .cloned();
         if seeded_base_handle.is_some() {
             let base = execution.layers.remove(0);
             let diagnostics = &mut execution.diagnostics;
@@ -1387,6 +1429,35 @@ impl GpuFrameCompositor {
         let mut spatial_scratch_textures_peak = 0_u32;
         let mut spatial_scratch_bytes_peak = 0_u64;
         let mut spatial_chain_gpu_choices = 0_u64;
+        // Only this segment can reuse a destination. Its layer draws and
+        // effect passes are recorded in order into the same encoder.
+        let mut alternating_outputs = std::collections::HashMap::new();
+        let accumulator_samples = execution.diagnostics.shaded_pixels;
+        if opaque_normal_accumulator && let Some(stack) = solid_grade_stack(request, &execution)? {
+            let first = &execution.layers[0];
+            self.record_layer_pass_scheduled(
+                device,
+                queue,
+                encoder,
+                GpuCompositeTextureBinding::ProceduralDummy,
+                &target_a.resource().texture_view,
+                GpuCompositeTextureBinding::ProceduralDummy,
+                stack,
+                None,
+                first,
+                LayerPass::SolidStack,
+                None,
+            )?;
+            let diagnostics = &mut execution.diagnostics;
+            diagnostics.render_passes = 1;
+            diagnostics.tile_draws = first.tiles.len() as u64;
+            diagnostics.fused_layer_passes = 1;
+            diagnostics.shaded_pixels = first.damage.pixel_count();
+            diagnostics.avoided_shader_pixels = diagnostics
+                .logical_full_frame_shader_pixels
+                .saturating_sub(diagnostics.shaded_pixels);
+            execution.layers.clear();
+        }
         for (pass_index, layer_execution) in execution.layers.iter().enumerate() {
             let index = layer_execution.input_index;
             let layer = &request.layers[index];
@@ -1523,6 +1594,9 @@ impl GpuFrameCompositor {
                     chain,
                     layer.frame_seed,
                     auxiliary_rasters.get(index).copied().unwrap_or_default(),
+                    chain
+                        .alternating_output_extent()
+                        .map(|extent| alternating_outputs.entry(extent).or_insert([None, None])),
                 )?;
                 let extent = chain.output_bounds.extent();
                 source_size = [extent.width() as f32, extent.height() as f32];
@@ -1749,16 +1823,15 @@ impl GpuFrameCompositor {
         diagnostics.spatial_chain_gpu_choices = spatial_chain_gpu_choices;
         if opaque_normal_accumulator {
             diagnostics.opaque_normal_single_accumulator_composites = 1;
-            diagnostics.avoided_accumulator_sample_pixels = execution.diagnostics.shaded_pixels;
+            diagnostics.avoided_accumulator_sample_pixels = accumulator_samples;
         }
         Ok(GpuCompositeRecord { output, diagnostics })
     }
 
     /// Run one lowered spatial chain over a layer's own straight-alpha raster.
     ///
-    /// Every stage reads the previous stage's raster and writes a fresh table
-    /// resource, so the chain never aliases a pass's source with its own
-    /// destination and the layer draw can sample the chain output unchanged.
+    /// A destination never aliases its own input. Independent chain outputs
+    /// that escape the compositor (e.g. historical inputs) have no shared slots.
     #[allow(clippy::too_many_arguments)]
     fn record_spatial_chain(
         &self,
@@ -1774,6 +1847,7 @@ impl GpuFrameCompositor {
         chain: &GpuSpatialChainPlan,
         frame_seed: i64,
         auxiliary_rasters: &[GpuSpatialAuxiliaryRaster<'_>],
+        mut slots: Option<&mut [Option<GpuColorFrameHandle>; 2]>,
     ) -> Result<Option<GpuColorFrameHandle>, GpuCompositeError> {
         // The chain writes working rasters, while the source descriptor may
         // still describe a CPU-resident upload; only the extent and colour
@@ -1793,15 +1867,33 @@ impl GpuFrameCompositor {
         for (stage_index, stage) in chain.stages.iter().enumerate() {
             let width = working_descriptor.width;
             let height = working_descriptor.height;
+            let slot = slots.as_deref_mut().map(|slots| &mut slots[stage_index % 2]);
+            // Never return an unsubmitted texture to the idle pool. The frame
+            // table keeps both physical planes alive through submission.
+            let reused = slot
+                .as_deref()
+                .and_then(Option::as_ref)
+                .map(|handle| {
+                    debug_assert_eq!(handle.descriptor(), working_descriptor);
+                    debug_assert_ne!(current_handle.as_ref(), Some(handle));
+                    table.remove(handle.id()).ok_or_else(|| GpuCompositeError::SpatialChainFailed {
+                        pass: "spatial_output",
+                        detail: "missing alternating destination in frame table".into(),
+                    })
+                })
+                .transpose()?;
             match stage {
                 GpuSpatialStagePlan::PointOps { operations } => {
-                    let output = create_working_resource(
-                        device,
-                        ids,
-                        working_descriptor,
-                        "gpu-spatial-point",
-                        resource_pool,
-                    )?;
+                    let output = match reused {
+                        Some(output) => output,
+                        None => create_working_resource(
+                            device,
+                            ids,
+                            working_descriptor,
+                            "gpu-spatial-point",
+                            resource_pool,
+                        )?,
+                    };
                     self.record_point_ops_pass(
                         device,
                         queue,
@@ -1878,14 +1970,20 @@ impl GpuFrameCompositor {
                     } else {
                         box_plan.map_or(wgpu::TextureUsages::empty(), |p| p.additional_usage())
                     };
-                    let output = create_working_resource_with_usage(
-                        device,
-                        ids,
-                        working_descriptor,
-                        "gpu-spatial-pass",
-                        resource_pool,
-                        usage,
-                    )?;
+                    let output = match reused {
+                        Some(output) => {
+                            debug_assert!(usage.is_empty());
+                            output
+                        }
+                        None => create_working_resource_with_usage(
+                            device,
+                            ids,
+                            working_descriptor,
+                            "gpu-spatial-pass",
+                            resource_pool,
+                            usage,
+                        )?,
+                    };
                     if let Some(plan) = box_plan {
                         let intermediate = if plan.planes() > 1 {
                             Some(create_working_resource_with_usage(
@@ -2414,19 +2512,35 @@ impl GpuFrameCompositor {
                                 detail: error.to_string(),
                             })?;
                     } else {
-                        // Every stage owns a distinct output. Only rotating
+                        // Every stage writes separately from its input. Only rotating
                         // multi-plane kernels need a pool and a copy-out.
                         let pooled;
                         let scratch =
                             if !crate::spatial_driver::needs_spatial_pool(*scratch_textures) {
                                 std::slice::from_ref(&output.resource().texture)
                             } else {
-                                pooled = self.spatial_scratch.lock().acquire(
-                                    device,
-                                    width,
-                                    height,
-                                    chain.scratch_texture_request(),
-                                );
+                                let count = chain.scratch_texture_request();
+                                let mut pool = self.spatial_scratch.lock();
+                                pooled = match self.spatial_scratch_owner {
+                                    SpatialScratchOwner::Compositor => {
+                                        pool.acquire(device, width, height, count)
+                                    }
+                                    SpatialScratchOwner::ViewerFrameTable => pool
+                                        .try_acquire_with(width, height, count, || {
+                                            let plane = create_working_resource(
+                                                device,
+                                                ids,
+                                                working_descriptor,
+                                                "gpu-spatial-scratch",
+                                                resource_pool,
+                                            )?;
+                                            let texture = plane.resource().texture.clone();
+                                            table
+                                                .insert(plane)
+                                                .map_err(GpuCompositeError::ResourceTable)?;
+                                            Ok::<_, GpuCompositeError>(texture)
+                                        })?,
+                                };
                                 pooled.as_slice()
                             };
                         if scratch.len() < usize::try_from(*scratch_textures).unwrap_or(usize::MAX)
@@ -2514,6 +2628,9 @@ impl GpuFrameCompositor {
                         .clone();
                     current_handle = Some(handle);
                 }
+            }
+            if let Some(slot) = slot {
+                slot.clone_from(&current_handle);
             }
         }
         Ok(current_handle)
@@ -6084,6 +6201,7 @@ fn layer_establishes_opaque_canvas(
 fn full_canvas_composite_base<'a>(
     request: &GpuCompositeRequest<'a>,
     execution: &crate::gpu_composite_execution::GpuCompositeExecutionPlan,
+    has_spatial_chain: impl Fn(usize) -> bool,
 ) -> Option<&'a GpuColorFrameHandle> {
     let [base, overlay] = execution.layers.as_slice() else {
         return None;
@@ -6094,7 +6212,10 @@ fn full_canvas_composite_base<'a>(
         width: request.width,
         height: request.height,
     };
-    if base.damage != canvas
+    // A spatial source has an identity *point* plan. Its original texture
+    // cannot seed the accumulator until the spatial chain has run.
+    if has_spatial_chain(base.input_index)
+        || base.damage != canvas
         || overlay.damage != canvas
         || matches!(
             request.layers[overlay.input_index].source,
@@ -6105,6 +6226,55 @@ fn full_canvas_composite_base<'a>(
     }
     let handle = identity_gpu_layer(request, &request.layers[base.input_index])?;
     (handle.descriptor().alpha == ColorFrameAlpha::Opaque).then_some(handle)
+}
+
+// Called only after opaque Normal admission. Pack the entire stack or leave the
+// ordinary path intact. No intermediate quantization or alpha-changing operation
+// may be bypassed. Layer descriptors share the existing bounded uniform page.
+fn solid_grade_stack(
+    request: &GpuCompositeRequest<'_>,
+    execution: &crate::gpu_composite_execution::GpuCompositeExecutionPlan,
+) -> Result<Option<GpuCompositeUniforms>, GpuCompositeError> {
+    if product_gpu_working_texture_format() != GpuColorFrameTextureFormat::Rgba32Float
+        || execution.layers.len() < 2
+        || execution.diagnostics.fused_point_operations == 0
+        || execution.layers.len() >= MAX_FUSED_GPU_EFFECT_OPS
+    {
+        return Ok(None);
+    }
+    let mut packed = GpuCompositeUniforms::zeroed();
+    packed.geometry = [
+        request.width as f32,
+        request.height as f32,
+        request.width as f32,
+        request.height as f32,
+    ];
+    let mut offset = 0;
+    for scheduled in &execution.layers {
+        let layer = &request.layers[scheduled.input_index];
+        let GpuCompositeLayerSource::SolidColor(color) = layer.source else {
+            return Ok(None);
+        };
+        let ops = layer.effect_plan.map(CompiledEffectGpuPlan::operations).unwrap_or_default();
+        if ops.len() >= MAX_FUSED_GPU_EFFECT_OPS - offset
+            || layer.transform != mondrian_effects::IDENTITY_AFFINE
+            || color.a <= 0.0
+            || !effect_plan_preserves_full_coverage(layer.effect_plan)
+            || !ops.iter().all(pipelines::grade_only)
+        {
+            return Ok(None);
+        }
+        let header = &mut packed.effects[offset];
+        header.header = [ops.len() as u32, layer.frame_seed as u32, 0, 0];
+        header.params[0] = layer.opacity.clamp(0.0, 1.0);
+        header.color = [color.r, color.g, color.b, color.a];
+        offset += 1;
+        let effects = effect_uniforms_for_ops(ops, None)?;
+        packed.effects[offset..offset + ops.len()].copy_from_slice(&effects[..ops.len()]);
+        offset += ops.len();
+    }
+    packed.effect_count = offset as u32;
+    Ok(Some(packed))
 }
 
 fn can_use_opaque_normal_accumulator(
@@ -17035,6 +17205,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fused_solid_grades_match_separate_full_precision_draws() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan,
+            EffectGraphBuilderState, EffectRenderOp,
+        };
+        let context = PointParityContext::new(crate::GpuContext::new().await.expect("actual GPU"));
+        let space = WorkingColorSpace::LinearRec709;
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::ColorAdjust {
+            exposure: 0.5,
+            contrast: 1.08,
+            saturation: 1.12,
+            working_color_space: space,
+        });
+        graph.append_unary(EffectRenderOp::Grain { amount: 0.2 });
+        graph.append_unary(EffectRenderOp::Vignette { intensity: 0.55, feather: 0.65 });
+        let graph = compile_reference_render_graph(graph.finish()).unwrap();
+        let plan = lower_effect_graph_to_gpu_plan(&graph).unwrap();
+        let tint = Color { r: 1.25, g: -0.125, b: 0.375, a: 0.625 };
+        let upper = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::SolidColor(tint),
+            opacity: 0.72,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: mondrian_effects::IDENTITY_AFFINE,
+            effect_plan: Some(&plan),
+            frame_seed: -17,
+        };
+        let base = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::SolidColor(Color { r: 0.15, g: 0.4, b: 1.6, a: 1.0 }),
+            opacity: 1.0,
+            frame_seed: 19,
+            ..upper
+        };
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width: 4,
+            height: 4,
+            color_space: space,
+            data: vec![[tint.r, tint.g, tint.b, tint.a]; 16],
+        });
+        for count in [2, 4, 5] {
+            let mut layers = vec![upper; count];
+            layers[0] = base;
+            let (actual, diagnostics) =
+                readback_test_composite_with_diagnostics(&context, &layers, 4, 4, space);
+            let passes = if count <= 4 { 1 } else { 5 };
+            assert_eq!(diagnostics.execution.render_passes, passes);
+            assert_eq!(diagnostics.execution.tile_draws, passes);
+            assert_eq!(diagnostics.execution.shaded_pixels, passes * 16);
+            assert_eq!(
+                diagnostics.execution.fused_point_operations,
+                count as u64 * 3
+            );
+            // A texture-backed layer forces separate draws without changing samples.
+            layers[1].source = GpuCompositeLayerSource::CpuFrame(&frame);
+            let (expected, reference) =
+                readback_test_composite_with_diagnostics(&context, &layers, 4, 4, space);
+            assert_eq!(reference.execution.render_passes, count as u64);
+            for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                assert!((a - b).abs() < 1.0e-6, "{count} layers: {a} vs {b}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn affine_procedural_solid_matches_cpu_float_effect_reference() {
         use mondrian_effects::{
             apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
@@ -24072,6 +24308,77 @@ colorspaces:
         }
     }
 
+    #[tokio::test]
+    async fn gpu_chromatic_aberration_removal_projects_original_pixel_offsets_in_playback() {
+        use mondrian_effects::{ChromaticAberrationRemovalGrade, EffectRenderOp};
+
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping playback chromatic correction parity: no GPU adapter available");
+            return;
+        };
+        // Two independent ramps make bilinear sampling return the exact
+        // clamped red X and blue Y coordinates, including at the boundary.
+        let (width, height) = (17, 9);
+        let pixels: Vec<_> = (0..width * height)
+            .map(|i| [(i % width) as f32 / 16., 0.25, (i / width) as f32 / 8., 1.])
+            .collect();
+        let frame = spatial_test_frame(&pixels, width, height);
+        for centre in [[0.5, 0.5], [0.125, 0.75]] {
+            let grade = ChromaticAberrationRemovalGrade::new(4., -3., 9., centre).unwrap();
+            let original =
+                spatial_test_pipeline(EffectRenderOp::ChromaticAberrationRemoval { grade });
+            for divisor in [2, 4] {
+                let pipeline = original.for_reduced_playback(divisor).unwrap();
+                let entries = [GpuCompositeSpatialLayer {
+                    layer: spatial_test_layer(&frame),
+                    spatial_plan: Some(&pipeline),
+                }];
+                let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                    &context,
+                    &entries,
+                    width,
+                    height,
+                    WorkingColorSpace::LinearRec709,
+                );
+                assert_eq!(diagnostics.cpu_fallback_composites, 0);
+                assert_eq!(diagnostics.spatial_effect_passes, 1);
+                // Evaluate in the source's pixel-centre coordinates independently
+                // of the GPU uniform packing and the reduced-grid edge inset.
+                let d = f64::from(divisor);
+                let [cx, cy] = centre.map(f64::from);
+                let radius = (cx.max(1. - cx) * f64::from(width))
+                    .max(cy.max(1. - cy) * f64::from(height))
+                    * d
+                    - 0.5;
+                let mut expected = Vec::with_capacity(pixels.len());
+                for y in 0..height {
+                    for x in 0..width {
+                        let dx = (f64::from(x) + 0.5 - cx * f64::from(width)) * d;
+                        let dy = (f64::from(y) + 0.5 - cy * f64::from(height)) * d;
+                        let distance = dx.hypot(dy);
+                        let shift = if distance == 0. {
+                            0.
+                        } else {
+                            let axis = (4. * dx * dx - 3. * dy * dy) / distance.powi(2);
+                            axis * (1. + 0.9 * (distance / radius).min(1.)) / radius
+                        };
+                        let red = (f64::from(x) + dx * shift / d) / 16.;
+                        let blue = (f64::from(y) - dy * shift / d) / 8.;
+                        expected.push([
+                            red.clamp(0., 1.) as f32,
+                            0.25,
+                            blue.clamp(0., 1.) as f32,
+                            1.,
+                        ]);
+                    }
+                }
+                assert!(max_spatial_float_error(&pixels, &expected) > 0.01);
+                let error = max_spatial_float_error(&expected, &actual);
+                assert!(error <= 2.0e-4, "{centre:?} at 1/{divisor}: {error}");
+            }
+        }
+    }
+
     fn max_spatial_float_error(expected: &[[f32; 4]], actual: &[[f32; 4]]) -> f32 {
         assert_eq!(expected.len(), actual.len());
         expected
@@ -27009,7 +27316,10 @@ colorspaces:
                 &pixels,
                 width,
                 height,
-                mondrian_effects::EffectGpuSpatialPass::ChromaticAberrationRemoval { grade },
+                mondrian_effects::EffectGpuSpatialPass::ChromaticAberrationRemoval {
+                    grade,
+                    render_scale: 1.0,
+                },
                 1,
             );
             for (input, output) in pixels.iter().zip(&actual) {
@@ -27056,7 +27366,10 @@ colorspaces:
             &pixels,
             width,
             height,
-            mondrian_effects::EffectGpuSpatialPass::ChromaticAberrationRemoval { grade },
+            mondrian_effects::EffectGpuSpatialPass::ChromaticAberrationRemoval {
+                grade,
+                render_scale: 1.0,
+            },
             1,
         );
         let mut expected = pixels.clone();
@@ -29382,6 +29695,17 @@ colorspaces:
         assert_eq!(evidence.retained_textures, 1);
         assert_eq!(evidence.retained_bytes, 128 * 32 * 16);
         assert_eq!(evidence.peak_bytes, 2 * 64 * 64 * 16);
+
+        // The frame table can reject a later plane after admitting the first.
+        // A partial checkout must not populate the cache or charge its bytes.
+        let mut candidate = GpuSpatialScratchPool::new();
+        let mut available = pool.acquire(device, 128, 32, 1);
+        let failed = candidate.try_acquire_with(128, 32, 2, || available.pop().ok_or(()));
+        assert_eq!(failed, Err(()));
+        assert!(available.is_empty());
+        assert_eq!(candidate.diagnostics(), Default::default());
+        assert_eq!(candidate.acquire(device, 128, 32, 2).len(), 2);
+        assert_eq!(candidate.diagnostics().retained_bytes, 2 * 128 * 32 * 16);
     }
 
     #[tokio::test]
@@ -29402,6 +29726,85 @@ colorspaces:
                 .unwrap(),
             },
         );
+    }
+
+    #[tokio::test]
+    async fn spatial_chain_alternates_two_outputs_across_distinct_layers() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_pipeline,
+            ChromaticAberrationRemovalGrade, EffectGraphBuilderState, EffectRenderOp,
+            InvertChannels,
+        };
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping ordered spatial outputs test: no GPU adapter available");
+            return;
+        };
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::Invert {
+            channels: InvertChannels::Rgb,
+            blend_with_original: 0.0,
+        });
+        builder.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(0.75, 0., 1., [0.5, 0.5]).unwrap(),
+        });
+        builder.append_unary(EffectRenderOp::Invert {
+            channels: InvertChannels::Rgb,
+            blend_with_original: 0.25,
+        });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        assert_eq!(pipeline.stages().len(), 3);
+        let red = spatial_test_frame(&[[1., 0., 0., 1.]; 81], 9, 9);
+        let blue = spatial_test_frame(&[[0., 0., 1., 1.]; 81], 9, 9);
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let mut table = GpuColorFrameResourceTable::new();
+        let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+            ids.allocate().unwrap(),
+            &red,
+            product_gpu_working_texture_format(),
+            "opaque-base",
+        )
+        .unwrap();
+        let base = GpuColorFrameUploader::upload(&context.device, &context.queue, &upload);
+        let handle = base.handle().clone();
+        table.insert(base).unwrap();
+        let layers = [
+            GpuCompositeSpatialLayer {
+                layer: GpuCompositeLayer {
+                    source: GpuCompositeLayerSource::GpuFrame(&handle),
+                    ..spatial_test_layer(&red)
+                },
+                spatial_plan: Some(&pipeline),
+            },
+            GpuCompositeSpatialLayer {
+                layer: GpuCompositeLayer { opacity: 0.25, ..spatial_test_layer(&blue) },
+                spatial_plan: Some(&pipeline),
+            },
+        ];
+        let compositor = GpuFrameCompositor::new(&context.device).unwrap();
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+        let record = compositor
+            .record_with_spatial_effect_chains(
+                &context.device,
+                &context.queue,
+                &mut encoder,
+                &mut ids,
+                &mut table,
+                None,
+                GpuCompositeSpatialRequest {
+                    width: 9,
+                    height: 9,
+                    working_color_space: WorkingColorSpace::LinearRec709,
+                    layers: &layers,
+                },
+            )
+            .unwrap();
+        assert_eq!(record.diagnostics.spatial_point_stages, 4);
+        assert_eq!(record.diagnostics.spatial_effect_passes, 2);
+        // Original base, two accumulators and two alternating destinations.
+        assert_eq!(table.len(), 5);
+        let actual = readback_composite_output(&context, encoder, &mut table, &record.output, 9, 9);
+        assert_spatial_chain_matches(&[[0.625, 0.25, 0.375, 1.]; 81], &actual);
     }
 
     #[tokio::test]
@@ -29497,6 +29900,115 @@ colorspaces:
     }
 
     #[tokio::test]
+    async fn spatial_chain_matte_filters_use_their_admitted_plane_count() {
+        use mondrian_effects::{
+            EffectRenderOp, MatteRefineGrade, MatteRefineParameters, ScreenKeyerDisplay,
+            ScreenKeyerGrade,
+        };
+        let context = crate::GpuContext::new().await.expect("GPU for matte parity");
+        let (width, height) = (17, 11);
+        let mut pixels = spatial_test_pixels(width, height);
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            pixel[3] = (i % 5) as f32 * 0.25;
+        }
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width,
+            height,
+            color_space: WorkingColorSpace::LinearRec709,
+            data: pixels.clone(),
+        });
+        let key = ScreenKeyerGrade::documented_defaults().unwrap();
+        let filtered_key = ScreenKeyerGrade::new(
+            [0.0, 1.0, 0.0],
+            1.0,
+            0.5,
+            1.0,
+            [0.5; 3],
+            0.0,
+            100.0,
+            3.0,
+            2.0,
+            2.0,
+            ScreenKeyerDisplay::Final,
+        )
+        .unwrap();
+        let refine = |clean_edge_color, feather| {
+            MatteRefineGrade::new(MatteRefineParameters {
+                contrast: 60.0,
+                clean_edge_color,
+                clean_amount: 100.0,
+                feather,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        for (op, draws, pool_planes) in [
+            (EffectRenderOp::ScreenKeyer { grade: key }, 2, 3),
+            (EffectRenderOp::ScreenKeyer { grade: filtered_key }, 8, 3),
+            (
+                EffectRenderOp::MatteRefine { grade: refine(false, 0.0) },
+                1,
+                0,
+            ),
+            (
+                EffectRenderOp::MatteRefine { grade: refine(true, 0.0) },
+                2,
+                3,
+            ),
+            (
+                EffectRenderOp::MatteRefine { grade: refine(false, 3.0) },
+                refine(false, 3.0).pass_count(),
+                3,
+            ),
+            (
+                EffectRenderOp::MatteRefine { grade: refine(true, 3.0) },
+                refine(true, 3.0).pass_count(),
+                4,
+            ),
+        ] {
+            let mut expected = pixels.clone();
+            let (w, h) = (width as usize, height as usize);
+            assert!(match &op {
+                EffectRenderOp::ScreenKeyer { grade } =>
+                    mondrian_effects::screen_keyer_frame_f32(&mut expected, w, h, grade),
+                EffectRenderOp::MatteRefine { grade } =>
+                    mondrian_effects::matte_refine_frame_f32(&mut expected, w, h, grade),
+                _ => unreachable!(),
+            });
+            for pixel in &mut expected {
+                if pixel[3] == 0.0 {
+                    *pixel = [0.0; 4];
+                }
+            }
+            let pipeline = spatial_test_pipeline(op);
+            let plan =
+                crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 3840, 2160).unwrap();
+            assert_eq!(plan.spatial_passes, draws);
+            assert_eq!(plan.scratch_texture_request(), pool_planes);
+            assert_eq!(
+                plan.scratch_bytes,
+                u64::from(pool_planes) * 3840 * 2160 * 16
+            );
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context,
+                &[GpuCompositeSpatialLayer {
+                    layer: spatial_test_layer(&frame),
+                    spatial_plan: Some(&pipeline),
+                }],
+                width,
+                height,
+                WorkingColorSpace::LinearRec709,
+            );
+            assert_eq!(diagnostics.spatial_effect_passes, u64::from(draws));
+            assert_eq!(diagnostics.spatial_scratch_textures_peak, pool_planes);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            assert_spatial_chain_matches(&expected, &actual);
+        }
+    }
+
+    #[tokio::test]
     async fn spatial_chain_glow_runs_on_a_multi_layer_request() {
         use mondrian_effects::{
             EffectGpuSpatialPass, EffectRenderOp, GlowBasedOn, GlowColors, GlowComposite,
@@ -29534,10 +30046,16 @@ colorspaces:
             crate::spatial_pass_gpu::EffectSpatialGpu::texture_pass_count(
                 &EffectGpuSpatialPass::Glow { grade }
             )
-            .expect("glow pass count"),
-            6
+            .expect("glow plane count"),
+            2
         );
         let pipeline = spatial_test_pipeline(EffectRenderOp::Glow { grade });
+        for width in [3840, 4096] {
+            let plan =
+                crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, width, 2160).unwrap();
+            assert_eq!(plan.spatial_passes, 6);
+            assert_eq!(plan.scratch_bytes, 3 * u64::from(width) * 2160 * 16);
+        }
         let base = GpuCompositeLayer {
             source: GpuCompositeLayerSource::SolidColor(Color {
                 r: 0.05,
@@ -29577,7 +30095,7 @@ colorspaces:
         assert_spatial_chain_matches(&expected, &actual);
         assert_eq!(diagnostics.spatial_effect_layers, 1);
         assert_eq!(diagnostics.spatial_effect_passes, 6);
-        assert!(diagnostics.spatial_scratch_textures_peak >= 7);
+        assert_eq!(diagnostics.spatial_scratch_textures_peak, 3);
     }
 
     #[tokio::test]

@@ -302,16 +302,19 @@ fn simulation_sequence(asset: &mondrian_assets::AssetRecord) -> Sequence {
 
 #[test]
 fn preview_worker_binds_simulation_assets_before_resolving_the_root_route() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     verify_preview_simulation_worker(SimulationFixture::Asset);
 }
 
 #[test]
 fn preview_worker_binds_temporal_simulation_assets_on_each_admitted_tap_clock() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     verify_preview_simulation_worker(SimulationFixture::Temporal);
 }
 
 #[test]
 fn preview_worker_renders_simulation_sequence_history_at_each_source_instant() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     verify_preview_simulation_worker(SimulationFixture::Sequence);
 }
 
@@ -508,6 +511,7 @@ fn verify_preview_simulation_worker(case: SimulationFixture) {
 
 #[test]
 fn ordered_worker_replays_simulation_assets_at_subframe_times_and_releases_transport() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let mut sequence = simulation_sequence(&asset);
     let calls = require_ordered(&mut sequence);
@@ -539,6 +543,7 @@ fn ordered_worker_replays_simulation_assets_at_subframe_times_and_releases_trans
 
 #[test]
 fn ordered_worker_reads_each_auxiliary_asset_sample_on_its_actual_grid() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let mut sequence = auxiliary_matte_sequence(asset.id);
     sequence.settings.frame_rate = Rational::new(1, 1);
@@ -571,6 +576,7 @@ fn ordered_worker_reads_each_auxiliary_asset_sample_on_its_actual_grid() {
 
 #[test]
 fn ordered_worker_refuses_unfunded_auxiliary_pixels_before_dsp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let mut sequence = auxiliary_matte_sequence(asset.id);
     sequence.settings.frame_rate = Rational::new(1, 1);
@@ -589,6 +595,7 @@ fn ordered_worker_refuses_unfunded_auxiliary_pixels_before_dsp() {
 
 #[test]
 fn ordered_worker_projects_missing_sequence_and_renders_present_child() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut child = Sequence::new("animated mask");
     child.settings.resolution = Resolution { width: 3, height: 1 };
     child.settings.frame_rate = Rational::new(1, 1);
@@ -637,6 +644,7 @@ fn ordered_worker_projects_missing_sequence_and_renders_present_child() {
 
 #[test]
 fn ordered_worker_reuses_projected_processor_ownership_across_playback_turns() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = auxiliary_matte_sequence(AssetId::new());
     sequence.settings.frame_rate = Rational::new(1, 1);
     let calls = require_ordered(&mut sequence);
@@ -659,6 +667,7 @@ fn ordered_worker_reuses_projected_processor_ownership_across_playback_turns() {
 
 #[test]
 fn ordered_worker_samples_the_original_clip_prefix_for_each_delayed_tile() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = super::projection_tests::historical_collage_sequence();
     let calls = require_ordered(&mut sequence);
     let (result, requests, _) =
@@ -682,6 +691,7 @@ fn ordered_worker_samples_the_original_clip_prefix_for_each_delayed_tile() {
 
 #[test]
 fn ordered_worker_binds_an_earlier_clip_and_reports_its_reordering() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut root = auxiliary_matte_sequence(AssetId::new());
     root.settings.frame_rate = Rational::new(1, 1);
     // The independent source is outside the presentation window at frame 1.
@@ -725,6 +735,7 @@ fn ordered_worker_binds_an_earlier_clip_and_reports_its_reordering() {
 
 #[test]
 fn ordered_worker_projects_missing_assets_per_consumer_before_preflight() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = auxiliary_matte_sequence(AssetId::new());
     sequence.settings.frame_rate = Rational::new(1, 1);
     let consumer = sequence.video_tracks[0].clips[0].effects[0].id;
@@ -751,6 +762,7 @@ fn ordered_worker_projects_missing_assets_per_consumer_before_preflight() {
 
 #[test]
 fn ordered_worker_calibrates_an_earlier_media_clip_once_before_rendering_it() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     // The requested second has only a sequential solid. The preceding sample
     // adds media with its own fixed 24 fps calibration, absent at dispatch.
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
@@ -806,6 +818,7 @@ fn ordered_worker_calibrates_an_earlier_media_clip_once_before_rendering_it() {
 
 #[test]
 fn ordered_worker_prepares_clean_plate_references_per_sample() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut plate = EffectNode::with_defaults(EffectType::CleanPlate);
     plate
         .set_static_value_by_parameter(

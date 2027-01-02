@@ -1675,7 +1675,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let preroll_deadline_at = transport.priming_work_deadline();
         let activation_horizon =
             media_preview_cold_activation_lookahead_frames(sequence.settings.frame_rate);
-        let first_activation_frame = frame.saturating_add(prefetch_window_frames as i64);
         let horizon_frame = frame.saturating_add(activation_horizon);
         let cached_cold_activation = if playback_direction == PreviewPlaybackDirection::Forward {
             let identity = self.future_media_window_identity(
@@ -1700,7 +1699,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             // it admitted earlier, but it cannot discover or admit new work.
             return FutureMediaPrefetchReadiness::PENDING;
         }
-        // Discover the farther distinct source before planning admissions so
+        // Discover the next distinct source before planning admissions so
         // both the near window and the cold activation use one canonical
         // author snapshot. Playing nevertheless admits the immediate source
         // continuation first: a cold-source top-up must never occupy the sole
@@ -1718,7 +1717,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     proxy_demands,
                     sequence,
                     frame,
-                    first_activation_frame,
                     horizon_frame,
                     Resolution { width: target_width, height: target_height },
                     color_context.clone(),
@@ -2147,7 +2145,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             && steady_window_proven_blank
             && playback_direction == PreviewPlaybackDirection::Forward
         {
-            let after_frame = first_activation_frame;
+            let after_frame = frame.saturating_add(prefetch_window_frames as i64);
             let activation_frame = {
                 let mut programs = self.visual_programs.borrow_mut();
                 mondrian_renderer::next_bound_prepared_visual_media_demand_frame(
@@ -2290,12 +2288,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         proxy_demands: &dyn PreviewProxyDemandSink,
         sequence: &Sequence,
         current_frame: i64,
-        first_candidate_frame: i64,
         horizon_frame: i64,
         target_resolution: Resolution,
         color_context: ProgramColorContext,
     ) -> Option<i64> {
-        if first_candidate_frame > horizon_frame {
+        if current_frame >= horizon_frame {
             return None;
         }
         let authoring = snapshot.authoring()?;
@@ -2321,10 +2318,14 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let author_snapshot = authoring.visual_author_snapshot_identity();
         let result = {
             let mut programs = self.visual_programs.borrow_mut();
+            // A seek or semantic invalidation can leave us just before a cut
+            // without a memo. Searching from the rolling window's far edge
+            // would open the new source at a later sample or skip a short
+            // clip entirely. Only the blank-window path can skip that prefix.
             mondrian_renderer::next_bound_prepared_visual_new_asset_frame(
                 sequence,
                 authoring.sequences(),
-                first_candidate_frame.saturating_sub(1),
+                current_frame,
                 horizon_frame,
                 &current_asset_ids,
                 |candidate| {
@@ -2339,7 +2340,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             Err(error) => {
                 tracing::debug!(
                     sequence_id = %sequence.id,
-                    first_candidate_frame,
+                    current_frame,
                     horizon_frame,
                     reason = %error,
                     "canonical distinct-media activation query was unavailable"

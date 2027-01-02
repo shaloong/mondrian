@@ -1326,6 +1326,17 @@ mod tests {
     }
 
     #[test]
+    fn gamma_25_rounds_once_before_gamut_matrices() {
+        let code = 1.0_f32.next_down();
+        // (1 - 2^-24)^(5/2) lies just above the halfway point.
+        let expected = code.next_down();
+        assert_eq!(
+            GamutTransfer::Gamma25.resolve().decode_rgb([code, -code, 4.0]),
+            [expected, -expected, 32.0],
+        );
+    }
+
+    #[test]
     fn extended_transfers_decouple_display_luminance_from_tone_controls() {
         let hlg_half = (1.0f32 / 12.0).powf(1.2);
         for (gamma, code, linear) in [

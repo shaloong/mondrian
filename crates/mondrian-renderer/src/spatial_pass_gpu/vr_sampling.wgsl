@@ -109,7 +109,14 @@ fn face(d:vec3f)->Face {
     return Face(5,vec2f(divide(-d.x,m.z),divide(-d.y,m.z)));
 }
 
-fn square_length(p:vec2f)->f32{return rounded(p.x*p.x)+rounded(p.y*p.y);}
+fn square_length(p:vec2f)->f32{
+    // A square cannot be negative zero, so DX12 can fold away rounded()
+    // and fuse the second multiply into the sum. Order the nonnegative
+    // products by their binary32 bits to force both CPU rounding points.
+    // A single ULP in the radius can shift a tap at very low coverage.
+    let bits=bitcast<vec2u>(p*p);
+    return bitcast<f32>(min(bits.x,bits.y))+bitcast<f32>(max(bits.x,bits.y));
+}
 fn sphere_project(d:vec3f,packing:i32,lens:f32)->Face{
     if packing==0{
         return Face(0,vec2f(angle_pi(d.x,d.z),-2.*angle_pi(d.y,rounded_sqrt(square_length(d.xz)))));

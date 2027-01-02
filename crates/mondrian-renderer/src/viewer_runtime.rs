@@ -386,7 +386,7 @@ impl ViewerGpuExecutionRuntime {
             GpuDisplayCalibrationRuntime::with_resource_pool(Arc::clone(&resource_pool))?;
         let signal_monitor =
             GpuSignalMonitorRuntime::with_resource_pool(Arc::clone(&resource_pool))?;
-        let working_compositor = GpuFrameCompositor::new(device)?;
+        let working_compositor = GpuFrameCompositor::for_viewer(device)?;
         let cpu_yuv_upload = crate::cpu_yuv::CpuYuvUploadRuntime::new(device)
             .map_err(|_| ViewerGpuExecutionRuntimeCreateError::CpuYuvUploadWorker)?;
         Ok(Self {
@@ -1039,6 +1039,7 @@ impl ViewerGpuExecutionRuntime {
         let candidate_token = self.native_video_import.begin_viewer_candidate();
         let result =
             self.record_candidate_with_stage_marker(device, queue, encoder, request, stage_marker);
+        self.working_compositor.finish_viewer_spatial_recording();
         if result.is_ok() {
             self.cpu_yuv_upload.finish_candidate(encoder);
         } else {
@@ -4151,6 +4152,8 @@ mod tests {
 
     #[tokio::test]
     async fn viewer_resource_grant_shrinks_the_live_idle_texture_pool() {
+        use mondrian_effects::{lower_effect_graph_to_gpu_pipeline, ScreenKeyerGrade};
+
         ensure_mondrian_default_ocio_loaded().expect("default OCIO config");
         let Ok(context) = GpuContext::new().await else {
             eprintln!("skipping Viewer resource-grant test: no GPU adapter available");
@@ -4170,12 +4173,14 @@ mod tests {
         let mut runtime =
             ViewerGpuExecutionRuntime::new(&context.adapter, &context.device, &context.queue)
                 .expect("Viewer GPU runtime");
-        let record_frame = |runtime: &mut ViewerGpuExecutionRuntime, timeline_frame| {
+        let record_frame = |runtime: &mut ViewerGpuExecutionRuntime,
+                            timeline_frame,
+                            layers: &[ViewerGpuExecutionLayer]| {
             let mut encoder =
                 context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("viewer-resource-grant-integration"),
                 });
-            runtime
+            let mut record = runtime
                 .record(
                     &context.device,
                     &context.queue,
@@ -4186,7 +4191,7 @@ mod tests {
                         width: 4,
                         height: 4,
                         working_color_space: WorkingColorSpace::LinearRec709,
-                        layers: &[],
+                        layers,
                         heterogeneous_inputs: Vec::new(),
                         program_output_boundary: &output_boundary,
                         monitor_adaptation: &monitor_adaptation,
@@ -4201,15 +4206,17 @@ mod tests {
                     },
                 )
                 .expect("Viewer GPU frame");
-            context.queue.submit(std::iter::once(encoder.finish()));
+            let submission = context.queue.submit(std::iter::once(encoder.finish()));
+            let _submitted = record.assert_adapter_submission(submission);
+            record.compositing_diagnostics.spatial_effect_passes
         };
 
-        record_frame(&mut runtime, 0);
+        record_frame(&mut runtime, 0, &[]);
         runtime.clear_frame_resources();
         let retained_before = runtime.color_output_diagnostics().resource_pool.retained_resources;
         assert!(retained_before > 0);
 
-        record_frame(&mut runtime, 1);
+        record_frame(&mut runtime, 1, &[]);
         let active_before = runtime.color_output_diagnostics();
         assert!(active_before.frame_table_entries > 0);
         let zero_idle = ViewerGpuExecutionResourceGrant::new(0, 0);
@@ -4231,6 +4238,55 @@ mod tests {
             runtime.color_output_diagnostics().resource_pool.retained_resources,
             0
         );
+
+        // A multi-plane effect previously retained a separate 512 MiB cache
+        // outside the Viewer grant. Exercise the actual compositor and table.
+        let identity =
+            compile_reference_render_graph(EffectGraphBuilderState::new().finish()).unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ScreenKeyer {
+            grade: ScreenKeyerGrade::documented_defaults().unwrap(),
+        });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = Arc::new(lower_effect_graph_to_gpu_pipeline(&graph).unwrap());
+        let layers = [ViewerGpuExecutionLayer::Source(Box::new(
+            crate::ViewerGpuSourceLayer::SolidColor {
+                layer: TimelineSolidColorLayer {
+                    color: Color { r: 0.25, g: 0.5, b: 0.25, a: 1.0 },
+                    opacity: 1.0,
+                    blend_mode: BlendMode::Normal,
+                    transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    effect_graph: graph,
+                    frame_seed: 0,
+                    processor_input_plan: None,
+                },
+                effect_plan: Arc::new(lower_effect_graph_to_gpu_plan(&identity).unwrap()),
+                spatial_plan: Some(crate::GpuVisualSpatialPlan { pipeline, auxiliary: vec![] }),
+            },
+        ))];
+        assert_eq!(record_frame(&mut runtime, 2, &layers), 2);
+        let scratch = runtime.working_compositor.spatial_scratch_diagnostics();
+        assert_eq!(scratch.peak_textures, 3);
+        assert_eq!(scratch.retained_bytes, 0);
+        let warmed = runtime.resource_pool_diagnostics();
+        assert_eq!(record_frame(&mut runtime, 3, &layers), 2);
+        let successor = runtime.resource_pool_diagnostics();
+        assert_eq!(successor.misses, warmed.misses);
+        assert!(successor.hits >= warmed.hits + 3);
+        runtime.clear_frame_resources();
+        assert_eq!(runtime.resource_pool_diagnostics().retained_bytes, 0);
+
+        let limited = ViewerGpuExecutionResourceGrant::new(1, 4 * 4 * 16);
+        assert!(runtime.reconfigure_resource_grant(limited));
+        assert_eq!(record_frame(&mut runtime, 4, &layers), 2);
+        runtime.clear_frame_resources();
+        let idle = runtime.resource_pool_diagnostics();
+        assert!(idle.retained_bytes > 0 && idle.retained_bytes <= limited.max_idle_bytes());
+        runtime.clear_idle_resources();
+        assert_eq!(runtime.resource_pool_diagnostics().retained_bytes, 0);
+        let scratch = runtime.working_compositor.spatial_scratch_diagnostics();
+        assert_eq!(scratch.peak_textures, 3);
+        assert_eq!(scratch.retained_textures, 0);
     }
 
     #[tokio::test]

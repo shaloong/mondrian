@@ -181,6 +181,15 @@ unproven base retains the general two-accumulator path. Diagnostics report both
 admitted composites and avoided accumulator samples so qualification can prove
 that the optimization executed without inferring it from timing.
 
+Within the opaque-Normal path, two or more untransformed procedural solids
+can share one draw when the working attachment is RGBA32Float. Each source
+must have positive alpha. Only coverage-preserving grades are eligible, with
+at least one effect in the stack. One record per layer and one per operation
+must fit the existing uniform limit. The fragment shader evaluates the layers
+in order with their own seeds and opacity, retaining the opaque RGB result in
+registers. Other stacks use the ordinary draws. Diagnostics count the actual
+draws and shaded pixels while retaining every executed point operation.
+
 Its damage is intra-frame Layer-versus-accumulator evidence only; temporal
 damage reuse remains unavailable until a caller can prove exact prior-output
 identity and lifetime.
@@ -270,6 +279,14 @@ Transition, and composite demand. Arithmetic overflow or either exceeded limit
 fails before allocating that node. Export freezes the grant per attempt and
 reports its active high-water bytes/textures; it may not reduce precision or
 fall back after GPU execution has begun.
+
+On Linux, the common render-device opener queries the Vulkan adapter before
+creating its allocator. Below 3 GiB of known device-local capacity, the
+default allocator favors smaller memory blocks. Decoder surfaces and imported
+frames can otherwise overlap a large allocation during seeks and playback
+restart. Explicit manual block sizes, unknown capacities and larger devices
+retain the caller's choice. This policy does not modify texture grants, working
+precision or Viewer scale.
 
 At the start of each Export device generation, the adapter captures the
 renderer's device-local capacity when available. Before requesting native
@@ -827,10 +844,11 @@ resource import.
 
 ## Effect Integration
 
-The compositor chooses a plain or fused program from the actual operation
+The compositor chooses a plain, grade-only or full point program from the operation
 slice at draw time. They share the same binding layout, source projection,
 mask logic, blend arithmetic and fragment entry points. The plain variant
-uses an identity function in place of the point interpreter. Each program
+uses an identity function in place of the point interpreter. Short grades share
+their operation implementations with the full interpreter. Each program
 compiles only the blend targets the device uses. Exact adjustment Mix remains
 an independent pass.
 
@@ -1553,6 +1571,17 @@ non-uniform sampled extents project both axes and translation independently.
 CPU composition, nested sequences, and the GPU candidate handoff share this
 contract. Code that changes preview scale must not rewrite clip transforms or
 pretend sampled pixels are the source's logical dimensions.
+
+During Half or Quarter playback recovery, a native decoder surface may feed a
+spatial chain at the reduced Viewer density. This requires exact uniform
+scaling of the entire source, no auxiliary inputs or raster growth, and a
+scale-aware implementation for every stage. The current route admits radial
+chromatic correction with affine Brightness/Contrast and RGB inversion. The
+correction keeps offsets in original pixels and projects the original edge
+radius onto the sampled grid. The cache identity includes the runtime divisor.
+An authored small canvas, a layer transform, and a full-quality request each
+retain the original spatial grid outside recovery. Export is unchanged.
+
 The persisted `display_issue_summary` is not just a reason string: it carries
 the active display target fingerprint plus current/selected/desired surface
 format, color space, encoding, HDR mode, payload blocker, and support evidence
@@ -1933,6 +1962,15 @@ never a synthetic zero or CPU duration. Executed matrix/OETF and input transform
 retain all original samples and the 5 ms budget; missing or incomplete hardware
 timing still rejects qualification. No empty GPU submission is needed for an
 actual resource alias.
+
+The realtime HDR matrix holds the current and prepared presentation leases
+through their exact GPU submissions during warmup and measurement. Before a
+third picture is recorded the harness retires the oldest one. The Viewer's
+additional callback cleanup slots do not authorize more physical pictures.
+This bounds overlap between frames on pass-timestamp devices without
+subtracting any overlap from the measured interval. Only the test harness
+waits for slot turnover. Frame counts, resource grants and deadlines apply
+unchanged on both encoder and pass timestamp paths.
 
 Submitted query ownership remains live until actual work completion. The owner
 then submits query resolution/readback in a separate command buffer; GPU queue

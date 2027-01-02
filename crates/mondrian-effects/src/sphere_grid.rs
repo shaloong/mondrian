@@ -727,6 +727,14 @@ impl SphereGridGrade {
         rotation_matrix(normalize3(axis_vector(self.rotation_axis)), self.rotation)
     }
 
+    fn uses_radial_rim(self) -> bool {
+        self.displace != 0.0
+            && self.scatter == 0.0
+            && self.coloring == SphereGridColoring::Crisp
+            && self.twist_angle == 0.0
+            && self.rotation.rem_euclid(360.0) == 0.0
+    }
+
     /// First local pixel, table side, subpixel period and orientation count.
     /// With a twist driver, cache the eight exact octants which can put
     /// a lookup precisely on an integer boundary.
@@ -861,7 +869,7 @@ impl SphereGridGrade {
                 SPHERE_GRID_SALT_SCATTER_ANGLE,
                 SPHERE_GRID_SALT_SCATTER_RADIUS,
                 SPHERE_GRID_SALT_JITTER,
-                0,
+                u32::from(self.uses_radial_rim()),
             ]
             .map(f32::from_bits),
             [
@@ -1472,11 +1480,7 @@ fn render_sphere_grid<E>(
     let relief_abs = relief.abs();
     let (light, half) = SphereGridGrade::lighting();
     let axis_rotation = grade.orientation();
-    let radial_nearest = grade.displace != 0.0
-        && grade.scatter == 0.0
-        && grade.coloring == SphereGridColoring::Crisp
-        && grade.twist_angle == 0.0
-        && grade.rotation.rem_euclid(360.0) == 0.0;
+    let radial_nearest = grade.uses_radial_rim();
 
     for j in 0..rows {
         checkpoint().map_err(SphereGridControlledError::Checkpoint)?;

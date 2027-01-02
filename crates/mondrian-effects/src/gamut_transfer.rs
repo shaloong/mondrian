@@ -184,7 +184,13 @@ impl ResolvedGamutTransfer {
     pub(crate) fn decode_rgb(self, rgb: [f32; 3]) -> [f32; 3] {
         match self {
             Self::Cmt02(gamma) => rgb.map(|value| decode_transfer(value, gamma)),
-            Self::Gamma25 => rgb.map(|value| signed_pow(value, 2.5)),
+            // powf can round x^(5/2) differently across libm implementations.
+            // Preserve the exact f32 square in f64 and round only after the
+            // root factor. A one-ulp deviation survives gamut cancellation.
+            Self::Gamma25 => rgb.map(|value| {
+                let x = f64::from(value);
+                ((x * x * x.abs().sqrt()) as f32).copysign(value)
+            }),
             Self::Acescct => rgb.map(decode_acescct),
             Self::DavinciIntermediate => rgb.map(decode_davinci_intermediate),
             Self::St2084 => rgb.map(decode_st2084),
@@ -214,7 +220,7 @@ impl ResolvedGamutTransfer {
     pub(crate) fn clip_bounds(self) -> (f32, f32) {
         match self {
             Self::Cmt02(_) => (0.0, 1.0),
-            Self::Gamma25 => (signed_pow(0.0, 2.5), signed_pow(1.0, 2.5)),
+            Self::Gamma25 => (0.0, 1.0),
             Self::Acescct => (decode_acescct(0.0), decode_acescct(1.0)),
             Self::DavinciIntermediate => (
                 decode_davinci_intermediate(0.0),

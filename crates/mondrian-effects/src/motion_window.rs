@@ -397,6 +397,13 @@ impl<'a> MotionFilter<'a> {
     pub fn mask_code(self) -> u32 {
         self.layers().mask.map_or(0, |c| c as u32)
     }
+    /// Working-space Y coefficients for mask coverage, independent of motion search weights.
+    pub fn mask_luma(self) -> [f32; 3] {
+        match self {
+            Self::Interpolate(grade) => grade.space.luminance_coefficients(),
+            Self::Blur(_) | Self::Deblur(_) => self.luma(),
+        }
+    }
     fn projection(self, extent: [u32; 2]) -> WarpWindow {
         match self {
             Self::Interpolate(grade) => grade.warp,
@@ -547,6 +554,7 @@ impl<'a> MotionFilter<'a> {
         }
         checkpoint().map_err(Checkpoint)?;
         let warp = self.projection(extent);
+        let mask_luma = self.mask_luma();
         let current = frames[self.picture_index(self.window().current())];
         let mut delta = Vec::new();
         delta.try_reserve_exact(len).map_err(|_| Analysis(FlowError::Allocation))?;
@@ -663,7 +671,7 @@ impl<'a> MotionFilter<'a> {
                             base: crate::motion_blur::associated(current[i]),
                             pictures: [origin, endpoint],
                             mask: masks.map(|(channel, layers)| {
-                                layers.map(|src| channel.coverage(src[i], self.luma()))
+                                layers.map(|src| channel.coverage(src[i], mask_luma))
                             }),
                             end: endpoint[i],
                             origin: matches!(self, Self::Interpolate(_))

@@ -5656,6 +5656,132 @@ fn gpu_composite_layers_materialize_native_video_at_projected_preview_density() 
 }
 
 #[test]
+fn adaptive_native_spatial_preview_preserves_all_stages_and_isolates_the_full_grid() {
+    use mondrian_effects::{
+        compile_reference_render_graph, BrightnessContrastGrade, ChromaticAberrationRemovalGrade,
+        EffectExecutionSessionConfig, EffectFrameExtent, EffectGpuSpatialPass, EffectGpuStage,
+        EffectGraphBuilderState, EffectGraphExecutionBudget, EffectRenderOp, InvertChannels,
+    };
+    use mondrian_playback::PreviewResolutionScale::{Full, Half, Quarter};
+    use mondrian_renderer::{HeterogeneousCpuPrefixBatchGrant, TimelineCompositeScratch};
+    let full = Resolution { width: 3840, height: 2160 };
+    let media = MediaPreviewFrame::from_native(
+        test_native_source_frame(full.width, full.height),
+        full,
+        full,
+        test_preview_semantic_identity(147),
+        mondrian_playback::FramePresentationQuality::Ready,
+        PreviewDecodeExecutionSummary::default(),
+    );
+    let graph = |legacy| {
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::BrightnessContrast {
+            grade: BrightnessContrastGrade::new(10.0, 0.0, legacy).unwrap(),
+        });
+        builder.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(0.75, -0.5, 4., [0.25, 0.5]).unwrap(),
+        });
+        builder.append_unary(EffectRenderOp::Invert {
+            channels: InvertChannels::Rgb,
+            blend_with_original: 0.0,
+        });
+        compile_reference_render_graph(builder.finish()).unwrap()
+    };
+    let affine = graph(false);
+    let clamped = graph(true);
+    let mut scratch = TimelineCompositeScratch::default();
+    for (runtime, canvas_divisor, placement, graph, expected_divisor) in [
+        (Quarter, 4, 0.25, &affine, 4),
+        (Half, 2, 0.5, &affine, 2),
+        (Full, 4, 0.25, &affine, 1),
+        (Quarter, 4, 1.0, &affine, 1),
+        (Quarter, 4, 0.25, &clamped, 1),
+        (Full, 1, 1.0, &affine, 1),
+    ] {
+        let output = Resolution {
+            width: full.width / canvas_divisor,
+            height: full.height / canvas_divisor,
+        };
+        let sampling = ViewerSampling {
+            canvas: mondrian_core::ImageSampling::from_full_raster(
+                mondrian_core::SampleAspectRatio::SQUARE,
+                full,
+                output,
+            )
+            .unwrap(),
+            runtime,
+        };
+        let element = ResolvedPreviewElement::Media {
+            frame: media.clone(),
+            opacity: 0.5,
+            blend_mode: BlendMode::Normal,
+            transform: [placement, 0., 0., 0., placement, 0.],
+            effect_graph: Arc::clone(graph),
+            prepared_effect_route: None,
+            frame_seed: 7,
+        };
+        let PreparedPreviewViewerGpuLayers::Ordinary { layers } =
+            prepare_gpu_composite_layers_with_heterogeneous_effects(
+                &[element],
+                WorkingColorSpace::LinearRec709,
+                sampling,
+                &mut scratch,
+                HeterogeneousCpuPrefixBatchGrant::new(
+                    EffectExecutionSessionConfig::uncached(1 << 20),
+                    EffectGraphExecutionBudget::new(1 << 20, 1 << 20, 1 << 20, 64, 192),
+                    2,
+                    2 << 20,
+                ),
+                &[],
+                EffectFrameExtent::new(output.width, output.height),
+            )
+            .unwrap()
+        else {
+            panic!("expected ordinary native playback")
+        };
+        let Some(ViewerGpuSourceLayer::Media {
+            native_source: Some(source),
+            transform,
+            spatial_plan: Some(plan),
+            ..
+        }) = viewer_gpu_source_layer(&layers[0])
+        else {
+            panic!("expected spatial source")
+        };
+        assert_eq!(source.materialization_width, full.width / expected_divisor);
+        assert_eq!(
+            source.materialization_height,
+            full.height / expected_divisor
+        );
+        assert_eq!(
+            (source.native_frame.width, source.native_frame.height),
+            (full.width, full.height)
+        );
+        let rebased = placement * expected_divisor as f32;
+        assert_eq!(*transform, [rebased, 0., 0., 0., rebased, 0.]);
+        assert!(matches!(plan.pipeline.stages(), [
+            EffectGpuStage::PointOps { .. },
+            EffectGpuStage::Spatial {
+                pass: EffectGpuSpatialPass::ChromaticAberrationRemoval { grade, render_scale }, ..
+            },
+            EffectGpuStage::PointOps { .. }
+        ] if *render_scale == 1.0 / expected_divisor as f32 && grade.lateral() == 0.75));
+    }
+    let key = PreviewOutputKey::new(
+        mondrian_core::SequenceId::new(),
+        960,
+        540,
+        test_preview_semantic_identity(147),
+    );
+    assert_eq!(key.clone().with_playback_scale(Full), key);
+    assert_ne!(key.clone().with_playback_scale(Quarter), key);
+    assert_ne!(
+        key.clone().with_playback_scale(Half),
+        key.with_playback_scale(Quarter)
+    );
+}
+
+#[test]
 fn gpu_composite_layers_keep_native_source_density_for_preview_zoom() {
     let media = MediaPreviewFrame::from_native(
         test_native_source_frame(3840, 2160),
@@ -8669,6 +8795,7 @@ fn cold_activation_keeps_a_held_sample_until_its_last_timeline_use() {
 }
 
 fn assert_cold_activation_cursor_coverage(hold_old_sample: bool) {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (mut state, root) = state_with_sequential_invalid_video_assets();
     let overlay_path = root.join("overlay.mp4");
     std::fs::write(&overlay_path, b"invalid fixture").expect("fixture");
@@ -9224,6 +9351,7 @@ fn resident_persistent_layer_keeps_cold_source_on_the_opposite_session_owner() {
 
 #[test]
 fn cold_source_coverage_reaches_a_fixed_point_without_advancing_transport() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (mut state, root) = state_with_sequential_invalid_video_assets();
     let overlay_path = root.join("overlay.mp4");
     std::fs::write(&overlay_path, b"invalid fixture").expect("fixture");
@@ -9406,7 +9534,22 @@ fn idle_worker_can_prepare_a_cold_source_with_one_remaining_slot() {
 
 #[test]
 fn completed_cold_source_releases_coverage_before_rolling_prefetch() {
-    assert_cold_source_preparation(7, false, true, ColdPreparationContinuation::Advance(51));
+    assert_cold_source_preparation(
+        7,
+        false,
+        true,
+        ColdPreparationContinuation::Advance { frame: 51, invalidate_before_cut: false },
+    );
+}
+
+#[test]
+fn cold_source_rediscovery_inside_the_rolling_window_targets_the_exact_cut() {
+    assert_cold_source_preparation(
+        7,
+        false,
+        true,
+        ColdPreparationContinuation::Advance { frame: 51, invalidate_before_cut: true },
+    );
 }
 
 #[test]
@@ -9421,7 +9564,10 @@ fn later_cold_input_admission_keeps_earlier_worker_coverage() {
 
 enum ColdPreparationContinuation {
     Complete,
-    Advance(i64),
+    Advance {
+        frame: i64,
+        invalidate_before_cut: bool,
+    },
     CancelInFlight,
     OverlapRestart,
 }
@@ -9432,6 +9578,9 @@ fn assert_cold_source_preparation(
     shares_near_worker: bool,
     continuation: ColdPreparationContinuation,
 ) {
+    // Registry changes invalidate semantic plans. Only the rediscovery
+    // case deliberately invalidates this fixture between scheduler turns.
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (mut state, root) = state_with_sequential_invalid_video_assets();
     let mut ids = Vec::new();
     for name in ["third.mp4", "overlay.mp4"] {
@@ -9657,7 +9806,7 @@ fn assert_cold_source_preparation(
         frame
     };
     let mut scheduling_frame = match continuation {
-        ColdPreparationContinuation::Advance(frame) => frame,
+        ColdPreparationContinuation::Advance { frame, .. } => frame,
         _ => 48,
     };
     complete_queued_job(MediaPreviewWorkerLane::Playback);
@@ -9698,7 +9847,7 @@ fn assert_cold_source_preparation(
     complete_queued_job(MediaPreviewWorkerLane::NonPlayback);
     let mut current_guards = Vec::new();
     let mut rolling_keys = Vec::new();
-    if let ColdPreparationContinuation::Advance(frame) = continuation {
+    if let ColdPreparationContinuation::Advance { frame, .. } = continuation {
         // The physically presented picture remains owned while its successor
         // is decoded. Old cold-open coverage must not evict that successor
         // when the independent overlay restart later acquires its real slot.
@@ -9739,7 +9888,33 @@ fn assert_cold_source_preparation(
         );
         current_guards.clear();
         scheduling_frame = cover_shared_cursor_before_cut();
+        let invalidations =
+            service.future_media_window.borrow().diagnostics().identity_invalidations;
+        let invalidate_before_cut = matches!(
+            continuation,
+            ColdPreparationContinuation::Advance { invalidate_before_cut: true, .. }
+        );
+        if invalidate_before_cut {
+            // A new semantic identity retires the memo and its guards, but
+            // physical decode keys and worker placement remain reusable.
+            mondrian_effects::register_effect_definition(mondrian_effects::EffectDefinition::new(
+                "test.cold-source-rediscovery",
+                "Cold source rediscovery",
+                Default::default(),
+                mondrian_effects::EffectColorDomainContract::SCENE_LINEAR,
+            ))
+            .expect("register a new effect between scheduler turns");
+        }
         schedule_media_prefetches_for_state(&service, &state, sequence, scheduling_frame);
+        assert_eq!(
+            service.future_media_window.borrow().diagnostics().identity_invalidations,
+            invalidations + u64::from(invalidate_before_cut)
+        );
+        assert_eq!(
+            service.future_media_window.borrow_mut().cold_activation(94, 214),
+            Some(Some(96)),
+            "the first sample of the new source must own the cold activation"
+        );
         assert!(service.scheduler.has_pending_key(overlay_restart));
         assert_eq!(
             complete_queued_job(MediaPreviewWorkerLane::Playback),
@@ -9846,6 +10021,7 @@ fn cold_preparation_coverage_uses_engine_rate_and_requires_bounded_observations(
 
 #[test]
 fn cold_source_preparation_requires_only_the_remaining_old_source_intervals() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     for near_resident in [false, true] {
         let (mut state, root) = state_with_sequential_invalid_video_assets();
         let mut ids = Vec::new();

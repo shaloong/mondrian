@@ -47,6 +47,7 @@ fn color_context(sequence: &Sequence) -> ProgramColorContext {
 
 #[test]
 fn preview_prepares_nested_programs_under_the_requested_project_color_engine() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let child = solid_sequence("Nested color", Color::from_rgba8(20, 40, 80, 255));
     let mut root = Sequence::new("Preview color owner");
     let time_base = root.time_base();
@@ -96,6 +97,7 @@ fn preview_prepares_nested_programs_under_the_requested_project_color_engine() {
 
 #[test]
 fn preview_clean_plate_materializes_each_reference_as_a_source_local_root() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
     use mondrian_renderer::clean_plate::{
         CleanPlateCaptureGrant, CleanPlateGrid, CleanPlateReductionBackend,
@@ -257,6 +259,7 @@ fn preview_clean_plate_materializes_each_reference_as_a_source_local_root() {
 
 #[test]
 fn preview_clean_plate_consumer_receives_the_frozen_window_in_normal_evaluation() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_, resolution, plan) = clean_plate_preview_plan();
     let result = composite_resolved_preview_working(
         resolution.width,
@@ -282,6 +285,7 @@ fn preview_clean_plate_consumer_receives_the_frozen_window_in_normal_evaluation(
 
 #[test]
 fn preview_clean_plate_routes_the_frozen_plate_to_one_spatial_media_chain() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{EffectGpuSpatialPass, EffectGpuStage};
     use mondrian_renderer::{ViewerGpuExecutionLayer, ViewerGpuSourceLayer};
 
@@ -316,6 +320,7 @@ fn preview_clean_plate_routes_the_frozen_plate_to_one_spatial_media_chain() {
 #[test]
 #[ignore = "real GPU Clean Plate Viewer parity; run independently"]
 fn preview_clean_plate_matches_gpu_through_production_viewer() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     let (sequence, resolution, plan) = clean_plate_preview_plan();
     assert_preview_plan_matches_gpu(plan, sequence, resolution, 1, "Clean Plate");
@@ -372,6 +377,7 @@ fn tracked_foreground(
 
 #[test]
 fn preview_clean_plate_rejects_tracked_foreground_inside_nested_sequence() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     // The rightmost quarter reveals green on both historical references.
     // Full runtime quality still honors the child's own preview scale.
     // A 4-wide child has three red texels and one green texel. In the
@@ -485,6 +491,7 @@ fn preview_plate_plan(
 
 #[test]
 fn preview_clean_plate_dispatches_frozen_media_one_reference_at_a_time() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use crate::app::preview_access_mode::MediaPreviewKey;
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
 
@@ -658,6 +665,7 @@ fn preview_clean_plate_dispatches_frozen_media_one_reference_at_a_time() {
 
 #[test]
 fn preview_clean_plate_streams_more_title_references_than_the_title_cache_can_hold() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::PropertyValue;
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
 
@@ -913,6 +921,7 @@ fn ready_temporal_media_frame(
 
 #[test]
 fn deferred_root_cpu_materialization_does_not_block_uhd_semantics() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = solid_sequence("deferred UHD root", Color::from_rgba8(20, 40, 80, 255));
     sequence.settings.resolution = Resolution { width: 3840, height: 2160 };
     let programs = RefCell::new(PreparedVisualProgramCache::default());
@@ -974,6 +983,7 @@ fn deferred_root_cpu_materialization_does_not_block_uhd_semantics() {
 
 #[test]
 fn solid_plan_is_ui_independent_and_has_mandatory_cache_identity() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let sequence = solid_sequence("root", Color::from_rgba8(20, 40, 80, 255));
     let target = Resolution { width: 64, height: 36 };
@@ -1036,6 +1046,7 @@ fn solid_plan_is_ui_independent_and_has_mandatory_cache_identity() {
 
 #[test]
 fn program_output_only_change_reuses_pre_output_working_cache_identity() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let sequence = solid_sequence("program-output-cache", Color::from_rgba8(30, 60, 90, 255));
     let target = Resolution { width: 64, height: 36 };
@@ -1071,6 +1082,7 @@ fn program_output_only_change_reuses_pre_output_working_cache_identity() {
 
 #[test]
 fn preview_execution_admission_fails_before_media_demand_or_decode() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{
         register_effect_definition, EffectColorDomainContract, EffectDefinition, EffectDeterminism,
         EffectExecutionContract, EffectExecutionModes, EffectGraphTopology, EffectNode,
@@ -1153,6 +1165,7 @@ fn preview_execution_admission_fails_before_media_demand_or_decode() {
 
 #[test]
 fn media_demand_requests_cpu_working_pixels_only_when_exact_gpu_lowering_is_unavailable() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
 
     let target = Resolution { width: 64, height: 36 };
@@ -1211,6 +1224,7 @@ fn media_demand_requests_cpu_working_pixels_only_when_exact_gpu_lowering_is_unav
 
 #[test]
 fn production_preview_routes_authored_fill_matte_to_gpu() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
     use mondrian_effects::{
         EffectType, MaskComponent, MaskEvaluation, MaskShape, PreparedHeterogeneousGpuDispatch,
@@ -1278,6 +1292,7 @@ fn production_preview_routes_authored_fill_matte_to_gpu() {
 
 #[test]
 fn production_timeline_prepares_heterogeneous_route_before_media_materialization() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::WorkingColorSpace;
     use mondrian_effects::{
         register_effect_definition, EffectColorDomainContract, EffectDefinition, EffectDeterminism,
@@ -1361,6 +1376,7 @@ fn production_timeline_prepares_heterogeneous_route_before_media_materialization
 
 #[test]
 fn production_timeline_prepares_procedural_solid_heterogeneous_route_without_media() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{EffectNodeExt, EffectType};
 
     let target = Resolution { width: 64, height: 36 };
@@ -1408,6 +1424,7 @@ fn production_timeline_prepares_procedural_solid_heterogeneous_route_without_med
 
 #[test]
 fn production_timeline_binds_nested_cpu_materialization_to_parent_heterogeneous_route() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{EffectNodeExt, EffectType};
 
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
@@ -1469,6 +1486,7 @@ fn production_timeline_binds_nested_cpu_materialization_to_parent_heterogeneous_
 
 #[test]
 fn nested_child_still_requires_a_complete_cpu_materialization_route() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{EffectNodeExt, EffectType};
 
     let target = Resolution { width: 64, height: 36 };
@@ -1529,6 +1547,7 @@ fn nested_child_still_requires_a_complete_cpu_materialization_route() {
 
 #[test]
 fn ordinary_current_layers_are_admitted_together_before_pending_is_returned() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let mut sequence = Sequence::new("video and static Current batch");
     sequence.settings.resolution = Resolution { width: 2, height: 1 };
@@ -1578,21 +1597,25 @@ fn ordinary_current_layers_are_admitted_together_before_pending_is_returned() {
 
 #[test]
 fn source_readiness_media_never_replays_nested_dsp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_source_readiness_precedes_nested_dsp(ReadinessSource::Media);
 }
 
 #[test]
 fn source_readiness_temporal_media_never_replays_nested_dsp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_source_readiness_precedes_nested_dsp(ReadinessSource::TemporalMedia);
 }
 
 #[test]
 fn source_readiness_title_never_replays_nested_dsp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_source_readiness_precedes_nested_dsp(ReadinessSource::Title);
 }
 
 #[test]
 fn preparation_keeps_ready_media_after_producer_cache_eviction() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     for retain_attempt in [false, true] {
         let mut root = Sequence::new("two-source preparation");
@@ -1698,11 +1721,13 @@ fn preparation_keeps_ready_media_after_producer_cache_eviction() {
 
 #[test]
 fn preparation_keeps_title_pixels_after_producer_cache_eviction() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_preparation_survives_eviction(false);
 }
 
 #[test]
 fn temporal_title_preparation_keeps_exact_history_after_cache_eviction() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_preparation_survives_eviction(true);
 }
 
@@ -1852,6 +1877,7 @@ fn assert_title_preparation_survives_eviction(temporal: bool) {
 
 #[test]
 fn preparation_cannot_renew_cancellation_or_absolute_deadline() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     for renew_deadline in [false, true] {
         let mut root = Sequence::new("canceled preparation");
@@ -1925,6 +1951,7 @@ fn preparation_cannot_renew_cancellation_or_absolute_deadline() {
 
 #[test]
 fn preparation_queries_shared_pending_sources_once_per_retry() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     let mut root = Sequence::new("shared pending input");
     let asset = AssetId::new();
@@ -1982,6 +2009,7 @@ fn preparation_queries_shared_pending_sources_once_per_retry() {
 
 #[test]
 fn source_readiness_admits_the_mixed_batch_and_preserves_retry_or_error() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     let mut root = Sequence::new("mixed readiness batch");
     root.settings.resolution = Resolution { width: 64, height: 32 };
@@ -2264,6 +2292,7 @@ fn assert_source_readiness_precedes_nested_dsp(source_kind: ReadinessSource) {
 
 #[test]
 fn temporal_preview_schedules_the_complete_cross_zero_set_before_publishing() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (sequence, asset_id, clip_id) = temporal_media_sequence();
     let target = sequence.settings.resolution;
     let mut scheduled = Vec::new();
@@ -2333,6 +2362,7 @@ fn temporal_preview_schedules_the_complete_cross_zero_set_before_publishing() {
 
 #[test]
 fn temporal_preview_schedules_and_publishes_finite_lookahead() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = Sequence::new("Preview future temporal media");
     sequence.settings.frame_rate = Rational::new(30, 1);
     sequence.settings.resolution = Resolution { width: 2, height: 1 };
@@ -2407,6 +2437,7 @@ fn temporal_preview_schedules_and_publishes_finite_lookahead() {
 
 #[test]
 fn temporal_preview_cache_identity_is_generation_and_source_complete() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (sequence, _, _) = temporal_media_sequence();
     let target = sequence.settings.resolution;
     let programs = RefCell::new(PreparedVisualProgramCache::default());
@@ -2514,6 +2545,7 @@ fn temporal_preview_cache_identity_is_generation_and_source_complete() {
 
 #[test]
 fn preview_clip_masks_keep_effect_only_inert_and_limit_local_grade() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::automation::PropertyValue;
     use mondrian_core::mask_data::{MaskComponent, MaskEvaluation, MaskParticipation, MaskShape};
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
@@ -2595,6 +2627,7 @@ fn preview_clip_masks_keep_effect_only_inert_and_limit_local_grade() {
 
 #[test]
 fn preview_executes_cross_dissolve_through_shared_working_compositor() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let mut sequence = Sequence::new("preview Cross Dissolve");
     let time_base = sequence.time_base();
@@ -2667,6 +2700,7 @@ fn preview_executes_cross_dissolve_through_shared_working_compositor() {
 
 #[test]
 fn temporal_transition_keeps_both_exact_endpoint_values() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = Sequence::new("temporal Cross Dissolve");
     sequence.settings.frame_rate = Rational::new(30, 1);
     sequence.settings.resolution = Resolution { width: 2, height: 1 };
@@ -2735,6 +2769,7 @@ fn temporal_transition_keeps_both_exact_endpoint_values() {
 
 #[test]
 fn temporal_nested_history_fails_closed_before_zero_and_recurses_when_valid() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let mut child = solid_sequence("temporal child", Color::from_rgba8(32, 96, 224, 255));
     child.settings.frame_rate = Rational::new(30, 1);
@@ -2796,6 +2831,7 @@ fn temporal_nested_history_fails_closed_before_zero_and_recurses_when_valid() {
 
 #[test]
 fn nested_frame_cells_preserve_preview_export_pixels_for_mixed_reverse_and_hold_maps() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_timeline::ClipSourceTimeMap;
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let resolution = Resolution { width: 2, height: 1 };
@@ -2957,6 +2993,7 @@ fn nested_frame_cells_preserve_preview_export_pixels_for_mixed_reverse_and_hold_
 
 #[test]
 fn nested_temporal_preview_and_export_share_prepared_semantics_and_pixels() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let resolution = Resolution { width: 2, height: 1 };
     let frame_rate = Rational::new(30, 1);
@@ -3157,6 +3194,7 @@ fn nested_temporal_preview_and_export_share_prepared_semantics_and_pixels() {
 
 #[test]
 fn nested_sequence_uses_shared_recursion_and_emits_execution_facts() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let child = solid_sequence("child", Color::from_rgba8(48, 120, 220, 255));
     let child_id = child.id;
@@ -3201,6 +3239,7 @@ fn nested_sequence_uses_shared_recursion_and_emits_execution_facts() {
 
 #[test]
 fn nested_sequence_keeps_its_own_canvas_under_shared_runtime_quality() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut child = Sequence::new("child media");
     child.settings.resolution = Resolution { width: 1280, height: 720 };
     child.settings.preview.resolution_scale = 0.5;
@@ -3279,6 +3318,7 @@ fn nested_sequence_keeps_its_own_canvas_under_shared_runtime_quality() {
 
 #[test]
 fn nested_sequence_projects_exact_time_onto_the_child_evaluation_grid() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut child = Sequence::new("30 fps child");
     child.settings.frame_rate = Rational::new(30, 1);
     let asset_id = AssetId::new();
@@ -3325,6 +3365,7 @@ fn nested_sequence_projects_exact_time_onto_the_child_evaluation_grid() {
 
 #[test]
 fn nested_cpu_composition_requests_working_media_without_changing_root_gpu_candidate() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut child = Sequence::new("CPU materialized child");
     child.settings.frame_rate = Rational::FPS_30;
     child.settings.resolution = Resolution { width: 224, height: 144 };
@@ -3389,6 +3430,7 @@ fn nested_cpu_composition_requests_working_media_without_changing_root_gpu_candi
 
 #[test]
 fn media_pending_and_unavailable_are_distinct_terminal_shapes() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = Sequence::new("media");
     let asset_id = AssetId::new();
     let time_base = sequence.time_base();
@@ -3435,6 +3477,7 @@ fn media_pending_and_unavailable_are_distinct_terminal_shapes() {
 
 #[test]
 fn missing_nested_sequence_is_explicitly_unavailable() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut parent = Sequence::new("parent");
     let time_base = parent.time_base();
     let missing_id = SequenceId::new();
@@ -3474,6 +3517,7 @@ fn missing_nested_sequence_is_explicitly_unavailable() {
 
 #[test]
 fn empty_nested_sequence_is_transparent_instead_of_blocking_parent_output() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let child = Sequence::new("empty-child");
     let mut parent = Sequence::new("parent");
     let time_base = parent.time_base();
@@ -3507,6 +3551,7 @@ fn empty_nested_sequence_is_transparent_instead_of_blocking_parent_output() {
 
 #[test]
 fn temporal_title_preview_and_export_share_exact_glyph_pixels() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::automation::PropertyHost;
     use mondrian_core::{BasicTitle, Keyframe, PropertyMutation, PropertyValue};
     ensure_mondrian_default_ocio_loaded().unwrap();
@@ -3633,6 +3678,7 @@ fn temporal_title_preview_and_export_share_exact_glyph_pixels() {
 
 #[test]
 fn basic_title_enters_the_shared_working_linear_preview_path() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let mut sequence = Sequence::new("Basic Title");
     sequence.settings.resolution = Resolution { width: 640, height: 360 };
@@ -3692,30 +3738,35 @@ fn basic_title_enters_the_shared_working_linear_preview_path() {
 #[test]
 #[ignore = "real GPU Preview decorated Basic Title parity; run independently"]
 fn decorated_basic_title_matches_cpu_through_production_preview() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_matches_cpu_through_production_preview(BasicTitleContentKind::Text);
 }
 
 #[test]
 #[ignore = "real GPU Preview Timecode Title parity; run independently"]
 fn timecode_title_matches_cpu_through_production_preview() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_matches_cpu_through_production_preview(BasicTitleContentKind::Timecode);
 }
 
 #[test]
 #[ignore = "real GPU Preview Numbers Title parity; run independently"]
 fn numbers_title_matches_cpu_through_production_preview() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_matches_cpu_through_production_preview(BasicTitleContentKind::Numbers);
 }
 
 #[test]
 #[ignore = "real GPU Preview Clip Info Title parity; run independently"]
 fn clip_info_title_matches_cpu_through_production_preview() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_matches_cpu_through_production_preview(BasicTitleContentKind::ClipInfo);
 }
 
 #[test]
 #[ignore = "real GPU Preview metadata burn-in parity; run independently"]
 fn metadata_burn_in_matches_cpu_through_production_preview() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     assert_title_matches_cpu_through_production_preview(BasicTitleContentKind::MetadataBurnIn);
 }
 
@@ -4125,6 +4176,7 @@ fn assert_preview_plan_matches_gpu(
 
 #[test]
 fn nested_sequence_propagates_non_reusable_inner_execution_semantics() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let target = Resolution { width: 1, height: 1 };
     let asset_id = AssetId::new();
@@ -4196,6 +4248,7 @@ fn nested_sequence_propagates_non_reusable_inner_execution_semantics() {
 
 #[test]
 fn nested_child_source_change_rotates_root_render_cache_identity() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let target = Resolution { width: 1, height: 1 };
     let asset_id = AssetId::new();
@@ -4351,6 +4404,7 @@ pub(crate) fn unit_scale_test_effect() -> mondrian_effects::EffectNode {
 
 #[test]
 fn original_unit_temporal_graph_preserves_native_domain_and_refuses_reduced_sampling() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = Sequence::new("Unit temporal source domain");
     let tb = sequence.time_base();
     let mut clip = Clip::new(AssetId::new(), tt(0, tb), tt(24, tb)).unwrap();
@@ -4452,6 +4506,7 @@ fn original_unit_temporal_graph_preserves_native_domain_and_refuses_reduced_samp
 
 #[test]
 fn unit_and_any_clip_demands_keep_independent_source_requirements() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = Sequence::new("independent Clip grids");
     let tb = sequence.time_base();
     let mut unit = Clip::new(AssetId::new(), tt(0, tb), tt(24, tb)).unwrap();
@@ -4491,6 +4546,7 @@ fn unit_and_any_clip_demands_keep_independent_source_requirements() {
 
 #[test]
 fn full_odd_media_effect_and_mask_execute_before_small_canvas_spatial_join() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_effects::{MaskComponent, MaskEvaluation, MaskShape};
     use mondrian_media::{
         DecodedVideoRangeContract, PreviewDecodeAccessMode, PreviewDecodeOutcome,
@@ -4644,6 +4700,7 @@ fn full_odd_media_effect_and_mask_execute_before_small_canvas_spatial_join() {
 
 #[test]
 fn disabled_unit_provider_keeps_any_media_demand() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let mut sequence = Sequence::new("disabled Unit");
     let tb = sequence.time_base();
     let mut clip = Clip::new(AssetId::new(), tt(0, tb), tt(24, tb)).unwrap();

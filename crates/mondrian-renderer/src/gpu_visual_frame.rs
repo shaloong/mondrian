@@ -1304,6 +1304,21 @@ pub(crate) fn estimate_visual_spatial_plan(
     width: u32,
     height: u32,
 ) -> Result<GpuVisualFrameActiveTextureDemand, GpuVisualFrameActiveWorkingSetEstimateError> {
+    estimate_segment_spatial_plan(spatial, width, height, None)
+}
+
+/// Destinations already charged to one ordered compositor segment, by grid.
+#[derive(Default)]
+pub(crate) struct SegmentSpatialOutputs(
+    std::collections::HashMap<mondrian_effects::EffectFrameExtent, u64>,
+);
+
+pub(crate) fn estimate_segment_spatial_plan(
+    spatial: &GpuVisualSpatialPlan,
+    width: u32,
+    height: u32,
+    segment: Option<&mut SegmentSpatialOutputs>,
+) -> Result<GpuVisualFrameActiveTextureDemand, GpuVisualFrameActiveWorkingSetEstimateError> {
     if spatial.pipeline.processing_domain() != EffectColorDomain::SceneLinearRgb {
         return Err(GpuVisualFrameActiveWorkingSetEstimateError::UnsupportedSpatialDomain);
     }
@@ -1322,7 +1337,18 @@ pub(crate) fn estimate_visual_spatial_plan(
         .scratch_texture_demand()
         .ok_or(GpuVisualFrameActiveWorkingSetEstimateError::ArithmeticOverflow { stage })?;
     let mut demand = GpuVisualFrameActiveTextureDemand { bytes: plan.scratch_bytes, textures };
-    demand.checked_add(plan.stage_outputs, stage)?;
+    let outputs = if let Some(segment) = segment
+        && let Some(extent) = plan.alternating_output_extent()
+    {
+        let resident = segment.0.entry(extent).or_default();
+        let required = plan.stage_outputs.textures.min(2);
+        let additional = required.saturating_sub(*resident);
+        *resident = (*resident).max(required);
+        repeated_texture_demand(extent.width(), extent.height(), additional, stage)?
+    } else {
+        plan.stage_outputs
+    };
+    demand.checked_add(outputs, stage)?;
     let mut uploads = std::collections::HashSet::new();
     let mut transparent = std::collections::HashSet::new();
     for input in &spatial.auxiliary {

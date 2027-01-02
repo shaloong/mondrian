@@ -21,8 +21,8 @@
 //! it again. This clamp domain is a Mondrian clean-room product contract, not
 //! a measured Resolve clip domain. The Stage A/B1 log/PQ/HLG scalar curves are
 //! evaluated in f64 for reference accuracy and rounded back to f32 samples;
-//! the pixel pipeline, matrices and op storage stay f32 (Gamma 2.5 reuses the
-//! f32 signed power helper).
+//! the pixel pipeline, matrices and op storage stay f32. Gamma 2.5 decodes
+//! using a signed square times a square root with an f64 intermediate.
 
 use std::hash::{Hash, Hasher};
 

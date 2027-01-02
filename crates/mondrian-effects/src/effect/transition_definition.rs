@@ -98,12 +98,13 @@ impl EffectDefinition {
 /// browsers. Clip effect lists intentionally retain their separate family.
 /// This query never instantiates author properties or native processors.
 pub fn video_transition_library_definitions() -> Vec<Arc<EffectDefinition>> {
-    let registry = effect_registry().read().unwrap_or_else(|error| error.into_inner());
-    let mut definitions = registry
-        .values()
-        .filter(|definition| definition.supports_video_transition_evaluation())
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut definitions = with_definitions(|registry| {
+        registry
+            .values()
+            .filter(|definition| definition.supports_video_transition_evaluation())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
     definitions.sort_by(|left, right| {
         left.display_name()
             .cmp(right.display_name())

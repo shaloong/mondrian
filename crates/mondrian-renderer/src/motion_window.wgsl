@@ -1,9 +1,10 @@
 struct Exposure {
     flags:vec4u, // phase or axis count, branch bit, initialize, commit
-    color:vec4f, // luminance and sample count or gain
+    color:vec4f, // motion guide weights and sample count or gain
     phases:array<vec4f,4>, // shutter times or inverse-model thresholds
     bounds:vec4u, // pixel-center window [left,top,right,bottom)
     warp:vec4u, // tolerance squared (f32), one-sided, nearest, flow display
+    mask_luma:vec4f, // working-space Y row, padded to match the host controls
 }
 @group(0) @binding(0) var center_frame:texture_2d<f32>;
 @group(0) @binding(1) var origin_frame:texture_2d<f32>;

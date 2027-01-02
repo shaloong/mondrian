@@ -56,7 +56,7 @@ pub enum GpuSpatialStagePlan {
         /// Fused operations in graph order.
         operations: Vec<EffectGpuPointOp>,
     },
-    /// One spatial kernel expanded into `scratch_textures` texture passes.
+    /// One spatial kernel with independently budgeted draws and temporary planes.
     Spatial {
         /// Kernel to record.
         pass: EffectGpuSpatialPass,
@@ -104,7 +104,7 @@ impl GpuSpatialStagePlan {
 pub struct GpuSpatialChainPlan {
     /// Stages in lowering order; the driver must execute them as written.
     pub stages: Vec<GpuSpatialStagePlan>,
-    /// Total spatial texture passes across every spatial stage.
+    /// Total spatial draw passes across every spatial stage.
     pub spatial_passes: u32,
     /// Number of standalone point stages.
     pub point_stages: u32,
@@ -137,6 +137,33 @@ pub struct GpuSpatialChainPlan {
 }
 
 impl GpuSpatialChainPlan {
+    /// A linear, full-raster chain can alternate its destinations. The previous
+    /// layer has already sampled its last destination when the next layer starts.
+    /// Keep private planes, skipped stages and changes of grid or usage out.
+    pub(crate) fn alternating_output_extent(&self) -> Option<EffectFrameExtent> {
+        let extent = self.output_bounds.extent();
+        (self.stage_outputs.textures == self.stages.len() as u64
+            && self.mask_path_strokes.is_empty()
+            && self.particle_systems.is_empty()
+            && self.paint_packets.is_empty()
+            && self.stages.iter().all(|stage| match stage {
+                GpuSpatialStagePlan::PointOps { .. } => true,
+                GpuSpatialStagePlan::Spatial {
+                    input_bounds,
+                    output_extent,
+                    scratch_textures,
+                    pass,
+                    ..
+                } => {
+                    *scratch_textures == 1
+                        && input_bounds.extent() == extent
+                        && *output_extent == extent
+                        && !EffectSpatialGpu::requires_storage_output(pass)
+                }
+            }))
+        .then_some(extent)
+    }
+
     /// Pooled images across raster sizes plus private intermediate textures.
     pub(crate) fn scratch_texture_demand(&self) -> Option<u64> {
         self.scratch_textures
@@ -253,7 +280,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut pixel_burst_packets = HashMap::new();
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
-    let mut largest_pass_count = 0_u32;
+    let mut largest_plane_count = 0_u32;
     let mut single_plane_working_set = 0_u64;
     let mut direct_scratch_textures = 0_u64;
     let mut retain_planes = |count: u64| {
@@ -1114,19 +1141,6 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                                     workspace.table_output(output);
                                 }
                             }
-                            // The inner/outer key's draw count is authored (2 to
-                            // 5) while the texture-pass count only sizes the
-                            // ping-pong pool, so the diagnostic budget must
-                            // price the real draws.
-                            if let EffectGpuSpatialPass::InnerOuterKey { grade } = pass {
-                                minimum_draw_passes = grade.draw_pass_count();
-                            }
-                            if matches!(pass, EffectGpuSpatialPass::UnsharpMask { gain, .. } if *gain > 0.0)
-                            {
-                                minimum_draw_passes = 2
-                                    * mondrian_effects::unsharp_mask::UNSHARP_MASK_BLUR_ITERATIONS
-                                    + 1;
-                            }
                             passes
                         }
                         Err(EffectSpatialGpuError::UnsupportedPass(name)) => {
@@ -1146,12 +1160,34 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                 // Stop retaining geometry and private planes as soon as
                 // their subtotal alone is known to exceed the chain limit.
                 workspace.remaining(0)?;
-                let draw_passes = passes.max(minimum_draw_passes);
+                // Draw cost is independent of how often a kernel reuses a plane.
+                // Some kernels can even leave a reserved plane untouched.
+                let draw_passes = match pass {
+                    EffectGpuSpatialPass::Glow { grade } => {
+                        2 + grade.dimensions().axis_count() * mondrian_effects::GLOW_BLUR_ITERATIONS
+                    }
+                    EffectGpuSpatialPass::ScreenKeyer { grade } => {
+                        2 + 2
+                            * (u32::from(grade.preblur() > 0.0)
+                                + u32::from(grade.shrink_radius() > 0)
+                                + u32::from(grade.edge_feather() > 0.0))
+                    }
+                    EffectGpuSpatialPass::MatteRefine { grade } => grade.pass_count(),
+                    EffectGpuSpatialPass::Choker { .. } => 3,
+                    EffectGpuSpatialPass::KeyCleaner { grade } => {
+                        3 + u32::from(grade.chatter_pixels() > 0)
+                    }
+                    EffectGpuSpatialPass::InnerOuterKey { grade } => grade.draw_pass_count(),
+                    EffectGpuSpatialPass::UnsharpMask { gain, .. } if *gain > 0.0 => {
+                        2 * mondrian_effects::unsharp_mask::UNSHARP_MASK_BLUR_ITERATIONS + 1
+                    }
+                    _ => passes.max(minimum_draw_passes),
+                };
                 let draw_pixels = exact_draw_pixels.unwrap_or_else(|| {
                     u64::from(output.width()) * u64::from(output.height()) * u64::from(draw_passes)
                 });
                 spatial_passes = spatial_passes.saturating_add(draw_passes);
-                largest_pass_count = largest_pass_count.max(passes);
+                largest_plane_count = largest_plane_count.max(passes);
                 if let EffectGpuSpatialPass::FilmGrain { origin, .. } = &mut resolved {
                     // Keep the lattice fixed when an earlier stage expands
                     // the allocation beyond the original image.
@@ -1175,10 +1211,10 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     }
 
     // A nonempty pool needs one extra plane to avoid aliasing.
-    let scratch_textures = if !needs_spatial_pool(largest_pass_count) {
+    let scratch_textures = if !needs_spatial_pool(largest_plane_count) {
         0
     } else {
-        usize::try_from(largest_pass_count).unwrap_or(usize::MAX).saturating_add(1)
+        usize::try_from(largest_plane_count).unwrap_or(usize::MAX).saturating_add(1)
     };
     let pixels = scratch_extents.iter().fold(0u64, |pixels, extent| {
         pixels.saturating_add(u64::from(extent.width()) * u64::from(extent.height()))
@@ -1278,8 +1314,23 @@ impl GpuSpatialScratchPool {
         height: u32,
         count: u32,
     ) -> Vec<wgpu::Texture> {
+        self.try_acquire_with(width, height, count, || {
+            Ok::<_, std::convert::Infallible>(create_spatial_scratch(device, width, height))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Reuse planes within this pool's lifetime. A frame-scoped owner can
+    /// allocate through its table while keeping the same pre-growth eviction.
+    pub(crate) fn try_acquire_with<E>(
+        &mut self,
+        width: u32,
+        height: u32,
+        count: u32,
+        mut allocate: impl FnMut() -> Result<wgpu::Texture, E>,
+    ) -> Result<Vec<wgpu::Texture>, E> {
         if count == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let key = (width, height);
         let wanted = count as usize;
@@ -1287,27 +1338,26 @@ impl GpuSpatialScratchPool {
         if bytes.saturating_mul(u64::from(count)) > self.budget_bytes {
             // An explicit retention grant may be smaller than a legal working
             // set. Return transient handles without evicting unrelated hot entries.
-            return (0..count).map(|_| create_spatial_scratch(device, width, height)).collect();
+            return (0..count).map(|_| allocate()).collect();
         }
         let held = self.entries.get(&key).map_or(0, |entry| entry.textures.len());
         let growth = bytes * wanted.saturating_sub(held) as u64;
         // Release stale handles before allocating at the new resolution.
         self.make_room(key, growth);
+        // A failed frame-table allocation must leave the cached extent and
+        // retained-byte accounting in agreement.
+        let additional = (held..wanted).map(|_| allocate()).collect::<Result<Vec<_>, E>>()?;
         let tick = self.next_tick();
         let entry = self
             .entries
             .entry(key)
             .or_insert_with(|| GpuSpatialScratchExtent { textures: Vec::new(), last_used: tick });
         entry.last_used = tick;
-        if wanted > held {
-            entry
-                .textures
-                .resize_with(wanted, || create_spatial_scratch(device, width, height));
-        }
+        entry.textures.extend(additional);
         let planes = entry.textures[..wanted].to_vec();
         self.retained_bytes += growth;
         self.observe_peak();
-        planes
+        Ok(planes)
     }
 
     /// Current retained-texture evidence.

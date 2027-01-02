@@ -260,7 +260,9 @@ impl PreparedTimelinePreviewEffectRoutes {
             } else if scratch.get_or_lower_effect_gpu_plan(graph).is_ok()
                 || (source != TimelinePreviewEffectSource::CompositedAccumulator
                     && matches!(scratch.get_or_lower_effect_gpu_route(graph),
-                        Ok(GpuRoute::Spatial(pipeline)) if pipeline.requires_image_sampling()))
+                        Ok(GpuRoute::Spatial(pipeline)) if pipeline.requires_image_sampling()
+                            || (source == TimelinePreviewEffectSource::MediaCpuWorkingFrame
+                                && admits_native_spatial_input(&pipeline, node_extent, scratch))))
             {
                 PreparedTimelinePreviewEffectRoute::Gpu
             } else if let Some(extent) =
@@ -422,6 +424,39 @@ pub enum TimelinePreviewEffectRouteError {
     },
 }
 
+// Freeze the media carrier before decode. A complete direct GPU chain does
+// not need CPU pixels merely because its kernels have no sampling overrides.
+// The Viewer still admits the exact source grid and active frame grant.
+fn admits_native_spatial_input(
+    pipeline: &mondrian_effects::CompiledEffectGpuPipeline,
+    extent: EffectFrameExtent,
+    scratch: &mut TimelineCompositeScratch,
+) -> bool {
+    if pipeline.processing_domain() != mondrian_effects::EffectColorDomain::SceneLinearRgb
+        || pipeline.requires_scene_projection()
+        // Avoid constructing private workspaces (e.g. geometry packets)
+        // during carrier selection. Only single-plane draws qualify here.
+        || pipeline.stages().iter().any(|stage| {
+            matches!(stage, mondrian_effects::EffectGpuStage::Spatial { pass, .. }
+                if !matches!(crate::spatial_pass_gpu::EffectSpatialGpu::texture_pass_count(pass), Ok(1)))
+        })
+    {
+        return false;
+    }
+    let (width, height) = (extent.width(), extent.height());
+    crate::gpu_spatial_chain_plan(pipeline, width, height).is_ok_and(|plan| {
+        plan.alternating_output_extent().is_some()
+            && crate::choose_spatial_chain(
+                &plan,
+                width,
+                height,
+                true,
+                scratch.spatial_chain_preference(),
+            )
+            .use_gpu
+    })
+}
+
 fn visit_plan_graphs(
     plan: &TimelineRenderPlan,
     visitor: &mut impl FnMut(
@@ -525,6 +560,62 @@ fn visit_transition_graph(
 mod source_materialization_tests {
     use super::*;
     use crate::timeline_composite::source_materialization_tests::{source_graph, source_plan};
+
+    #[test]
+    fn direct_media_chain_keeps_native_decode_unless_cpu_is_requested() {
+        use mondrian_effects::{
+            compile_reference_render_graph, ChromaticAberrationRemovalGrade,
+            EffectGraphBuilderState, EffectRenderOp,
+        };
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ChromaticAberrationRemoval {
+            grade: ChromaticAberrationRemovalGrade::new(0.75, 0., 1., [0.5, 0.5]).unwrap(),
+        });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let mut plan = source_plan(graph.clone());
+        let crate::TimelineRenderPlanElement::SolidColor(layer) = &plan.elements[0] else {
+            panic!("solid source plan")
+        };
+        let placement = layer.placement;
+        plan.elements[0] = crate::TimelineRenderPlanElement::Media(crate::TimelineMediaPlan {
+            placement,
+            asset_id: mondrian_core::AssetId::new(),
+            analysis: None,
+            color_space_override: None,
+            pixel_aspect_ratio_override: None,
+            field_order_override: None,
+            alpha_interpretation: Default::default(),
+            frame_rate_override: None,
+            source_sample: mondrian_core::SourceSampleTarget::covering(
+                mondrian_core::TimelineTime::ZERO,
+            ),
+            opacity: 1.0,
+            blend_mode: mondrian_core::types::BlendMode::Normal,
+            transform: [1., 0., 0., 0., 1., 0.],
+            effect_graph: graph.clone(),
+            frame_seed: 0,
+            auto_tone_map: false,
+        });
+        for (preference, cpu) in [
+            (crate::SpatialChainPreference::Auto, false),
+            (crate::SpatialChainPreference::ForceCpu, true),
+        ] {
+            let mut scratch = TimelineCompositeScratch::default();
+            scratch.set_spatial_chain_preference(preference);
+            let routes = PreparedTimelinePreviewEffectRoutes::prepare(
+                &plan,
+                EffectFrameExtent::new(1920, 1080),
+                EffectGraphExecutionBudget::new(0, 0, 0, 0, 0),
+                &mut scratch,
+                |_| None,
+            )
+            .unwrap();
+            assert_eq!(
+                routes.route_for(placement, &graph).unwrap().requires_cpu_working_frame(),
+                cpu
+            );
+        }
+    }
 
     #[test]
     fn preview_smear_route_does_not_require_cpu_prefix_allocation() {

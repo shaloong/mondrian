@@ -9,6 +9,9 @@ fn round32(x: f32) -> f32 {
     return bitcast<f32>(select(bits, 0x7fc00000u, (bits & 0x7fffffffu) > 0x7f800000u));
 }
 
+// Keep residuals observable at binary32 precision. Reassociation on DX12
+// can erase a low term, shifting a gamut transfer by one ULP before an
+// inverse matrix amplifies the error near black.
 // The two terms are ordered by magnitude for FastTwoSum.
 fn sum(a: f32, b: f32) -> Pair {
     let larger = abs(a) >= abs(b);
@@ -19,7 +22,7 @@ fn sum(a: f32, b: f32) -> Pair {
 
 fn add_pair(a: Pair, b: Pair) -> Pair {
     let s = sum(a.x, b.x);
-    return sum(s.x, s.y + (a.y + b.y));
+    return sum(s.x, round32(s.y + round32(a.y + b.y)));
 }
 
 // Split significands into non-overlapping 12-bit halves. This decomposition
@@ -31,19 +34,22 @@ fn product(a: f32, b: f32) -> Pair {
     let al = a - ah;
     let bl = b - bh;
     let e = round32(ah * bh - p);
-    return Pair(p, ((e + ah * bl) + al * bh) + al * bl);
+    let f = round32(e + round32(ah * bl));
+    let g = round32(f + round32(al * bh));
+    return Pair(p, round32(g + round32(al * bl)));
 }
 
 fn mul_pair(a: Pair, b: Pair) -> Pair {
     let p = product(a.x, b.x);
-    return sum(p.x, p.y + (a.x * b.y + a.y * b.x));
+    return sum(p.x, round32(p.y + round32(a.x * b.y + a.y * b.x)));
 }
 
 fn div_pair(a: Pair, b: Pair) -> Pair {
     let q = round32(a.x / b.x);
     let p = product(q, b.x);
-    let r = (a.x - p.x) + ((a.y - p.y) - q * b.y);
-    return sum(q, round32(r) / b.x);
+    let residual = round32(round32(a.y - p.y) - round32(q * b.y));
+    let r = round32(round32(a.x - p.x) + residual);
+    return sum(q, round32(r / b.x));
 }
 
 

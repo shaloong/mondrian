@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn prepared_source_work_keeps_other_clip_recipes_across_closure_frames() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     ensure_mondrian_default_ocio_loaded().unwrap();
     let resolution = Resolution { width: 1, height: 1 };
     let fps = Rational::new(16, 1);

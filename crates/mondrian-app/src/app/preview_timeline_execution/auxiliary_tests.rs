@@ -205,6 +205,7 @@ pub(crate) fn resolve_auxiliary_fixture(
 
 #[test]
 fn auxiliary_asset_host_binding_reaches_cpu_on_the_actual_primary_grid() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let sequence = auxiliary_matte_sequence(asset.id);
     let context = sequence
@@ -276,6 +277,7 @@ fn auxiliary_asset_host_binding_reaches_cpu_on_the_actual_primary_grid() {
 
 #[test]
 fn preview_time_displacement_samples_the_prefix_without_materializing_its_span() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{Keyframe, PropertyValue, TimelineTime, VisualSourceRetime};
     use mondrian_effects::{instantiate_effect_node, EffectType};
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
@@ -338,6 +340,7 @@ fn preview_time_displacement_samples_the_prefix_without_materializing_its_span()
 
 #[test]
 fn preview_channel_combiner_reads_the_selected_source_on_the_actual_grid() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{PropertyValue, VisualSourceReference};
     use mondrian_effects::{instantiate_effect_node, EffectType};
 
@@ -381,6 +384,7 @@ fn preview_channel_combiner_reads_the_selected_source_on_the_actual_grid() {
 
 #[test]
 fn preview_displacement_map_projects_the_expanded_output_to_the_original_layer() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use crate::app::preview_auxiliary::prepare_viewer_auxiliary_rasters;
     use crate::app::preview_viewer_plan::{
         prepare_gpu_composite_layers_with_heterogeneous_effects, PreparedPreviewViewerGpuLayers,
@@ -472,6 +476,7 @@ fn preview_displacement_map_projects_the_expanded_output_to_the_original_layer()
 
 #[test]
 fn two_auxiliary_slots_share_one_registered_asset_plane_and_working_charge() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use crate::app::preview_auxiliary::{
         prepare_auxiliary_rasters, resolved_auxiliary_working_bytes,
     };
@@ -526,6 +531,7 @@ fn two_auxiliary_slots_share_one_registered_asset_plane_and_working_charge() {
 
 #[test]
 fn auxiliary_host_pixels_require_a_shared_residency_charge_that_retires_with_the_owner() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use crate::app::preview_auxiliary::{
         reserve_auxiliary_working_set, resolved_auxiliary_working_bytes,
         validate_auxiliary_working_reservation,
@@ -564,6 +570,7 @@ fn auxiliary_host_pixels_require_a_shared_residency_charge_that_retires_with_the
 
 #[test]
 fn auxiliary_nested_work_reuses_its_reservation_and_keeps_it_until_execution_retires() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use crate::app::preview_frame_store::{
         PreviewFrameStoreAdapter, PreviewFrameStoreAdapterConfig,
     };
@@ -685,6 +692,7 @@ fn auxiliary_nested_work_reuses_its_reservation_and_keeps_it_until_execution_ret
 
 #[test]
 fn auxiliary_viewer_and_persistent_cache_identities_include_source_address_and_revision() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     use mondrian_core::{PropertyValue, VisualSourceReference, VisualSourceRetime};
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let (_other_root, other) = asset_fixture(Some(Duration::from_secs(2)));
@@ -724,6 +732,7 @@ fn auxiliary_viewer_and_persistent_cache_identities_include_source_address_and_r
 
 #[test]
 fn auxiliary_prefetch_retains_intents_validates_transparency_and_coalesces_decode() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let intent = request(
         &asset,
@@ -768,6 +777,7 @@ fn auxiliary_prefetch_retains_intents_validates_transparency_and_coalesces_decod
 
 #[test]
 fn auxiliary_source_wave_reuses_ready_only_while_the_complete_source_key_matches() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let intent = request(
         &asset,
@@ -848,6 +858,7 @@ fn auxiliary_source_wave_reuses_ready_only_while_the_complete_source_key_matches
 
 #[test]
 fn auxiliary_transparent_plan_never_decodes_but_still_revalidates_on_retry() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let intent = request(
         &asset,
@@ -889,6 +900,7 @@ fn auxiliary_transparent_plan_never_decodes_but_still_revalidates_on_retry() {
 
 #[test]
 fn auxiliary_revision_races_and_approximate_frames_cannot_enter_dsp() {
+    let _registry = mondrian_effects::effect::isolated_effect_registry();
     let (_root, asset) = asset_fixture(Some(Duration::from_secs(2)));
     let intent = request(
         &asset,

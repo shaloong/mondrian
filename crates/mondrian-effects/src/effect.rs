@@ -4280,85 +4280,14 @@ impl EffectDefinition {
     }
 }
 
-const BUILTIN_EFFECT_DEFINITION_REVISION: u64 = 1;
-
-/// Global effect definition registry. Entries are retained until process exit;
-/// replacing a definition advances its registry revision. This registry does
-/// not implement the future Extension installation or unload lifecycle.
-fn effect_registry() -> &'static RwLock<HashMap<String, Arc<EffectDefinition>>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<String, Arc<EffectDefinition>>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        let mut definitions = HashMap::new();
-        for effect_type in EffectType::BUILTINS {
-            let mut definition = builtin_effect_definition(effect_type.clone());
-            definition.definition_registry_revision = BUILTIN_EFFECT_DEFINITION_REVISION;
-            definition
-                .validate()
-                .unwrap_or_else(|error| panic!("invalid built-in effect definition: {error}"));
-            definitions.insert(definition.key.clone(), Arc::new(definition));
-        }
-        RwLock::new(definitions)
-    })
-}
-
-fn effect_registry_revision_counter() -> &'static AtomicU64 {
-    static REVISION: AtomicU64 = AtomicU64::new(BUILTIN_EFFECT_DEFINITION_REVISION);
-    &REVISION
-}
-
-/// Process-local revision of the effect definition registry.
-///
-/// Prepared-program cache identity includes this value so replacing any effect
-/// definition conservatively invalidates previously bound code and resources.
-pub fn effect_registry_revision() -> u64 {
-    effect_registry_revision_counter().load(Ordering::Acquire)
-}
-
-pub fn register_effect_definition(
-    definition: EffectDefinition,
-) -> Result<(), EffectDefinitionError> {
-    publish_effect_definition(definition, true).map(|_| ())
-}
-
-/// Discover an installed definition without replacing an existing owner of
-/// the same key or advancing its registry revision.
-pub fn register_effect_definition_if_absent(
-    definition: EffectDefinition,
-) -> Result<bool, EffectDefinitionError> {
-    publish_effect_definition(definition, false)
-}
-
-fn publish_effect_definition(
-    mut definition: EffectDefinition,
-    replace_existing: bool,
-) -> Result<bool, EffectDefinitionError> {
-    definition.validate()?;
-    let key = definition.key.clone();
-    let mut registry = effect_registry().write().unwrap_or_else(|e| e.into_inner());
-    if !replace_existing && registry.contains_key(&key) {
-        return Ok(false);
-    }
-    let previous_revision = effect_registry_revision_counter()
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
-            revision.checked_add(1)
-        })
-        .map_err(|_| EffectDefinitionError::RegistryRevisionExhausted)?;
-    definition.definition_registry_revision = previous_revision + 1;
-    if let Some(EffectEvaluatorFactory::Transition(factory)) = &mut definition.evaluator_factory {
-        factory.revision = NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel);
-    }
-    registry.insert(key, Arc::new(definition));
-    Ok(true)
-}
-
-pub fn effect_definition(effect_type: &EffectType) -> Option<Arc<EffectDefinition>> {
-    effect_definition_by_key(effect_type.as_key())
-}
-
-/// Resolve the original definition without assigning a Clip EffectType family.
-pub fn effect_definition_by_key(key: &str) -> Option<Arc<EffectDefinition>> {
-    effect_registry().read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
-}
+mod registry;
+#[cfg(any(test, feature = "test-support"))]
+pub use registry::isolated_effect_registry;
+pub use registry::{
+    effect_definition, effect_definition_by_key, effect_registry_revision,
+    register_effect_definition, register_effect_definition_if_absent,
+};
+use registry::{with_definitions, BUILTIN_EFFECT_DEFINITION_REVISION};
 
 /// Instantiate one Effect author node from the current registered definition.
 ///
@@ -4406,12 +4335,13 @@ fn instantiate_effect_node_in_project(
 }
 
 pub fn effect_library_types() -> Vec<EffectType> {
-    let registry = effect_registry().read().unwrap_or_else(|e| e.into_inner());
-    let mut effects = registry
-        .values()
-        .filter(|definition| definition.supports_visual_evaluation())
-        .map(|definition| EffectType::from_key(definition.key()))
-        .collect::<Vec<_>>();
+    let mut effects = with_definitions(|registry| {
+        registry
+            .values()
+            .filter(|definition| definition.supports_visual_evaluation())
+            .map(|definition| EffectType::from_key(definition.key()))
+            .collect::<Vec<_>>()
+    });
     effects.sort_by(|a, b| a.display_name().cmp(b.display_name()));
     effects
 }
@@ -4426,23 +4356,24 @@ pub struct EffectCategoryNode {
 
 /// Build a hierarchical category tree from all registered effects.
 pub fn effect_category_tree() -> Vec<EffectCategoryNode> {
-    let registry = effect_registry().read().unwrap_or_else(|e| e.into_inner());
     let mut roots: Vec<EffectCategoryNode> = Vec::new();
 
-    for definition in registry.values() {
-        if !definition.supports_visual_evaluation() {
-            continue;
-        }
-        let effect_type = EffectType::from_key(definition.key());
-        let path = definition.category_path();
+    with_definitions(|registry| {
+        for definition in registry.values() {
+            if !definition.supports_visual_evaluation() {
+                continue;
+            }
+            let effect_type = EffectType::from_key(definition.key());
+            let path = definition.category_path();
 
-        if path.is_empty() {
-            // No category: add to a default "其他" root
-            insert_effect_into_tree(&mut roots, &["其他".to_string()], &effect_type);
-        } else {
-            insert_effect_into_tree(&mut roots, path, &effect_type);
+            if path.is_empty() {
+                // No category: add to a default "其他" root
+                insert_effect_into_tree(&mut roots, &["其他".to_string()], &effect_type);
+            } else {
+                insert_effect_into_tree(&mut roots, path, &effect_type);
+            }
         }
-    }
+    });
 
     // Sort each level alphabetically
     sort_category_tree(&mut roots);

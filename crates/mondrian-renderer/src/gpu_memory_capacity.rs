@@ -38,6 +38,23 @@ fn query_backend_gpu_device_memory_capacity(
     (device_local_bytes > 0).then_some(GpuDeviceMemoryCapacity { device_local_bytes })
 }
 
+/// Choose the allocator policy before opening a Vulkan device. A large wgpu
+/// block competes with independently allocated decoder and import surfaces,
+/// especially while old and new pictures overlap across a seek.
+#[cfg(target_os = "linux")]
+pub(crate) fn prefers_small_vulkan_blocks(adapter: &wgpu::Adapter) -> bool {
+    // SAFETY: the HAL guard borrows the supplied adapter for this query only.
+    let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    let instance = hal.shared_instance().raw_instance();
+    // SAFETY: both handles come from the same live HAL guard.
+    let properties =
+        unsafe { instance.get_physical_device_memory_properties(hal.raw_physical_device()) };
+    let bytes = primary_device_local_capacity(&properties);
+    bytes > 0 && bytes < 3 * 1024 * 1024 * 1024
+}
+
 #[cfg(target_os = "linux")]
 fn primary_device_local_capacity(properties: &ash::vk::PhysicalDeviceMemoryProperties) -> u64 {
     use ash::vk;

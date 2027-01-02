@@ -3,7 +3,8 @@
 //! program but require distinct entry points and fixed-function blend states.
 
 use super::{
-    product_gpu_working_texture_format, GpuFrameCompositor, GPU_COMPOSITOR_SHADER, GPU_PLAIN_SHADER,
+    product_gpu_working_texture_format, GpuFrameCompositor, GPU_COMPOSITOR_SHADER,
+    GPU_GRADE_SHADER, GPU_PLAIN_SHADER,
 };
 use mondrian_effects::EffectGpuPointOp;
 use std::sync::OnceLock;
@@ -13,6 +14,7 @@ pub(super) struct LayerProgram {
     shader: OnceLock<wgpu::ShaderModule>,
     over: OnceLock<wgpu::RenderPipeline>,
     opaque_normal: OnceLock<wgpu::RenderPipeline>,
+    solid_stack: OnceLock<wgpu::RenderPipeline>,
     seeded_normal: OnceLock<wgpu::RenderPipeline>,
 }
 
@@ -21,7 +23,24 @@ pub(super) enum LayerPass {
     Over,
     OpaqueNormal,
     SeededNormal,
+    SolidStack,
     AdjustmentMix,
+}
+
+// Keep one bounded lazy variant for short, texture-independent grades.
+// Mixed plans keep their authored order in the complete interpreter.
+pub(super) fn grade_only(op: &EffectGpuPointOp) -> bool {
+    matches!(
+        op,
+        EffectGpuPointOp::ColorAdjust { .. }
+            | EffectGpuPointOp::WhiteBalance { .. }
+            | EffectGpuPointOp::Primaries { .. }
+            | EffectGpuPointOp::AscCdl { .. }
+            | EffectGpuPointOp::Grain { .. }
+            | EffectGpuPointOp::Vignette { .. }
+            | EffectGpuPointOp::BrightnessContrast { .. }
+            | EffectGpuPointOp::Invert { flags: 0 | 1, .. }
+    )
 }
 
 impl GpuFrameCompositor {
@@ -31,8 +50,12 @@ impl GpuFrameCompositor {
         pass: LayerPass,
         operations: &[EffectGpuPointOp],
     ) -> &wgpu::RenderPipeline {
-        let (program, program_name, source) = if operations.is_empty() {
+        let (program, program_name, source) = if matches!(pass, LayerPass::SolidStack) {
+            (&self.grade, "grade", GPU_GRADE_SHADER)
+        } else if operations.is_empty() {
             (&self.plain, "plain", GPU_PLAIN_SHADER)
+        } else if operations.iter().all(grade_only) {
+            (&self.grade, "grade", GPU_GRADE_SHADER)
         } else {
             (&self.fused, "fused", GPU_COMPOSITOR_SHADER)
         };
@@ -54,6 +77,7 @@ impl GpuFrameCompositor {
                     },
                 }),
             ),
+            LayerPass::SolidStack => (&program.solid_stack, "fs_solid_stack", None),
             LayerPass::SeededNormal => (&program.seeded_normal, "fs_normal_over_opaque_base", None),
             LayerPass::AdjustmentMix => {
                 debug_assert!(operations.is_empty());
@@ -124,13 +148,23 @@ mod tests {
         assert!(compositor.plain.opaque_normal.get().is_none());
         assert!(compositor.plain.seeded_normal.get().is_none());
         assert!(compositor.fused.shader.get().is_none());
-        let ops = [EffectGpuPointOp::Invert { color_mask: 7, flags: 0, blend_with_original: 0.0 }];
+        assert!(compositor.grade.shader.get().is_none());
+        let grade =
+            [EffectGpuPointOp::Invert { color_mask: 7, flags: 0, blend_with_original: 0.0 }];
+        compositor.layer_pipeline(device, LayerPass::Over, &grade);
+        assert!(compositor.grade.shader.get().is_some());
+        assert!(compositor.fused.shader.get().is_none());
+        let ops = [
+            grade[0].clone(),
+            EffectGpuPointOp::Invert { color_mask: 0, flags: 2, blend_with_original: 0.0 },
+        ];
         for target in [
             LayerPass::Over,
             LayerPass::OpaqueNormal,
             LayerPass::SeededNormal,
         ] {
             compositor.layer_pipeline(device, target, &[]);
+            compositor.layer_pipeline(device, target, &grade);
             compositor.layer_pipeline(device, target, &ops);
         }
         assert!(compositor.fused.shader.get().is_some());

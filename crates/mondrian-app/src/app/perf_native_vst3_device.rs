@@ -54,7 +54,7 @@ fn run_published_vst3_eq_device(test: &str, native_editor: bool) -> anyhow::Resu
     run_cpal_av_external_smoke(
         eq_test_material("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
         test,
-        false,
+        CpalAvProbe::Smoke,
         Some(NativeCpalSmokeProcessor {
             instance,
             resolver: resolver.clone(),
