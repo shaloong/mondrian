@@ -456,6 +456,9 @@ jobs:
           $runtime.BinDirectory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           'WGPU_DX12_COMPILER=dxc' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           'WGPU_BACKEND=dx12' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # LLVM's native driver threads inherit the executable's stack
+          # reserve, not RUST_MIN_STACK. Apply before building test binaries.
+          "RUSTFLAGS=-Clink-arg=/STACK:16777216 $env:RUSTFLAGS" >> $env:GITHUB_ENV
 
       # Keep strict GPU failures visible even if a later native driver fault
       # terminates libtest before its captured panic output can be printed.
@@ -468,6 +471,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failed = $true }
           cargo test --locked -p mondrian-renderer --lib program_scopes_gpu::tests -- --nocapture
           if ($LASTEXITCODE -ne 0) { $failed = $true }
+          cargo test --locked -p mondrian-renderer --lib real_adapter_selection_uses_dx12_when_native_video_formats_are_available -- --nocapture
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
           if ($failed) { exit 1 }
 
       - name: 编译
@@ -479,11 +484,25 @@ jobs:
       - name: 测试
         run: python -B scripts/test_scratch.py
 
+      - name: Test workspace libraries and integration targets (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # WARP can spend minutes compiling a single spatial shader. Keep
+        # DX12 preflight and product tests on DX12. Scope Lavapipe to this
+        # step and preserve the device deadlines and readback assertions.
+        run: |
+          $bin = ./scripts/install-windows-lavapipe.ps1 -DestinationPath (Join-Path $env:RUNNER_TEMP 'mondrian-lavapipe')
+          $env:PATH = "$bin;$env:PATH"
+          $env:VK_DRIVER_FILES = Join-Path $bin 'lvp_icd.x86_64.json'
+          $env:WGPU_BACKEND = 'vulkan'
+          $env:MONDRIAN_EFFECT_TEST_ADAPTER = 'llvmpipe'
+          $env:GALLIVM_PERF = 'nopt'
+          python scripts/cargo_test.py --workspace --exclude mondrian-app
+
       - name: Test workspace libraries and integration targets
-        # Require the declared software adapter for shader parity on hosted
-        # runners. Physical and realtime qualification remain separate.
+        if: runner.os != 'Windows'
         env:
-          MONDRIAN_EFFECT_TEST_ADAPTER: ${{ runner.os == 'Linux' && 'llvmpipe' || runner.os == 'Windows' && 'warp' || 'hardware' }}
+          MONDRIAN_EFFECT_TEST_ADAPTER: ${{ runner.os == 'Linux' && 'llvmpipe' || 'hardware' }}
         run: python scripts/cargo_test.py --workspace --exclude mondrian-app
 
       - name: Build official OpenFX references

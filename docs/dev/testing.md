@@ -76,6 +76,17 @@ fails the run. The same kernels, readbacks and pixel budgets apply. Hosted
 software runs provide no physical GPU or realtime qualification. Leave the
 variable unset or use `hardware` when validating on a physical GPU.
 
+Windows CI uses DX12 for native preflight and App tests. For the workspace
+suite on GPU-less Windows runners, `scripts/install-windows-lavapipe.ps1`
+extracts hash-pinned [Mesa](https://github.com/pal1000/mesa-dist-win/releases/tag/26.3.3)
+and [LunarG Vulkan Runtime](https://vulkan.lunarg.com/sdk/home#windows)
+components into the runner's temporary directory. No driver is registered or
+shipped. The test job reserves 16 MiB of native thread stack at link time
+for large shaders. `RUST_MIN_STACK` alone affects only Rust-created threads.
+The Vulkan step uses `GALLIVM_PERF=nopt` to reduce JIT work on cold caches.
+Use the same setting for slow Linux software drivers. Keep the device
+deadlines and readback assertions unchanged.
+
 ### Windows native Worker qualification
 
 In an ordinary Medium-integrity developer shell with a trusted checkout,
