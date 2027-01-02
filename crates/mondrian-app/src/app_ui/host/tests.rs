@@ -2745,11 +2745,16 @@ fn poll_background_tasks_expires_stalled_delivery_without_holding_transport() {
         Some(demand_identity),
         "fixture must preserve terminal authority after Scheduler admission"
     );
+    // Simulate a UI invalidation coinciding with expiration. Refresh work
+    // must survive this turn without re-entering the preview service.
+    host.mark_dirty();
+    host.preview_dirty.set(true);
     scheduler_clock
         .advance(crate::app::preview_runtime::playback_buffering_stall_timeout_for_test());
 
     assert!(host.poll_background_tasks(bounds).repaint_required);
     assert!(host.app_state.borrow().is_playing());
+    assert!(host.needs_ui_redraw(), "preserve the pending model refresh");
     let diagnostics = host.preview_service.diagnostics();
     assert_eq!(diagnostics.playback_current_stalled_expirations, 1);
     assert_eq!(diagnostics.scheduler.pending_requests, 0);

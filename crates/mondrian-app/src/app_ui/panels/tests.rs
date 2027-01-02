@@ -19532,7 +19532,7 @@ mod channel_matrix_editor_tests {
 
         // Enter commits a typed draft through the same single-channel write.
         router.route(
-            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::ctrl() },
+            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
             &mut tree,
             &dispatch,
         );
@@ -19568,7 +19568,7 @@ mod channel_matrix_editor_tests {
         // NumberInput's hard range clamps out-of-range drafts before dispatch;
         // Up at the +200 boundary is a no-op with no action.
         router.route(
-            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::ctrl() },
+            UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
             &mut tree,
             &dispatch,
         );

@@ -1819,15 +1819,26 @@ impl AppUiHost {
         outcome.repaint_required |= self.parametric_backgrounds.poll();
         outcome.repaint_required |= self.root.expire_notifications(Instant::now());
         outcome.quit_requested = quit_requested;
-        if !full_model_changed {
-            if preview_outcome.visible_change {
-                self.refresh_if_dirty(bounds);
-            }
+        if full_model_changed {
+            self.mark_dirty();
+        }
+        // A Late receipt closes this presentation opportunity. An unrelated
+        // catalog or thumbnail completion must not synchronously request its
+        // successor. Keep the dirty flags for the scheduled redraw.
+        if preview_outcome
+            .accepted_delivery
+            .is_some_and(|delivery| delivery.kind() == mondrian_playback::FrameDeliveryKind::Late)
+            && self.app_state.borrow().is_playing()
+        {
+            outcome.repaint_required |= self.needs_ui_redraw();
             return outcome;
         }
-        self.mark_dirty();
-        self.refresh_if_dirty(bounds);
-        self.sync_playback_feedback_from_viewer();
+        if full_model_changed || preview_outcome.visible_change {
+            self.refresh_if_dirty(bounds);
+        }
+        if full_model_changed {
+            self.sync_playback_feedback_from_viewer();
+        }
         outcome
     }
 
